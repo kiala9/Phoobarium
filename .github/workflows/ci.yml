@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend checks
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run unit tests
+        run: pnpm test:unit
+
+      - name: Build Vite frontend
+        run: pnpm build
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install chromium
+
+      - name: Run browser smoke tests
+        env:
+          PLAYWRIGHT_WEB_SERVER_COMMAND: >-
+            node ./node_modules/vite/bin/vite.js preview
+            --host 127.0.0.1 --port 4173
+        run: pnpm test:e2e
+
+      - name: Run visual regression tests
+        env:
+          PLAYWRIGHT_WEB_SERVER_COMMAND: >-
+            node ./node_modules/vite/bin/vite.js preview
+            --host 127.0.0.1 --port 4173
+        run: pnpm test:visual
+
+      - name: Upload browser diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-diagnostics
+          path: |
+            playwright-report
+            test-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+  rust:
+    name: Rust checks
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Check Tauri core
+        working-directory: src-tauri
+        run: cargo check --all-targets
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --all-targets
+
+  bridge-standalone:
+    name: Native bridge standalone tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Detect bridge build
+        id: bridge
+        shell: pwsh
+        run: |
+          $present = (Test-Path -LiteralPath "bridge/CMakeLists.txt").ToString().ToLowerInvariant()
+          "present=$present" >> $env:GITHUB_OUTPUT
+
+      - name: Configure MSVC environment
+        if: steps.bridge.outputs.present == 'true'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure standalone bridge tests
+        if: steps.bridge.outputs.present == 'true'
+        run: >-
+          cmake -S bridge -B bridge/out/build/ci
+          -A x64
+          -DFOOBAKA_BUILD_TESTS=ON
+
+      - name: Build standalone bridge tests
+        if: steps.bridge.outputs.present == 'true'
+        run: >-
+          cmake --build bridge/out/build/ci
+          --config Debug
+          --target foobaka_bridge_tests
+
+      - name: Run standalone bridge tests
+        if: steps.bridge.outputs.present == 'true'
+        run: >-
+          ctest --test-dir bridge/out/build/ci
+          -C Debug
+          --output-on-failure

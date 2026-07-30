@@ -1,0 +1,411 @@
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
+use std::io;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+pub mod kind {
+    pub const HELLO: u8 = 0x01;
+    pub const WELCOME: u8 = 0x02;
+    pub const REQUEST: u8 = 0x10;
+    pub const RESPONSE: u8 = 0x11;
+    pub const EVENT: u8 = 0x12;
+    pub const PING: u8 = 0x20;
+    pub const PONG: u8 = 0x21;
+    pub const BINARY: u8 = 0x30;
+    pub const ERROR: u8 = 0xff;
+}
+
+/// Frames sent by the foobar component, which is the named-pipe client.
+#[derive(Debug, Clone)]
+pub enum ClientFrame {
+    Hello {
+        protocol_version: u32,
+        token: String,
+        client: String,
+        capabilities: Vec<String>,
+    },
+    Response {
+        id: String,
+        result: Value,
+    },
+    Event {
+        sequence: u64,
+        event: String,
+        data: Value,
+    },
+    Pong {
+        sequence: u64,
+        id: String,
+    },
+    Binary {
+        bytes: Vec<u8>,
+    },
+    Error {
+        id: Option<String>,
+        code: String,
+        message: String,
+        details: Value,
+    },
+}
+
+/// Frames sent by the Tauri named-pipe server.
+#[derive(Debug, Clone)]
+pub enum ServerFrame {
+    Welcome {
+        session: String,
+        capabilities: Vec<String>,
+    },
+    Request {
+        id: String,
+        method: String,
+        params: Value,
+    },
+    Ping {
+        id: String,
+    },
+    Error {
+        id: Option<String>,
+        code: String,
+        message: String,
+        details: Value,
+    },
+}
+
+/// Wire format: u32 LE payload length (excluding kind), u8 frame kind, payload.
+pub async fn read_raw_frame<R>(reader: &mut R) -> io::Result<(u8, Vec<u8>)>
+where
+    R: AsyncRead + Unpin,
+{
+    let byte_len = reader.read_u32_le().await? as usize;
+    if byte_len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid frame length: {byte_len}"),
+        ));
+    }
+    let frame_kind = reader.read_u8().await?;
+    let mut payload = vec![0_u8; byte_len];
+    reader.read_exact(&mut payload).await?;
+    Ok((frame_kind, payload))
+}
+
+pub async fn write_raw_frame<T, W>(writer: &mut W, frame_kind: u8, payload: &T) -> io::Result<()>
+where
+    T: Serialize,
+    W: AsyncWrite + Unpin,
+{
+    let payload = serde_json::to_vec(payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "serialized frame is too large",
+        ));
+    }
+    writer.write_u32_le(payload.len() as u32).await?;
+    writer.write_u8(frame_kind).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await
+}
+
+pub async fn read_client_frame<R>(reader: &mut R) -> io::Result<ClientFrame>
+where
+    R: AsyncRead + Unpin,
+{
+    let (frame_kind, payload) = read_raw_frame(reader).await?;
+    match frame_kind {
+        kind::HELLO => {
+            let body: HelloEnvelope = decode(&payload)?;
+            validate_type(&body.message_type, "hello")?;
+            Ok(ClientFrame::Hello {
+                protocol_version: body.v,
+                token: body.token,
+                client: body.client,
+                capabilities: body.capabilities,
+            })
+        }
+        kind::RESPONSE => {
+            let body: ResponseEnvelope = decode(&payload)?;
+            validate_envelope(body.v, &body.message_type, "response")?;
+            if !body.ok {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RESPONSE envelope must contain ok=true",
+                ));
+            }
+            Ok(ClientFrame::Response {
+                id: body.id,
+                result: body.result,
+            })
+        }
+        kind::EVENT => {
+            let body: EventEnvelope = decode(&payload)?;
+            validate_envelope(body.v, &body.message_type, "event")?;
+            Ok(ClientFrame::Event {
+                sequence: body.sequence,
+                event: body.event,
+                data: body.data,
+            })
+        }
+        kind::PONG => {
+            let body: PongEnvelope = decode(&payload)?;
+            validate_envelope(body.v, &body.message_type, "pong")?;
+            Ok(ClientFrame::Pong {
+                sequence: body.sequence,
+                id: body.id,
+            })
+        }
+        kind::BINARY => Ok(ClientFrame::Binary { bytes: payload }),
+        kind::ERROR => {
+            let body: ErrorEnvelope = decode(&payload)?;
+            validate_envelope(body.v, &body.message_type, "error")?;
+            Ok(ClientFrame::Error {
+                id: body.id,
+                code: body.code,
+                message: body.message,
+                details: body.details,
+            })
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected client frame kind: {other:#04x}"),
+        )),
+    }
+}
+
+pub async fn write_server_frame<W>(writer: &mut W, frame: &ServerFrame) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    match frame {
+        ServerFrame::Welcome {
+            session,
+            capabilities,
+        } => {
+            write_raw_frame(
+                writer,
+                kind::WELCOME,
+                &WelcomeEnvelope {
+                    v: PROTOCOL_VERSION,
+                    message_type: "welcome",
+                    session,
+                    capabilities,
+                    limits: LimitsEnvelope {
+                        max_payload_bytes: MAX_FRAME_BYTES,
+                    },
+                },
+            )
+            .await
+        }
+        ServerFrame::Request { id, method, params } => {
+            write_raw_frame(
+                writer,
+                kind::REQUEST,
+                &RequestEnvelope {
+                    v: PROTOCOL_VERSION,
+                    message_type: "request",
+                    id,
+                    method,
+                    params,
+                },
+            )
+            .await
+        }
+        ServerFrame::Ping { id } => {
+            write_raw_frame(
+                writer,
+                kind::PING,
+                &PingEnvelope {
+                    v: PROTOCOL_VERSION,
+                    message_type: "ping",
+                    id,
+                },
+            )
+            .await
+        }
+        ServerFrame::Error {
+            id,
+            code,
+            message,
+            details,
+        } => {
+            write_raw_frame(
+                writer,
+                kind::ERROR,
+                &ServerErrorEnvelope {
+                    v: PROTOCOL_VERSION,
+                    message_type: "error",
+                    id,
+                    code,
+                    message,
+                    details,
+                },
+            )
+            .await
+        }
+    }
+}
+
+fn validate_envelope(version: u32, message_type: &str, expected: &str) -> io::Result<()> {
+    if version != PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid {expected} envelope version: {version}"),
+        ));
+    }
+    validate_type(message_type, expected)
+}
+
+fn validate_type(message_type: &str, expected: &str) -> io::Result<()> {
+    if message_type != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid {expected} envelope type: {message_type}"),
+        ));
+    }
+    Ok(())
+}
+
+fn decode<T: DeserializeOwned>(payload: &[u8]) -> io::Result<T> {
+    serde_json::from_slice(payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+#[derive(Deserialize)]
+struct HelloEnvelope {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: String,
+    token: String,
+    client: String,
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ResponseEnvelope {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: String,
+    id: String,
+    ok: bool,
+    result: Value,
+}
+
+#[derive(Deserialize)]
+struct EventEnvelope {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: String,
+    #[serde(rename = "seq")]
+    sequence: u64,
+    event: String,
+    data: Value,
+}
+
+#[derive(Deserialize)]
+struct PongEnvelope {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: String,
+    #[serde(rename = "seq")]
+    sequence: u64,
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ErrorEnvelope {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: String,
+    id: Option<String>,
+    code: String,
+    message: String,
+    #[serde(default)]
+    details: Value,
+}
+
+#[derive(Serialize)]
+struct WelcomeEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    session: &'a str,
+    capabilities: &'a [String],
+    limits: LimitsEnvelope,
+}
+
+#[derive(Serialize)]
+struct LimitsEnvelope {
+    max_payload_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct RequestEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    id: &'a str,
+    method: &'a str,
+    params: &'a Value,
+}
+
+#[derive(Serialize)]
+struct PingEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+struct ServerErrorEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    id: &'a Option<String>,
+    code: &'a str,
+    message: &'a str,
+    details: &'a Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn request_serialization_matches_bridge_envelope() {
+        let mut bytes = Vec::new();
+        write_server_frame(
+            &mut bytes,
+            &ServerFrame::Request {
+                id: "req-7".into(),
+                method: "player.seek".into(),
+                params: json!({ "positionMs": 42_000 }),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut slice = bytes.as_slice();
+        let (frame_kind, payload) = read_raw_frame(&mut slice).await.unwrap();
+        let decoded: Value = serde_json::from_slice(&payload).unwrap();
+
+        assert_eq!(frame_kind, kind::REQUEST);
+        assert_eq!(
+            decoded,
+            json!({
+                "v": 1,
+                "type": "request",
+                "id": "req-7",
+                "method": "player.seek",
+                "params": { "positionMs": 42_000 }
+            })
+        );
+        assert_eq!(bytes.len(), 4 + 1 + payload.len());
+    }
+}

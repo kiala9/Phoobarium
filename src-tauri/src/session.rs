@@ -1,0 +1,135 @@
+use crate::{
+    error::{ApiError, ApiResult},
+    models::{BridgeLifecycle, BridgeStatus},
+};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub settings_file: PathBuf,
+    pub database_file: PathBuf,
+    pub session_file: PathBuf,
+}
+
+impl AppPaths {
+    pub fn resolve(_app: &tauri::AppHandle) -> ApiResult<Self> {
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or_else(|| ApiError::new("path_error", "LOCALAPPDATA is not available"))?;
+        let product_root = local_app_data.join("Foobaka");
+        let data_dir = product_root.join("data");
+        let cache_dir = product_root.join("cache");
+        let log_dir = product_root.join("logs");
+        let session_dir = product_root.join("run");
+
+        for directory in [&data_dir, &cache_dir, &log_dir, &session_dir] {
+            fs::create_dir_all(directory)?;
+        }
+
+        Ok(Self {
+            settings_file: data_dir.join("settings.json"),
+            database_file: cache_dir.join("library-cache.sqlite3"),
+            session_file: session_dir.join("session.json"),
+            data_dir,
+            cache_dir,
+            log_dir,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDescriptor {
+    pub protocol_version: u32,
+    pub pipe_name: String,
+    pub token: String,
+    pub pid: u32,
+    pub app_version: String,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+impl SessionDescriptor {
+    pub fn create(app_version: &str) -> Self {
+        let pid = std::process::id();
+        let instance_id = Uuid::new_v4().simple().to_string();
+        let created_at = chrono::Utc::now();
+        Self {
+            protocol_version: crate::protocol::PROTOCOL_VERSION,
+            pipe_name: format!(r"\\.\pipe\foobaka-next-{pid}-{instance_id}"),
+            token: Uuid::new_v4().simple().to_string(),
+            pid,
+            app_version: app_version.into(),
+            created_at: created_at.to_rfc3339(),
+            expires_at: (created_at + chrono::Duration::hours(12)).to_rfc3339(),
+        }
+    }
+
+    pub fn write(&self, path: &Path) -> ApiResult<()> {
+        let parent = path.parent().ok_or_else(|| {
+            ApiError::new(
+                "session_path_invalid",
+                "session path has no parent directory",
+            )
+        })?;
+        fs::create_dir_all(parent)?;
+        let temporary = path.with_extension("json.tmp");
+        fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        fs::rename(temporary, path)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PipeRuntime {
+    pub shutdown: Arc<AtomicBool>,
+    pub bridge: Arc<RwLock<BridgeStatus>>,
+}
+
+impl PipeRuntime {
+    pub fn new(pipe_name: &str) -> Self {
+        Self {
+            shutdown: Arc::new(AtomicBool::new(false)),
+            bridge: Arc::new(RwLock::new(BridgeStatus {
+                state: if cfg!(windows) {
+                    BridgeLifecycle::Starting
+                } else {
+                    BridgeLifecycle::Disabled
+                },
+                pipe_name: if cfg!(windows) {
+                    Some(pipe_name.into())
+                } else {
+                    None
+                },
+                protocol_version: crate::protocol::PROTOCOL_VERSION,
+                connected_client: None,
+                last_error: None,
+                since: chrono::Utc::now().to_rfc3339(),
+            })),
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let mut status = self.bridge.write();
+        status.state = BridgeLifecycle::Stopped;
+        status.connected_client = None;
+        status.since = chrono::Utc::now().to_rfc3339();
+    }
+}

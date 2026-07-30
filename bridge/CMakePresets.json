@@ -1,0 +1,64 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vs2022-x64",
+      "displayName": "Visual Studio 2022 x64 (standalone)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/out/build/vs2022-x64",
+      "cacheVariables": {
+        "FOOBAKA_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "ninja-msvc-x64",
+      "displayName": "Ninja + preconfigured MSVC x64 (standalone)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/ninja-msvc-x64",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "FOOBAKA_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vs2022-x64-debug",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Debug",
+      "targets": [
+        "foobaka_bridge_tests"
+      ]
+    },
+    {
+      "name": "ninja-msvc-x64-debug",
+      "configurePreset": "ninja-msvc-x64",
+      "targets": [
+        "foobaka_bridge_tests"
+      ]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "vs2022-x64-debug",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "ninja-msvc-x64-debug",
+      "configurePreset": "ninja-msvc-x64",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="shell" x1="116" y1="80" x2="876" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#b5a7ff"/>
+      <stop offset="0.38" stop-color="#7959ef"/>
+      <stop offset="0.72" stop-color="#4c2a9d"/>
+      <stop offset="1" stop-color="#25143f"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="206" y1="170" x2="770" y2="860" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ffffff" stop-opacity=".32"/>
+      <stop offset=".48" stop-color="#f4ecff" stop-opacity=".08"/>
+      <stop offset="1" stop-color="#090511" stop-opacity=".28"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="34"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" rx="240" fill="#0b0911"/>
+  <ellipse cx="516" cy="830" rx="312" ry="92" fill="#5d37c8" opacity=".5" filter="url(#shadow)"/>
+  <rect x="92" y="92" width="840" height="840" rx="208" fill="url(#shell)"/>
+  <rect x="116" y="116" width="792" height="792" rx="188" fill="url(#glass)" stroke="#ffffff" stroke-opacity=".28" stroke-width="8"/>
+  <path d="M160 326C268 128 548 110 818 272" fill="none" stroke="#ffffff" stroke-opacity=".18" stroke-width="42" stroke-linecap="round"/>
+  <g fill="#ffffff">
+    <rect x="270" y="412" width="76" height="240" rx="38"/>
+    <rect x="394" y="326" width="76" height="412" rx="38"/>
+    <rect x="518" y="242" width="76" height="580" rx="38"/>
+    <rect x="642" y="366" width="76" height="332" rx="38"/>
+  </g>
+  <g fill="#d9ceff" opacity=".78">
+    <circle cx="308" cy="690" r="18"/>
+    <circle cx="432" cy="776" r="18"/>
+    <circle cx="556" cy="860" r="18"/>
+    <circle cx="680" cy="736" r="18"/>
+  </g>
+</svg>
