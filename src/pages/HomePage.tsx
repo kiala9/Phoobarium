@@ -91,7 +91,7 @@ export function HomePage() {
                     aria-hidden="true"
                     className="home-now-playing__progress-marker"
                     data-testid="home-hero-progress-marker"
-                    style={{ left: `${progress * 100}%` }}
+                    style={{ left: `clamp(8px, ${progress * 100}%, calc(100% - 8px))` }}
                   />
                   <input
                     aria-label="播放进度"
