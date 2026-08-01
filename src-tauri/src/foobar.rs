@@ -169,14 +169,6 @@ pub fn request_native_ui(settings: &AppSettings, visible: bool) -> ApiResult<Nat
     })
 }
 
-/// Starts foobar2000 as a headless playback host. Do not repeat `/hide` while
-/// a portable instance is still starting: before foobar's single-instance IPC
-/// endpoint exists, an extra invocation can become a second process and show
-/// a configuration-lock dialog.
-pub fn request_background_host(settings: &AppSettings) -> ApiResult<NativeUiResult> {
-    request_native_ui(settings, false)
-}
-
 pub fn install_bridge_component(
     app: &AppHandle,
     settings: &AppSettings,
@@ -189,6 +181,20 @@ pub fn install_bridge_component(
     }
 
     let executable = resolve_executable(settings)?;
+    install_bridge_at(app, &executable, confirmed)
+}
+
+pub fn install_bridge_at(
+    app: &AppHandle,
+    executable: &Path,
+    confirmed: bool,
+) -> ApiResult<BridgeInstallResult> {
+    if !confirmed {
+        return Err(ApiError::invalid(
+            "bridge installation requires explicit user confirmation",
+        ));
+    }
+    let executable = validate_executable(executable)?;
     if pe_machine(&executable)? != 0x8664 {
         return Err(ApiError::new(
             "architecture_mismatch",
@@ -204,33 +210,11 @@ pub fn install_bridge_component(
         ));
     }
 
-    let foobar_root = executable
+    let destination = bridge_component_destination(&executable)?;
+    let component_dir = destination
         .parent()
-        .ok_or_else(|| ApiError::invalid("foobar2000 path has no parent directory"))?;
-    let profile_root = if foobar_root.join("portable_mode_enabled").is_file() {
-        let modern_profile = foobar_root.join("profile");
-        if modern_profile.join("config.sqlite").is_file() {
-            modern_profile
-        } else if foobar_root.join("config.sqlite").is_file() {
-            // In-place upgrades of older portable installs can keep the
-            // active profile at the executable root. Creating an empty
-            // `profile` folder here would make foobar start with a blank UI
-            // and ignore the user's existing media-library configuration.
-            foobar_root.to_path_buf()
-        } else {
-            modern_profile
-        }
-    } else {
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| foobar_root.to_path_buf())
-            .join("foobar2000-v2")
-    };
-    let component_dir = profile_root
-        .join("user-components-x64")
-        .join("foo_foobaka_bridge");
+        .ok_or_else(|| ApiError::invalid("Bridge destination has no parent directory"))?;
     fs::create_dir_all(&component_dir)?;
-    let destination = component_dir.join("foo_foobaka_bridge.dll");
     let staging = component_dir.join("foo_foobaka_bridge.dll.new");
     fs::copy(&source, &staging)?;
     if fs::metadata(&staging)?.len() == 0 {
@@ -271,29 +255,108 @@ pub fn install_bridge_component(
     })
 }
 
+pub fn ensure_managed_bridge_at(
+    app: &AppHandle,
+    executable: &Path,
+) -> ApiResult<Option<BridgeInstallResult>> {
+    let executable = validate_executable(executable)?;
+    let source = resolve_bundled_bridge(app)?;
+    let destination = bridge_component_destination(&executable)?;
+    if destination.is_file()
+        && fs::metadata(&source)?.len() == fs::metadata(&destination)?.len()
+        && fs::read(&source)? == fs::read(&destination)?
+    {
+        return Ok(None);
+    }
+
+    tracing::info!(
+        source = %source.display(),
+        destination = %destination.display(),
+        "managed Bridge differs from the bundled component; upgrading before backend start"
+    );
+    install_bridge_at(app, &executable, true).map(Some)
+}
+
+pub fn bridge_component_destination(executable: &Path) -> ApiResult<PathBuf> {
+    let executable = validate_executable(executable)?;
+    let foobar_root = executable
+        .parent()
+        .ok_or_else(|| ApiError::invalid("foobar2000 path has no parent directory"))?;
+    let profile_root = if foobar_root.join("portable_mode_enabled").is_file() {
+        let modern_profile = foobar_root.join("profile");
+        if modern_profile.join("config.sqlite").is_file() {
+            modern_profile
+        } else if foobar_root.join("config.sqlite").is_file() {
+            // In-place upgrades of older portable installs can keep the
+            // active profile at the executable root.
+            foobar_root.to_path_buf()
+        } else {
+            modern_profile
+        }
+    } else {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| foobar_root.to_path_buf())
+            .join("foobar2000-v2")
+    };
+    Ok(profile_root
+        .join("user-components-x64")
+        .join("foo_foobaka_bridge")
+        .join("foo_foobaka_bridge.dll"))
+}
+
+pub fn restore_bridge_component(install: &BridgeInstallResult) -> ApiResult<()> {
+    let destination = PathBuf::from(&install.destination);
+    if let Some(backup) = install.backup.as_ref().map(PathBuf::from) {
+        if destination.exists() {
+            fs::remove_file(&destination)?;
+        }
+        fs::rename(&backup, &destination)?;
+        tracing::info!(
+            destination = %destination.display(),
+            backup = %backup.display(),
+            "restored legacy foobar2000 Bridge component"
+        );
+    } else if destination.exists() {
+        fs::remove_file(&destination)?;
+        tracing::info!(
+            destination = %destination.display(),
+            "removed temporary legacy foobar2000 Bridge component"
+        );
+    }
+    Ok(())
+}
+
 fn resolve_bundled_bridge(app: &AppHandle) -> ApiResult<PathBuf> {
     let resource_dir = app
         .path()
         .resource_dir()
         .map_err(|error| ApiError::new("resource_error", error.to_string()))?;
-    let candidates = [
-        resource_dir
-            .join("resources")
-            .join("bridge")
-            .join("foo_foobaka_bridge.dll"),
-        resource_dir.join("bridge").join("foo_foobaka_bridge.dll"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("bridge")
-            .join("foo_foobaka_bridge.dll"),
-    ];
+    let packaged_resource = resource_dir
+        .join("resources")
+        .join("bridge")
+        .join("foo_foobaka_bridge.dll");
+    let packaged_flat = resource_dir.join("bridge").join("foo_foobaka_bridge.dll");
+    let development_resource = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join("bridge")
+        .join("foo_foobaka_bridge.dll");
+    // Tauri's target/debug resource copy is only refreshed when the Rust app is
+    // rebuilt. Bridge-only rebuilds can therefore leave a live dev session one
+    // DLL behind even though src-tauri/resources already contains the fix. In
+    // debug builds prefer the source resource; packaged builds still resolve
+    // only their signed bundle first.
+    #[cfg(debug_assertions)]
+    let candidates = [development_resource, packaged_resource, packaged_flat];
+    #[cfg(not(debug_assertions))]
+    let candidates = [packaged_resource, packaged_flat, development_resource];
     candidates
         .into_iter()
         .find(|path| path.is_file())
         .ok_or_else(|| ApiError::not_found("bundled foo_foobaka_bridge.dll was not found"))
 }
 
-fn pe_machine(path: &Path) -> ApiResult<u16> {
+pub(crate) fn pe_machine(path: &Path) -> ApiResult<u16> {
     let mut file = fs::File::open(path)?;
     let mut dos_header = [0_u8; 64];
     file.read_exact(&mut dos_header)?;

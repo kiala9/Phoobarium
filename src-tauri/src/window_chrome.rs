@@ -9,12 +9,12 @@
 mod windows {
     use tauri::WebviewWindow;
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::ScreenToClient,
         UI::{
             HiDpi::GetDpiForWindow,
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-            WindowsAndMessaging::{HTMAXBUTTON, WM_NCDESTROY, WM_NCHITTEST},
+            WindowsAndMessaging::{GetClientRect, HTMAXBUTTON, WM_NCDESTROY, WM_NCHITTEST},
         },
     };
 
@@ -66,12 +66,35 @@ mod windows {
             return false;
         }
 
-        // CSS positions the green control at x=54..66 and inside a 42px bar.
-        // A slightly larger native target makes Snap discoverable without
-        // swallowing the adjacent minimize or history controls.
+        // The controls are now Windows-style controls pinned to the right edge
+        // of the custom title bar. Derive the hit target from the client width
+        // instead of hard-coding the old macOS traffic-light coordinates. This
+        // keeps Snap Layouts working after resize, DPI changes, and on a second
+        // monitor.
+        let mut client = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `client` is a valid out-parameter for the live top-level
+        // window. `GetClientRect` returns client coordinates, which are exactly
+        // the coordinates used by `ScreenToClient` above.
+        if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+            return false;
+        }
+
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
         let scale = |logical: i32| logical * dpi / 96;
-        point.x >= scale(49) && point.x <= scale(72) && point.y >= 0 && point.y <= scale(42)
+        let control_width = scale(46);
+        let titlebar_height = scale(42);
+        let right_edge = client.right;
+        let maximize_left = right_edge - control_width * 2;
+        let maximize_right = right_edge - control_width;
+        point.x >= maximize_left
+            && point.x < maximize_right
+            && point.y >= 0
+            && point.y < titlebar_height
     }
 }
 

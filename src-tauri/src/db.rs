@@ -1,14 +1,27 @@
 use crate::{
     error::{ApiError, ApiResult},
     models::{
-        LibraryPage, LibrarySummary, LyricsPayload, PlaylistSummary, QueueItem, QueuePayload, Track,
+        AlbumPage, AlbumSummary, ArtistPage, ArtistSummary, LibraryPage, LibraryRoot,
+        LibrarySummary, LibraryTrackLocation, LyricsPayload, MigrationLifecycle, MigrationStatus,
+        PlaybackSource, PlaylistItem, PlaylistItemsPage, PlaylistSummary, QueueItem, QueuePage,
+        QueuePayload, Track,
     },
 };
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
-use serde::Deserialize;
-use std::path::Path;
+use rusqlite::{params, Connection, OptionalExtension, Params, Row};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
+#[cfg(test)]
+use rusqlite::Transaction;
+
+const LEGACY_DEMO_TRACK_PATH_PATTERN: &str = "demo://%";
+const LEGACY_DEMO_PLAYLIST_IDS: [&str; 2] = ["demo-focus", "demo-night"];
+
+#[cfg(test)]
 const DEMO_TRACKS: &[(&str, &str, &str, &str, u64, i32, &str)] = &[
     (
         "Signal Bloom",
@@ -141,14 +154,20 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
           artist TEXT NOT NULL,
           album TEXT NOT NULL,
           duration_ms INTEGER NOT NULL DEFAULT 0,
-          path TEXT NOT NULL UNIQUE,
+          path TEXT NOT NULL,
+          subsong INTEGER NOT NULL DEFAULT 0,
+          root_id TEXT,
+          file_size INTEGER,
+          modified_at TEXT,
+          external INTEGER NOT NULL DEFAULT 0,
           artwork_url TEXT,
           track_number INTEGER,
           disc_number INTEGER,
           year INTEGER,
           genre TEXT,
           favorite INTEGER NOT NULL DEFAULT 0,
-          added_at TEXT NOT NULL
+          added_at TEXT NOT NULL,
+          UNIQUE(path, subsong)
         );
 
         CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
@@ -156,6 +175,7 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
           title,
           artist,
           album,
+          genre,
           path,
           tokenize = 'unicode61 remove_diacritics 2'
         );
@@ -179,6 +199,20 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
           track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS queue_generations (
+          id TEXT PRIMARY KEY,
+          revision INTEGER NOT NULL,
+          active INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS queue_generation_items (
+          generation_id TEXT NOT NULL REFERENCES queue_generations(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL,
+          track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+          PRIMARY KEY (generation_id, position)
+        );
+
         CREATE TABLE IF NOT EXISTS lyrics (
           track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
           text TEXT NOT NULL,
@@ -197,24 +231,292 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
           artist TEXT NOT NULL,
           album TEXT NOT NULL,
           duration_ms INTEGER NOT NULL DEFAULT 0,
-          path TEXT NOT NULL UNIQUE,
+          path TEXT NOT NULL,
+          subsong INTEGER NOT NULL DEFAULT 0,
+          root_id TEXT,
+          file_size INTEGER,
+          modified_at TEXT,
+          external INTEGER NOT NULL DEFAULT 0,
           artwork_url TEXT,
           track_number INTEGER,
           disc_number INTEGER,
           year INTEGER,
           genre TEXT,
           favorite INTEGER NOT NULL DEFAULT 0,
-          added_at TEXT NOT NULL
+          added_at TEXT NOT NULL,
+          UNIQUE(path, subsong)
         );
 
         CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
         CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
         CREATE INDEX IF NOT EXISTS idx_playlist_tracks_track ON playlist_tracks(track_id);
+        CREATE INDEX IF NOT EXISTS idx_playlist_tracks_playlist_track
+          ON playlist_tracks(playlist_id, track_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_one_active_generation
+          ON queue_generations(active) WHERE active = 1;
+        CREATE INDEX IF NOT EXISTS idx_queue_generation_track
+          ON queue_generation_items(generation_id, track_id);
+        "#,
+    )?;
+    ensure_track_schema_v2(connection)?;
+    ensure_fts_schema_v2(connection)?;
+    ensure_queue_schema_v2(connection)?;
+    connection.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS library_roots (
+          id TEXT PRIMARY KEY,
+          display_name TEXT NOT NULL,
+          path TEXT NOT NULL UNIQUE,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          state TEXT NOT NULL DEFAULT 'idle',
+          created_at TEXT NOT NULL,
+          last_scan_at TEXT,
+          last_error TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS scan_generations (
+          id TEXT PRIMARY KEY,
+          root_id TEXT NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE,
+          state TEXT NOT NULL,
+          discovered_files INTEGER NOT NULL DEFAULT 0,
+          imported_tracks INTEGER NOT NULL DEFAULT 0,
+          rejected_files INTEGER NOT NULL DEFAULT 0,
+          error TEXT,
+          started_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS scan_track_members (
+          generation_id TEXT NOT NULL REFERENCES scan_generations(id) ON DELETE CASCADE,
+          track_id TEXT NOT NULL,
+          PRIMARY KEY (generation_id, track_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS scan_rejections (
+          root_id TEXT NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE,
+          path_key TEXT NOT NULL,
+          file_size INTEGER NOT NULL,
+          modified_at TEXT NOT NULL,
+          PRIMARY KEY (root_id, path_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS migration_runs (
+          id TEXT PRIMARY KEY,
+          source_path TEXT,
+          state TEXT NOT NULL,
+          phase TEXT NOT NULL,
+          discovered_tracks INTEGER NOT NULL DEFAULT 0,
+          imported_tracks INTEGER NOT NULL DEFAULT 0,
+          imported_playlists INTEGER NOT NULL DEFAULT 0,
+          missing_items INTEGER NOT NULL DEFAULT 0,
+          error TEXT,
+          cancelled INTEGER NOT NULL DEFAULT 0,
+          started_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS migration_roots (
+          migration_id TEXT NOT NULL REFERENCES migration_runs(id) ON DELETE CASCADE,
+          path TEXT NOT NULL,
+          PRIMARY KEY (migration_id, path)
+        );
+
+        CREATE TABLE IF NOT EXISTS migration_tracks (
+          migration_id TEXT NOT NULL REFERENCES migration_runs(id) ON DELETE CASCADE,
+          path TEXT NOT NULL,
+          subsong INTEGER NOT NULL DEFAULT 0,
+          metadata_json TEXT NOT NULL,
+          file_exists INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (migration_id, path, subsong)
+        );
+
+        CREATE TABLE IF NOT EXISTS migration_playlists (
+          migration_id TEXT NOT NULL REFERENCES migration_runs(id) ON DELETE CASCADE,
+          source_index INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          PRIMARY KEY (migration_id, source_index)
+        );
+
+        CREATE TABLE IF NOT EXISTS migration_playlist_items (
+          migration_id TEXT NOT NULL,
+          source_index INTEGER NOT NULL,
+          position INTEGER NOT NULL,
+          path TEXT NOT NULL,
+          subsong INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (migration_id, source_index, position),
+          FOREIGN KEY (migration_id, source_index)
+            REFERENCES migration_playlists(migration_id, source_index) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_tracks_root ON tracks(root_id);
+        CREATE INDEX IF NOT EXISTS idx_tracks_location ON tracks(path, subsong);
+        CREATE INDEX IF NOT EXISTS idx_tracks_library_order
+          ON tracks(artist COLLATE NOCASE, album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_tracks_album_order
+          ON tracks(album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_tracks_recent_order
+          ON tracks(added_at DESC, title COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_scan_generations_root ON scan_generations(root_id, started_at);
+        CREATE INDEX IF NOT EXISTS idx_migration_runs_started ON migration_runs(started_at);
         "#,
     )?;
     Ok(())
 }
 
+fn ensure_queue_schema_v2(connection: &Connection) -> ApiResult<()> {
+    let has_generation: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_generations WHERE active=1)",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_generation {
+        return Ok(());
+    }
+
+    let transaction = connection.unchecked_transaction()?;
+    let id = Uuid::new_v4().to_string();
+    let revision = cache_revision(&transaction, "queue_revision")?;
+    transaction.execute(
+        "INSERT INTO queue_generations(id, revision, active, created_at) VALUES (?1, ?2, 1, ?3)",
+        params![id, revision, chrono::Utc::now().to_rfc3339()],
+    )?;
+    transaction.execute(
+        r#"
+        INSERT INTO queue_generation_items(generation_id, position, track_id)
+        SELECT ?1, position, track_id FROM queue ORDER BY position
+        "#,
+        params![id],
+    )?;
+    transaction.execute("DELETE FROM queue", [])?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn has_column(connection: &Connection, table: &str, column: &str) -> ApiResult<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for name in rows {
+        if name?.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_track_schema_v2(connection: &Connection) -> ApiResult<()> {
+    if has_column(connection, "tracks", "subsong")? {
+        return Ok(());
+    }
+
+    connection.pragma_update(None, "foreign_keys", "OFF")?;
+    let migration = connection.execute_batch(
+        r#"
+        BEGIN IMMEDIATE;
+
+        CREATE TABLE tracks_v2 (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          artist TEXT NOT NULL,
+          album TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          path TEXT NOT NULL,
+          subsong INTEGER NOT NULL DEFAULT 0,
+          root_id TEXT,
+          file_size INTEGER,
+          modified_at TEXT,
+          external INTEGER NOT NULL DEFAULT 0,
+          artwork_url TEXT,
+          track_number INTEGER,
+          disc_number INTEGER,
+          year INTEGER,
+          genre TEXT,
+          favorite INTEGER NOT NULL DEFAULT 0,
+          added_at TEXT NOT NULL,
+          UNIQUE(path, subsong)
+        );
+        INSERT INTO tracks_v2 (
+          id, title, artist, album, duration_ms, path, subsong, root_id,
+          file_size, modified_at, external, artwork_url, track_number,
+          disc_number, year, genre, favorite, added_at
+        )
+        SELECT
+          id, title, artist, album, duration_ms, path, 0, NULL,
+          NULL, NULL, 0, artwork_url, track_number,
+          disc_number, year, genre, favorite, added_at
+        FROM tracks;
+        DROP TABLE tracks;
+        ALTER TABLE tracks_v2 RENAME TO tracks;
+
+        CREATE TABLE snapshot_tracks_v2 (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          artist TEXT NOT NULL,
+          album TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          path TEXT NOT NULL,
+          subsong INTEGER NOT NULL DEFAULT 0,
+          root_id TEXT,
+          file_size INTEGER,
+          modified_at TEXT,
+          external INTEGER NOT NULL DEFAULT 0,
+          artwork_url TEXT,
+          track_number INTEGER,
+          disc_number INTEGER,
+          year INTEGER,
+          genre TEXT,
+          favorite INTEGER NOT NULL DEFAULT 0,
+          added_at TEXT NOT NULL,
+          UNIQUE(path, subsong)
+        );
+        INSERT INTO snapshot_tracks_v2 (
+          id, title, artist, album, duration_ms, path, subsong, root_id,
+          file_size, modified_at, external, artwork_url, track_number,
+          disc_number, year, genre, favorite, added_at
+        )
+        SELECT
+          id, title, artist, album, duration_ms, path, 0, NULL,
+          NULL, NULL, 0, artwork_url, track_number,
+          disc_number, year, genre, favorite, added_at
+        FROM snapshot_tracks;
+        DROP TABLE snapshot_tracks;
+        ALTER TABLE snapshot_tracks_v2 RENAME TO snapshot_tracks;
+
+        CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
+        CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
+        COMMIT;
+        "#,
+    );
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    migration.map_err(Into::into)
+}
+
+fn ensure_fts_schema_v2(connection: &Connection) -> ApiResult<()> {
+    if has_column(connection, "tracks_fts", "genre")? {
+        return Ok(());
+    }
+
+    connection.execute_batch(
+        r#"
+        BEGIN IMMEDIATE;
+        DROP TABLE tracks_fts;
+        CREATE VIRTUAL TABLE tracks_fts USING fts5(
+          id UNINDEXED,
+          title,
+          artist,
+          album,
+          genre,
+          path,
+          tokenize = 'unicode61 remove_diacritics 2'
+        );
+        INSERT INTO tracks_fts(id, title, artist, album, genre, path)
+        SELECT id, title, artist, album, COALESCE(genre, ''), path FROM tracks;
+        COMMIT;
+        "#,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn seed_demo_if_empty(connection: &mut Connection) -> ApiResult<()> {
     let count: u64 = connection.query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))?;
     if count > 0 {
@@ -252,8 +554,8 @@ pub fn seed_demo_if_empty(connection: &mut Connection) -> ApiResult<()> {
             ],
         )?;
         transaction.execute(
-            "INSERT INTO tracks_fts(id, title, artist, album, path) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![stable_track_id(path), title, artist, album, path],
+            "INSERT INTO tracks_fts(id, title, artist, album, genre, path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![stable_track_id(path), title, artist, album, genre, path],
         )?;
     }
     seed_playlists(&transaction)?;
@@ -263,6 +565,7 @@ pub fn seed_demo_if_empty(connection: &mut Connection) -> ApiResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn seed_playlists(transaction: &Transaction<'_>) -> ApiResult<()> {
     let playlists = [
         (
@@ -298,11 +601,18 @@ fn seed_playlists(transaction: &Transaction<'_>) -> ApiResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn seed_queue(transaction: &Transaction<'_>) -> ApiResult<()> {
+    let generation_id: String = transaction.query_row(
+        "SELECT id FROM queue_generations WHERE active=1",
+        [],
+        |row| row.get(0),
+    )?;
     for (position, source_index) in [0_usize, 4, 7, 11].into_iter().enumerate() {
         transaction.execute(
-            "INSERT INTO queue(position, track_id) VALUES (?1, ?2)",
+            "INSERT INTO queue_generation_items(generation_id, position, track_id) VALUES (?1, ?2, ?3)",
             params![
+                generation_id,
                 position as i64,
                 stable_track_id(DEMO_TRACKS[source_index].3)
             ],
@@ -311,6 +621,7 @@ fn seed_queue(transaction: &Transaction<'_>) -> ApiResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn seed_lyrics(transaction: &Transaction<'_>) -> ApiResult<()> {
     let text = "[00:00.00] Signal Bloom\n[00:08.00] A quiet current under city light\n[00:18.00] We tune the dark until it answers\n[00:28.00] Follow the signal home";
     transaction.execute(
@@ -320,6 +631,50 @@ fn seed_lyrics(transaction: &Transaction<'_>) -> ApiResult<()> {
     Ok(())
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LegacyDemoCleanup {
+    pub tracks: usize,
+    pub playlists: usize,
+    pub fts_rows: usize,
+}
+
+impl LegacyDemoCleanup {
+    pub fn total(&self) -> usize {
+        self.tracks + self.playlists + self.fts_rows
+    }
+}
+
+/// Removes prototype-only rows that shipped in the first local build.
+///
+/// A completed snapshot may legitimately contain zero tracks. Older builds
+/// treated that state as a reason to seed the demo library again, while the
+/// fixed demo playlist IDs survived the snapshot and caused startup to fail
+/// with a primary-key violation. Production startup never seeds demo content;
+/// this targeted cleanup makes affected caches recover without deleting real
+/// library or playlist rows.
+pub fn remove_legacy_demo_data(connection: &mut Connection) -> ApiResult<LegacyDemoCleanup> {
+    let transaction = connection.transaction()?;
+    let fts_rows = transaction.execute(
+        "DELETE FROM tracks_fts WHERE path LIKE ?1",
+        params![LEGACY_DEMO_TRACK_PATH_PATTERN],
+    )?;
+    let tracks = transaction.execute(
+        "DELETE FROM tracks WHERE path LIKE ?1",
+        params![LEGACY_DEMO_TRACK_PATH_PATTERN],
+    )?;
+    let playlists = transaction.execute(
+        "DELETE FROM playlists WHERE id IN (?1, ?2)",
+        params![LEGACY_DEMO_PLAYLIST_IDS[0], LEGACY_DEMO_PLAYLIST_IDS[1]],
+    )?;
+    transaction.commit()?;
+    Ok(LegacyDemoCleanup {
+        tracks,
+        playlists,
+        fts_rows,
+    })
+}
+
+#[cfg(test)]
 pub fn stable_track_id(path: &str) -> String {
     stable_track_id_for_subsong(path, 0)
 }
@@ -335,11 +690,11 @@ pub fn stable_track_id_for_subsong(path: &str, subsong: u32) -> String {
 
 pub fn normalize_track_identity(track: &mut Track) {
     if !track.path.trim().is_empty() {
-        track.id = stable_track_id(&track.path);
+        track.id = stable_track_id_for_subsong(&track.path, track.subsong);
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IncomingTrack {
     #[serde(default)]
@@ -353,6 +708,20 @@ pub struct IncomingTrack {
     #[serde(default)]
     pub duration_ms: u64,
     pub path: String,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+    #[serde(default)]
+    pub modified_at: Option<String>,
+    #[serde(default)]
+    pub embedded_synced_lyrics: Option<String>,
+    #[serde(default)]
+    pub embedded_lyrics: Option<String>,
+    #[serde(default)]
+    pub lyrics_text: Option<String>,
+    #[serde(default)]
+    pub lyrics_source: Option<String>,
+    #[serde(default)]
+    pub lyrics_synced: bool,
     #[serde(default)]
     pub artwork_url: Option<String>,
     #[serde(default)]
@@ -368,12 +737,21 @@ pub struct IncomingTrack {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanRejection {
+    pub path_key: String,
+    pub file_size: u64,
+    pub modified_at: String,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotIngestResult {
     pub accepted: usize,
     pub completed: bool,
     pub track_count: u64,
 }
 
+#[cfg(test)]
 pub fn begin_snapshot(connection: &mut Connection, snapshot_id: &str) -> ApiResult<()> {
     if snapshot_id.is_empty() || snapshot_id.len() > 256 {
         return Err(ApiError::invalid("snapshot id length is invalid"));
@@ -391,6 +769,7 @@ pub fn begin_snapshot(connection: &mut Connection, snapshot_id: &str) -> ApiResu
     Ok(())
 }
 
+#[cfg(test)]
 pub fn ingest_snapshot_page(
     connection: &mut Connection,
     snapshot_id: &str,
@@ -431,13 +810,14 @@ pub fn ingest_snapshot_page(
         transaction.execute(
             r#"
             INSERT INTO snapshot_tracks (
-              id, title, artist, album, duration_ms, path, artwork_url,
+              id, title, artist, album, duration_ms, path, subsong, artwork_url,
               track_number, disc_number, year, genre, favorite, added_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(id) DO UPDATE SET
               title=excluded.title, artist=excluded.artist, album=excluded.album,
               duration_ms=excluded.duration_ms, path=excluded.path,
-              artwork_url=excluded.artwork_url, track_number=excluded.track_number,
+              subsong=excluded.subsong, artwork_url=excluded.artwork_url,
+              track_number=excluded.track_number,
               disc_number=excluded.disc_number, year=excluded.year,
               genre=excluded.genre, favorite=excluded.favorite
             "#,
@@ -448,6 +828,7 @@ pub fn ingest_snapshot_page(
                 album,
                 incoming.duration_ms as i64,
                 incoming.path,
+                incoming.subsong,
                 incoming.artwork_url,
                 incoming.track_number,
                 incoming.disc_number,
@@ -467,20 +848,22 @@ pub fn ingest_snapshot_page(
         transaction.execute(
             r#"
             INSERT INTO tracks (
-              id, title, artist, album, duration_ms, path, artwork_url,
-              track_number, disc_number, year, genre, favorite, added_at
+              id, title, artist, album, duration_ms, path, subsong, root_id,
+              file_size, modified_at, external, artwork_url, track_number,
+              disc_number, year, genre, favorite, added_at
             )
             SELECT
-              id, title, artist, album, duration_ms, path, artwork_url,
-              track_number, disc_number, year, genre, favorite, added_at
+              id, title, artist, album, duration_ms, path, subsong, root_id,
+              file_size, modified_at, external, artwork_url, track_number,
+              disc_number, year, genre, favorite, added_at
             FROM snapshot_tracks
             "#,
             [],
         )?;
         transaction.execute(
             r#"
-            INSERT INTO tracks_fts(id, title, artist, album, path)
-            SELECT id, title, artist, album, path FROM snapshot_tracks
+            INSERT INTO tracks_fts(id, title, artist, album, genre, path)
+            SELECT id, title, artist, album, COALESCE(genre, ''), path FROM snapshot_tracks
             "#,
             [],
         )?;
@@ -509,10 +892,14 @@ pub fn summary(connection: &Connection) -> ApiResult<LibrarySummary> {
             r#"
             SELECT
               COUNT(*),
-              COUNT(DISTINCT album),
-              COUNT(DISTINCT artist),
+              COUNT(DISTINCT lower(album)),
+              COUNT(DISTINCT lower(artist)),
               (SELECT COUNT(*) FROM playlists),
-              COALESCE(SUM(duration_ms), 0)
+              COALESCE(SUM(duration_ms), 0),
+              COALESCE(SUM(CASE WHEN favorite=1 THEN 1 ELSE 0 END), 0),
+              (SELECT COUNT(*) FROM playlist_tracks),
+              (SELECT COALESCE(SUM(t.duration_ms), 0)
+                 FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id)
             FROM tracks
             "#,
             [],
@@ -523,6 +910,9 @@ pub fn summary(connection: &Connection) -> ApiResult<LibrarySummary> {
                     artist_count: row.get(2)?,
                     playlist_count: row.get(3)?,
                     total_duration_ms: row.get(4)?,
+                    favorite_count: row.get(5)?,
+                    playlist_item_count: row.get(6)?,
+                    playlist_duration_ms: row.get(7)?,
                 })
             },
         )
@@ -536,17 +926,22 @@ pub fn list_tracks(
     offset: u32,
     limit: u32,
 ) -> ApiResult<LibraryPage> {
+    list_tracks_sorted(connection, view, query, None, offset, limit)
+}
+
+pub fn list_tracks_sorted(
+    connection: &Connection,
+    view: &str,
+    query: Option<&str>,
+    sort: Option<&str>,
+    offset: u32,
+    limit: u32,
+) -> ApiResult<LibraryPage> {
     if let Some(query) = query.filter(|value| !value.trim().is_empty()) {
-        return search_tracks(connection, query, offset, limit, view);
+        return search_tracks_sorted(connection, query, sort, offset, limit, view);
     }
 
-    let order = match view {
-        "recent" | "recently_added" => "added_at DESC, title COLLATE NOCASE",
-        "favorites" => "favorite DESC, artist COLLATE NOCASE, album COLLATE NOCASE, track_number",
-        "albums" => "album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE",
-        "artists" => "artist COLLATE NOCASE, album COLLATE NOCASE, disc_number, track_number",
-        _ => "artist COLLATE NOCASE, album COLLATE NOCASE, disc_number, track_number",
-    };
+    let order = track_order_clause(sort, view, "", false);
     let where_clause = if view == "favorites" {
         "WHERE favorite = 1"
     } else {
@@ -580,10 +975,23 @@ pub fn search_tracks(
     limit: u32,
     view: &str,
 ) -> ApiResult<LibraryPage> {
+    search_tracks_sorted(connection, query, None, offset, limit, view)
+}
+
+pub fn search_tracks_sorted(
+    connection: &Connection,
+    query: &str,
+    sort: Option<&str>,
+    offset: u32,
+    limit: u32,
+    view: &str,
+) -> ApiResult<LibraryPage> {
     let fts_query = fts_query(query);
     if fts_query.is_empty() {
         return list_tracks(connection, view, None, offset, limit);
     }
+
+    let order = track_order_clause(sort, view, "t.", true);
 
     let total: u64 = connection.query_row(
         "SELECT COUNT(*) FROM tracks_fts WHERE tracks_fts MATCH ?1",
@@ -596,10 +1004,11 @@ pub fn search_tracks(
         FROM tracks_fts
         JOIN tracks t ON t.id = tracks_fts.id
         WHERE tracks_fts MATCH ?1
-        ORDER BY rank, t.artist COLLATE NOCASE, t.album COLLATE NOCASE, t.track_number
+        ORDER BY {order}
         LIMIT ?2 OFFSET ?3
         "#,
-        TRACK_COLUMNS_PREFIXED
+        TRACK_COLUMNS_PREFIXED,
+        order = order
     );
     let mut statement = connection.prepare(&sql)?;
     let rows = statement.query_map(
@@ -622,6 +1031,575 @@ pub fn get_track(connection: &Connection, id: &str) -> ApiResult<Option<Track>> 
         .query_row(&sql, params![id], track_from_row)
         .optional()
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+pub fn list_albums(
+    connection: &Connection,
+    query: Option<&str>,
+    offset: u32,
+    limit: u32,
+) -> ApiResult<AlbumPage> {
+    list_albums_sorted(connection, query, None, offset, limit)
+}
+
+pub fn list_albums_sorted(
+    connection: &Connection,
+    query: Option<&str>,
+    sort: Option<&str>,
+    offset: u32,
+    limit: u32,
+) -> ApiResult<AlbumPage> {
+    let query = query.map(str::trim).filter(|value| !value.is_empty());
+    let where_clause = if query.is_some() {
+        "WHERE album LIKE '%' || ?1 || '%' OR artist LIKE '%' || ?1 || '%'"
+    } else {
+        ""
+    };
+    let count_sql =
+        format!("SELECT COUNT(*) FROM (SELECT 1 FROM tracks {where_clause} GROUP BY lower(album))");
+    let total: u64 = if let Some(query) = query {
+        connection.query_row(&count_sql, params![query], |row| row.get(0))?
+    } else {
+        connection.query_row(&count_sql, [], |row| row.get(0))?
+    };
+    let order = match sort {
+        Some("artist:asc") => "MIN(artist) COLLATE NOCASE, MIN(album) COLLATE NOCASE",
+        Some("year:desc") => "COALESCE(MAX(year), 0) DESC, MIN(album) COLLATE NOCASE",
+        Some("trackCount:desc") => "COUNT(*) DESC, MIN(album) COLLATE NOCASE",
+        Some("recent:desc") => "MAX(added_at) DESC, MIN(album) COLLATE NOCASE",
+        _ => "MIN(album) COLLATE NOCASE, MIN(artist) COLLATE NOCASE",
+    };
+    let item_sql = format!(
+        r#"
+        SELECT MIN(album),
+               CASE WHEN COUNT(DISTINCT lower(artist)) = 1
+                    THEN MIN(artist) ELSE '多位艺人' END,
+               MAX(year), COUNT(*),
+               COALESCE(SUM(duration_ms), 0), MAX(artwork_url), MIN(id)
+        FROM tracks {where_clause}
+        GROUP BY lower(album)
+        ORDER BY {order}
+        LIMIT ?{limit_parameter} OFFSET ?{offset_parameter}
+        "#,
+        limit_parameter = if query.is_some() { 2 } else { 1 },
+        offset_parameter = if query.is_some() { 3 } else { 2 },
+        order = order,
+    );
+    let mut statement = connection.prepare(&item_sql)?;
+    let mapper = |row: &Row<'_>| {
+        let title: String = row.get(0)?;
+        let artist: String = row.get(1)?;
+        Ok(AlbumSummary {
+            // Soundtracks and compilations commonly use a different track
+            // artist per song. Including that field split one album into many
+            // cards and made a detail route stale during an in-progress scan.
+            id: stable_collection_id("album", &title),
+            title,
+            artist,
+            year: row.get(2)?,
+            track_count: row.get(3)?,
+            duration_ms: row.get(4)?,
+            artwork_url: row.get(5)?,
+            artwork_track_id: row.get(6)?,
+        })
+    };
+    let items = if let Some(query) = query {
+        statement
+            .query_map(params![query, limit as i64, offset as i64], mapper)?
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        statement
+            .query_map(params![limit as i64, offset as i64], mapper)?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(AlbumPage {
+        items,
+        total,
+        offset,
+        limit,
+    })
+}
+
+#[cfg(test)]
+pub fn list_artists(
+    connection: &Connection,
+    query: Option<&str>,
+    offset: u32,
+    limit: u32,
+) -> ApiResult<ArtistPage> {
+    list_artists_sorted(connection, query, None, offset, limit)
+}
+
+pub fn list_artists_sorted(
+    connection: &Connection,
+    query: Option<&str>,
+    sort: Option<&str>,
+    offset: u32,
+    limit: u32,
+) -> ApiResult<ArtistPage> {
+    let query = query.map(str::trim).filter(|value| !value.is_empty());
+    let where_clause = if query.is_some() {
+        "WHERE artist LIKE '%' || ?1 || '%'"
+    } else {
+        ""
+    };
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM tracks {where_clause} GROUP BY lower(artist))"
+    );
+    let total: u64 = if let Some(query) = query {
+        connection.query_row(&count_sql, params![query], |row| row.get(0))?
+    } else {
+        connection.query_row(&count_sql, [], |row| row.get(0))?
+    };
+    let order = match sort {
+        Some("trackCount:desc") => "COUNT(*) DESC, MIN(artist) COLLATE NOCASE",
+        Some("albumCount:desc") => "COUNT(DISTINCT lower(album)) DESC, MIN(artist) COLLATE NOCASE",
+        _ => "MIN(artist) COLLATE NOCASE",
+    };
+    let item_sql = format!(
+        r#"
+        SELECT MIN(artist), COUNT(DISTINCT lower(album)), COUNT(*),
+               COALESCE(SUM(duration_ms), 0), MAX(artwork_url), MIN(id)
+        FROM tracks {where_clause}
+        GROUP BY lower(artist)
+        ORDER BY {order}
+        LIMIT ?{limit_parameter} OFFSET ?{offset_parameter}
+        "#,
+        limit_parameter = if query.is_some() { 2 } else { 1 },
+        offset_parameter = if query.is_some() { 3 } else { 2 },
+        order = order,
+    );
+    let mut statement = connection.prepare(&item_sql)?;
+    let mapper = |row: &Row<'_>| {
+        let name: String = row.get(0)?;
+        Ok(ArtistSummary {
+            id: stable_collection_id("artist", &name),
+            name,
+            album_count: row.get(1)?,
+            track_count: row.get(2)?,
+            duration_ms: row.get(3)?,
+            artwork_url: row.get(4)?,
+            artwork_track_id: row.get(5)?,
+        })
+    };
+    let items = if let Some(query) = query {
+        statement
+            .query_map(params![query, limit as i64, offset as i64], mapper)?
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        statement
+            .query_map(params![limit as i64, offset as i64], mapper)?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(ArtistPage {
+        items,
+        total,
+        offset,
+        limit,
+    })
+}
+
+#[cfg(test)]
+pub fn locate_track(
+    connection: &Connection,
+    track_id: &str,
+) -> ApiResult<Option<LibraryTrackLocation>> {
+    locate_track_sorted(connection, track_id, "tracks", None, None)
+}
+
+pub fn locate_track_sorted(
+    connection: &Connection,
+    track_id: &str,
+    view: &str,
+    query: Option<&str>,
+    sort: Option<&str>,
+) -> ApiResult<Option<LibraryTrackLocation>> {
+    if let Some(query) = query.filter(|value| !value.trim().is_empty()) {
+        let fts_query = fts_query(query);
+        if !fts_query.is_empty() {
+            let order = track_order_clause(sort, view, "t.", true);
+            let sql = format!(
+                r#"
+                SELECT track_index, {TRACK_COLUMNS}
+                FROM (
+                  SELECT ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS track_index,
+                         {TRACK_COLUMNS_PREFIXED}
+                  FROM tracks_fts
+                  JOIN tracks t ON t.id = tracks_fts.id
+                  WHERE tracks_fts MATCH ?1
+                )
+                WHERE id=?2
+                "#
+            );
+            return connection
+                .query_row(&sql, params![fts_query, track_id], track_location_from_row)
+                .optional()
+                .map_err(Into::into);
+        }
+    }
+
+    let order = track_order_clause(sort, view, "", false);
+    let where_clause = if view == "favorites" {
+        "WHERE favorite = 1"
+    } else {
+        ""
+    };
+    let sql = format!(
+        r#"
+        SELECT track_index, {TRACK_COLUMNS}
+        FROM (
+          SELECT ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS track_index,
+                 {TRACK_COLUMNS}
+          FROM tracks {where_clause}
+        )
+        WHERE id=?1
+        "#
+    );
+    connection
+        .query_row(&sql, params![track_id], track_location_from_row)
+        .optional()
+        .map_err(Into::into)
+}
+
+fn track_location_from_row(row: &Row<'_>) -> rusqlite::Result<LibraryTrackLocation> {
+    let track = track_from_row_offset(row, 1)?;
+    Ok(LibraryTrackLocation {
+        track_index: row.get(0)?,
+        album_id: stable_collection_id("album", &track.album),
+        artist_id: stable_collection_id("artist", &track.artist),
+        track,
+    })
+}
+
+fn track_order_clause(sort: Option<&str>, view: &str, prefix: &str, ranked: bool) -> String {
+    let field = |name: &str| format!("{prefix}{name}");
+    let order = match sort {
+        Some("title:asc") => format!(
+            "{} COLLATE NOCASE, {} COLLATE NOCASE, {} COLLATE NOCASE",
+            field("title"),
+            field("artist"),
+            field("album")
+        ),
+        Some("artist:asc") => format!(
+            "{} COLLATE NOCASE, {} COLLATE NOCASE, {}, {}",
+            field("artist"),
+            field("album"),
+            field("disc_number"),
+            field("track_number")
+        ),
+        Some("album:asc") => format!(
+            "{} COLLATE NOCASE, {}, {}, {} COLLATE NOCASE",
+            field("album"),
+            field("disc_number"),
+            field("track_number"),
+            field("title")
+        ),
+        Some("year:desc") => format!(
+            "COALESCE({}, 0) DESC, {} COLLATE NOCASE, {}, {}",
+            field("year"),
+            field("album"),
+            field("disc_number"),
+            field("track_number")
+        ),
+        Some("recent:desc") => format!(
+            "{} DESC, {} COLLATE NOCASE",
+            field("added_at"),
+            field("title")
+        ),
+        _ if ranked => format!(
+            "rank, {} COLLATE NOCASE, {} COLLATE NOCASE, {}",
+            field("artist"),
+            field("album"),
+            field("track_number")
+        ),
+        _ => match view {
+            "recent" | "recently_added" => format!(
+                "{} DESC, {} COLLATE NOCASE",
+                field("added_at"),
+                field("title")
+            ),
+            "favorites" => format!(
+                "{} DESC, {} COLLATE NOCASE, {} COLLATE NOCASE, {}",
+                field("favorite"),
+                field("artist"),
+                field("album"),
+                field("track_number")
+            ),
+            "albums" => format!(
+                "{} COLLATE NOCASE, {}, {}, {} COLLATE NOCASE",
+                field("album"),
+                field("disc_number"),
+                field("track_number"),
+                field("title")
+            ),
+            _ => format!(
+                "{} COLLATE NOCASE, {} COLLATE NOCASE, {}, {}",
+                field("artist"),
+                field("album"),
+                field("disc_number"),
+                field("track_number")
+            ),
+        },
+    };
+    format!("{order}, {}", field("id"))
+}
+
+pub fn set_favorite(connection: &Connection, track_id: &str, favorite: bool) -> ApiResult<Track> {
+    let changed = connection.execute(
+        "UPDATE tracks SET favorite=?2 WHERE id=?1",
+        params![track_id, favorite],
+    )?;
+    if changed == 0 {
+        return Err(ApiError::not_found(format!("unknown track: {track_id}")));
+    }
+    get_track(connection, track_id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown track: {track_id}")))
+}
+
+pub fn resolve_playback_source(
+    connection: &Connection,
+    source: &PlaybackSource,
+) -> ApiResult<Vec<String>> {
+    match source {
+        PlaybackSource::Explicit { track_ids } => {
+            for track_id in track_ids {
+                if get_track(connection, track_id)?.is_none() {
+                    return Err(ApiError::not_found(format!("unknown track: {track_id}")));
+                }
+            }
+            Ok(track_ids.clone())
+        }
+        PlaybackSource::Playlist { playlist_id } => {
+            ensure_playlist_exists(connection, playlist_id)?;
+            collect_string_column(
+                connection,
+                "SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position",
+                params![playlist_id],
+            )
+        }
+        PlaybackSource::Search { query } => {
+            let query = fts_query(query);
+            if query.is_empty() {
+                return Err(ApiError::invalid("search playback source cannot be empty"));
+            }
+            collect_string_column(
+                connection,
+                r#"
+                SELECT t.id FROM tracks_fts
+                JOIN tracks t ON t.id=tracks_fts.id
+                WHERE tracks_fts MATCH ?1
+                ORDER BY rank, t.artist COLLATE NOCASE, t.album COLLATE NOCASE,
+                         COALESCE(t.disc_number, 0), COALESCE(t.track_number, 0), t.title COLLATE NOCASE
+                "#,
+                params![query],
+            )
+        }
+        PlaybackSource::Library { view, query, sort } => {
+            let view = view.as_deref().unwrap_or("tracks");
+            if !matches!(
+                view,
+                "favorites"
+                    | "recent"
+                    | "recently_added"
+                    | "tracks"
+                    | "albums"
+                    | "artists"
+                    | "library"
+            ) {
+                return Err(ApiError::invalid(format!(
+                    "unsupported library view: {view}"
+                )));
+            }
+            if let Some(query) = query
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let query = fts_query(query);
+                let order = track_order_clause(
+                    sort.as_ref().and_then(|value| value.as_str()),
+                    view,
+                    "t.",
+                    true,
+                );
+                let favorite_filter = if view == "favorites" {
+                    "AND t.favorite=1"
+                } else {
+                    ""
+                };
+                let sql = format!(
+                    r#"
+                    SELECT t.id FROM tracks_fts
+                    JOIN tracks t ON t.id=tracks_fts.id
+                    WHERE tracks_fts MATCH ?1 {favorite_filter}
+                    ORDER BY {order}
+                    "#
+                );
+                return collect_string_column(connection, &sql, params![query]);
+            }
+            let where_clause = if view == "favorites" {
+                "WHERE favorite=1"
+            } else {
+                ""
+            };
+            let order = track_order_clause(
+                sort.as_ref().and_then(|value| value.as_str()),
+                view,
+                "",
+                false,
+            );
+            let sql = format!("SELECT id FROM tracks {where_clause} ORDER BY {order}");
+            collect_string_column(connection, &sql, [])
+        }
+        PlaybackSource::Album { album_id } => {
+            let Some(album) = find_album_identity(connection, album_id)? else {
+                return Err(ApiError::not_found(format!("unknown album: {album_id}")));
+            };
+            collect_string_column(
+                connection,
+                r#"
+                SELECT id FROM tracks
+                WHERE lower(album)=lower(?1)
+                ORDER BY COALESCE(disc_number,0), COALESCE(track_number,0), title COLLATE NOCASE, id
+                "#,
+                params![album],
+            )
+        }
+        PlaybackSource::Artist { artist_id } => {
+            let Some(artist) = find_artist_identity(connection, artist_id)? else {
+                return Err(ApiError::not_found(format!("unknown artist: {artist_id}")));
+            };
+            collect_string_column(
+                connection,
+                r#"
+                SELECT id FROM tracks WHERE lower(artist)=lower(?1)
+                ORDER BY album COLLATE NOCASE, COALESCE(disc_number,0),
+                         COALESCE(track_number,0), title COLLATE NOCASE, id
+                "#,
+                params![artist],
+            )
+        }
+    }
+}
+
+pub fn list_collection_tracks(
+    connection: &Connection,
+    source: &PlaybackSource,
+    offset: u32,
+    limit: u32,
+) -> ApiResult<LibraryPage> {
+    match source {
+        PlaybackSource::Album { album_id } => {
+            let Some(album) = find_album_identity(connection, album_id)? else {
+                return Err(ApiError::not_found(format!("unknown album: {album_id}")));
+            };
+            let total = connection.query_row(
+                "SELECT COUNT(*) FROM tracks WHERE lower(album)=lower(?1)",
+                params![album],
+                |row| row.get(0),
+            )?;
+            let sql = format!(
+                "SELECT {TRACK_COLUMNS} FROM tracks
+                 WHERE lower(album)=lower(?1)
+                 ORDER BY COALESCE(disc_number,0), COALESCE(track_number,0), title COLLATE NOCASE, id
+                 LIMIT ?2 OFFSET ?3"
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let items = statement
+                .query_map(params![album, limit as i64, offset as i64], track_from_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(LibraryPage {
+                view: "album".into(),
+                items,
+                total,
+                offset,
+                limit,
+            })
+        }
+        PlaybackSource::Artist { artist_id } => {
+            let Some(artist) = find_artist_identity(connection, artist_id)? else {
+                return Err(ApiError::not_found(format!("unknown artist: {artist_id}")));
+            };
+            let total = connection.query_row(
+                "SELECT COUNT(*) FROM tracks WHERE lower(artist)=lower(?1)",
+                params![artist],
+                |row| row.get(0),
+            )?;
+            let sql = format!(
+                "SELECT {TRACK_COLUMNS} FROM tracks
+                 WHERE lower(artist)=lower(?1)
+                 ORDER BY album COLLATE NOCASE, COALESCE(disc_number,0),
+                          COALESCE(track_number,0), title COLLATE NOCASE, id
+                 LIMIT ?2 OFFSET ?3"
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let items = statement
+                .query_map(params![artist, limit as i64, offset as i64], track_from_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(LibraryPage {
+                view: "artist".into(),
+                items,
+                total,
+                offset,
+                limit,
+            })
+        }
+        _ => Err(ApiError::invalid(
+            "collection detail supports album and artist sources only",
+        )),
+    }
+}
+
+pub fn track_locations_for_ids(
+    connection: &Connection,
+    track_ids: &[String],
+) -> ApiResult<Vec<(String, u32)>> {
+    track_ids
+        .iter()
+        .map(|track_id| {
+            track_location(connection, track_id)?
+                .ok_or_else(|| ApiError::not_found(format!("unknown track: {track_id}")))
+        })
+        .collect()
+}
+
+pub fn artwork_candidate_locations(
+    connection: &Connection,
+    track_id: &str,
+) -> ApiResult<Vec<(String, u32)>> {
+    let Some((album, artist)) = connection
+        .query_row(
+            "SELECT album, artist FROM tracks WHERE id = ?1",
+            params![track_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut statement = connection.prepare(
+        r#"
+        SELECT path, subsong
+        FROM tracks
+        WHERE album = ?1
+        ORDER BY
+          CASE WHEN id = ?2 THEN 0 WHEN artist = ?3 THEN 1 ELSE 2 END,
+          COALESCE(disc_number, 0), COALESCE(track_number, 0), title COLLATE NOCASE
+        LIMIT 16
+        "#,
+    )?;
+    let rows = statement.query_map(params![album, track_id, artist], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+    })?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        let candidate = row?;
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    Ok(candidates)
 }
 
 pub fn playlists(connection: &Connection) -> ApiResult<Vec<PlaylistSummary>> {
@@ -653,6 +1631,216 @@ pub fn playlists(connection: &Connection) -> ApiResult<Vec<PlaylistSummary>> {
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+pub fn playlist_items(
+    connection: &Connection,
+    playlist_id: &str,
+    offset: u32,
+    limit: u32,
+) -> ApiResult<PlaylistItemsPage> {
+    ensure_playlist_exists(connection, playlist_id)?;
+    let total: u64 = connection.query_row(
+        "SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id=?1",
+        params![playlist_id],
+        |row| row.get(0),
+    )?;
+    let sql = format!(
+        r#"
+        SELECT pt.position, {TRACK_COLUMNS_PREFIXED}
+        FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id
+        WHERE pt.playlist_id=?1
+        ORDER BY pt.position
+        LIMIT ?2 OFFSET ?3
+        "#
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let items = statement
+        .query_map(params![playlist_id, limit as i64, offset as i64], |row| {
+            Ok(PlaylistItem {
+                position: row.get(0)?,
+                track: track_from_row_offset(row, 1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(PlaylistItemsPage {
+        items,
+        total,
+        offset,
+        limit,
+    })
+}
+
+pub fn create_playlist(
+    connection: &Connection,
+    requested_name: &str,
+    description: Option<&str>,
+) -> ApiResult<PlaylistSummary> {
+    let name = available_playlist_name(connection, requested_name, None)?;
+    let id = Uuid::new_v4().to_string();
+    connection.execute(
+        "INSERT INTO playlists(id, name, description, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        params![id, name, description, chrono::Utc::now().to_rfc3339()],
+    )?;
+    playlist_summary(connection, &id)
+}
+
+pub fn rename_playlist(
+    connection: &Connection,
+    playlist_id: &str,
+    requested_name: &str,
+) -> ApiResult<PlaylistSummary> {
+    ensure_playlist_exists(connection, playlist_id)?;
+    let name = available_playlist_name(connection, requested_name, Some(playlist_id))?;
+    connection.execute(
+        "UPDATE playlists SET name=?2, updated_at=?3 WHERE id=?1",
+        params![playlist_id, name, chrono::Utc::now().to_rfc3339()],
+    )?;
+    playlist_summary(connection, playlist_id)
+}
+
+pub fn delete_playlist(connection: &Connection, playlist_id: &str) -> ApiResult<bool> {
+    Ok(connection.execute("DELETE FROM playlists WHERE id=?1", params![playlist_id])? > 0)
+}
+
+pub fn add_playlist_tracks(
+    connection: &mut Connection,
+    playlist_id: &str,
+    track_ids: &[String],
+) -> ApiResult<PlaylistSummary> {
+    ensure_playlist_exists(connection, playlist_id)?;
+    for track_id in track_ids {
+        if get_track(connection, track_id)?.is_none() {
+            return Err(ApiError::not_found(format!("unknown track: {track_id}")));
+        }
+    }
+    let transaction = connection.transaction()?;
+    let mut position: u64 = transaction.query_row(
+        "SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id=?1",
+        params![playlist_id],
+        |row| row.get(0),
+    )?;
+    for track_id in track_ids {
+        transaction.execute(
+            "INSERT INTO playlist_tracks(playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+            params![playlist_id, track_id, position],
+        )?;
+        position += 1;
+    }
+    transaction.execute(
+        "UPDATE playlists SET updated_at=?2 WHERE id=?1",
+        params![playlist_id, chrono::Utc::now().to_rfc3339()],
+    )?;
+    transaction.commit()?;
+    playlist_summary(connection, playlist_id)
+}
+
+pub fn remove_playlist_items(
+    connection: &mut Connection,
+    playlist_id: &str,
+    positions: &[u64],
+) -> ApiResult<PlaylistSummary> {
+    ensure_playlist_exists(connection, playlist_id)?;
+    let current = collect_string_column(
+        connection,
+        "SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position",
+        params![playlist_id],
+    )?;
+    let positions = positions
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    if let Some(position) = positions
+        .iter()
+        .find(|position| **position >= current.len() as u64)
+    {
+        return Err(ApiError::invalid(format!(
+            "playlist position is out of range: {position}"
+        )));
+    }
+    let retained = current
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, track_id)| (!positions.contains(&(index as u64))).then_some(track_id))
+        .collect::<Vec<_>>();
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "DELETE FROM playlist_tracks WHERE playlist_id=?1",
+        params![playlist_id],
+    )?;
+    for (position, track_id) in retained.iter().enumerate() {
+        transaction.execute(
+            "INSERT INTO playlist_tracks(playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+            params![playlist_id, track_id, position as u64],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE playlists SET updated_at=?2 WHERE id=?1",
+        params![playlist_id, chrono::Utc::now().to_rfc3339()],
+    )?;
+    transaction.commit()?;
+    playlist_summary(connection, playlist_id)
+}
+
+fn playlist_summary(connection: &Connection, playlist_id: &str) -> ApiResult<PlaylistSummary> {
+    let summary = connection
+        .query_row(
+            r#"
+            SELECT p.id, p.name, p.description, COUNT(pt.track_id),
+                   COALESCE(SUM(t.duration_ms), 0), p.updated_at
+            FROM playlists p
+            LEFT JOIN playlist_tracks pt ON pt.playlist_id=p.id
+            LEFT JOIN tracks t ON t.id=pt.track_id
+            WHERE p.id=?1 GROUP BY p.id
+            "#,
+            params![playlist_id],
+            |row| {
+                Ok(PlaylistSummary {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    track_count: row.get(3)?,
+                    duration_ms: row.get(4)?,
+                    artwork_urls: Vec::new(),
+                    updated_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| ApiError::not_found(format!("unknown playlist: {playlist_id}")))?;
+    Ok(PlaylistSummary {
+        artwork_urls: playlist_artworks(connection, playlist_id)?,
+        ..summary
+    })
+}
+
+fn ensure_playlist_exists(connection: &Connection, playlist_id: &str) -> ApiResult<()> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM playlists WHERE id=?1)",
+        params![playlist_id],
+        |row| row.get(0),
+    )?;
+    if exists {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(format!(
+            "unknown playlist: {playlist_id}"
+        )))
+    }
+}
+
+fn available_playlist_name(
+    connection: &Connection,
+    requested: &str,
+    exclude_id: Option<&str>,
+) -> ApiResult<String> {
+    let mut statement = connection.prepare(
+        "SELECT name FROM playlists WHERE (?1 IS NULL OR id<>?1) ORDER BY name COLLATE NOCASE",
+    )?;
+    let names = statement
+        .query_map(params![exclude_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(unique_playlist_name(requested, &names))
+}
+
 fn playlist_artworks(connection: &Connection, playlist_id: &str) -> ApiResult<Vec<String>> {
     let mut statement = connection.prepare(
         r#"
@@ -669,17 +1857,18 @@ fn playlist_artworks(connection: &Connection, playlist_id: &str) -> ApiResult<Ve
 }
 
 pub fn queue(connection: &Connection) -> ApiResult<QueuePayload> {
+    let (generation_id, revision) = active_queue_generation(connection)?;
     let sql = format!(
         r#"
         SELECT q.position, {}
-        FROM queue q
+        FROM queue_generation_items q
         JOIN tracks t ON t.id = q.track_id
-        ORDER BY q.position
+        WHERE q.generation_id=?1 ORDER BY q.position
         "#,
         TRACK_COLUMNS_PREFIXED
     );
     let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map(params![generation_id], |row| {
         Ok(QueueItem {
             position: row.get(0)?,
             track: track_from_row_offset(row, 1)?,
@@ -689,7 +1878,201 @@ pub fn queue(connection: &Connection) -> ApiResult<QueuePayload> {
     Ok(QueuePayload {
         total: items.len() as u64,
         items,
+        revision,
     })
+}
+
+pub fn queue_page(
+    connection: &Connection,
+    offset: u32,
+    limit: u32,
+    autoplay_similar: bool,
+) -> ApiResult<QueuePage> {
+    let (generation_id, revision) = active_queue_generation(connection)?;
+    let total: u64 = connection.query_row(
+        "SELECT COUNT(*) FROM queue_generation_items WHERE generation_id=?1",
+        params![generation_id],
+        |row| row.get(0),
+    )?;
+    let sql = format!(
+        r#"
+        SELECT q.position, {TRACK_COLUMNS_PREFIXED}
+        FROM queue_generation_items q JOIN tracks t ON t.id=q.track_id
+        WHERE q.generation_id=?1 ORDER BY q.position
+        LIMIT ?2 OFFSET ?3
+        "#
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let items = statement
+        .query_map(params![generation_id, limit as i64, offset as i64], |row| {
+            Ok(QueueItem {
+                position: row.get(0)?,
+                track: track_from_row_offset(row, 1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(QueuePage {
+        items,
+        total,
+        offset,
+        limit,
+        revision,
+        current_index: None,
+        autoplay_similar,
+        changed_count: 0,
+    })
+}
+
+#[cfg(test)]
+pub fn replace_queue(connection: &mut Connection, track_ids: &[String]) -> ApiResult<QueuePayload> {
+    replace_queue_with_revision(connection, track_ids, None)
+}
+
+pub fn replace_queue_with_revision(
+    connection: &mut Connection,
+    track_ids: &[String],
+    requested_revision: Option<u64>,
+) -> ApiResult<QueuePayload> {
+    let transaction = connection.transaction()?;
+    for track_id in track_ids {
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1)",
+            params![track_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(ApiError::not_found(format!("unknown track: {track_id}")));
+        }
+    }
+    let current_revision = active_queue_generation(&transaction)?.1;
+    let revision = requested_revision.unwrap_or(current_revision + 1);
+    let generation_id = Uuid::new_v4().to_string();
+    transaction.execute(
+        "INSERT INTO queue_generations(id, revision, active, created_at) VALUES (?1, ?2, 0, ?3)",
+        params![generation_id, revision, chrono::Utc::now().to_rfc3339()],
+    )?;
+    for (position, track_id) in track_ids.iter().enumerate() {
+        transaction.execute(
+            "INSERT INTO queue_generation_items(generation_id, position, track_id) VALUES (?1, ?2, ?3)",
+            params![generation_id, position as u64, track_id],
+        )?;
+    }
+    transaction.execute("UPDATE queue_generations SET active=0 WHERE active=1", [])?;
+    transaction.execute(
+        "UPDATE queue_generations SET active=1 WHERE id=?1",
+        params![generation_id],
+    )?;
+    transaction.execute(
+        r#"
+        INSERT INTO cache_meta(key, value) VALUES ('queue_revision', ?1)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        "#,
+        params![revision.to_string()],
+    )?;
+    transaction.execute("DELETE FROM queue_generations WHERE active=0", [])?;
+    transaction.commit()?;
+    queue(connection)
+}
+
+pub fn queue_track_ids(connection: &Connection) -> ApiResult<Vec<String>> {
+    let (generation_id, _) = active_queue_generation(connection)?;
+    collect_string_column(
+        connection,
+        "SELECT track_id FROM queue_generation_items WHERE generation_id=?1 ORDER BY position",
+        params![generation_id],
+    )
+}
+
+pub fn similar_track_candidates(
+    connection: &Connection,
+    current_track_id: &str,
+    excluded_track_ids: &[String],
+    limit: usize,
+) -> ApiResult<Vec<String>> {
+    let current = get_track(connection, current_track_id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown track: {current_track_id}")))?;
+    let excluded = excluded_track_ids.iter().collect::<HashSet<_>>();
+    let mut statement =
+        connection.prepare("SELECT id, artist, album, genre, year, random() FROM tracks")?;
+    let mut candidates = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<i32>>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?
+        .filter_map(Result::ok)
+        .filter(|(id, ..)| !excluded.contains(id))
+        .map(|(id, artist, album, genre, year, random_order)| {
+            let mut score = 0_u8;
+            if current.artist.eq_ignore_ascii_case(&artist) {
+                score += 6;
+            }
+            if current.album.eq_ignore_ascii_case(&album) {
+                score += 4;
+            }
+            if let (Some(current_genre), Some(candidate_genre)) = (&current.genre, &genre) {
+                if !current_genre.trim().is_empty()
+                    && current_genre.eq_ignore_ascii_case(candidate_genre)
+                {
+                    score += 8;
+                }
+            }
+            if let (Some(current_year), Some(candidate_year)) = (current.year, year) {
+                if (current_year - candidate_year).abs() <= 2 {
+                    score += 2;
+                }
+            }
+            (score, random_order, id)
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    candidates.truncate(limit);
+    Ok(candidates.into_iter().map(|(_, _, id)| id).collect())
+}
+
+#[cfg(test)]
+pub fn remove_queue_item(connection: &mut Connection, position: u64) -> ApiResult<QueuePayload> {
+    let mut ids = queue_track_ids(connection)?;
+    if position >= ids.len() as u64 {
+        return Err(ApiError::invalid(format!(
+            "queue position is out of range: {position}"
+        )));
+    }
+    ids.remove(position as usize);
+    replace_queue(connection, &ids)
+}
+
+#[cfg(test)]
+pub fn move_queue_item(
+    connection: &mut Connection,
+    from_position: u64,
+    to_position: u64,
+) -> ApiResult<QueuePayload> {
+    let mut ids = queue_track_ids(connection)?;
+    let length = ids.len() as u64;
+    if from_position >= length || to_position >= length {
+        return Err(ApiError::invalid("queue move position is out of range"));
+    }
+    if from_position != to_position {
+        let item = ids.remove(from_position as usize);
+        ids.insert(to_position as usize, item);
+    }
+    replace_queue(connection, &ids)
+}
+
+fn active_queue_generation(connection: &Connection) -> ApiResult<(String, u64)> {
+    connection
+        .query_row(
+            "SELECT id, revision FROM queue_generations WHERE active=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(Into::into)
 }
 
 pub fn lyrics(connection: &Connection, track_id: &str) -> ApiResult<LyricsPayload> {
@@ -715,6 +2098,1068 @@ pub fn lyrics(connection: &Connection, track_id: &str) -> ApiResult<LyricsPayloa
     }))
 }
 
+#[derive(Debug, Clone)]
+pub struct LibraryRootRecord {
+    pub root: LibraryRoot,
+    pub path: PathBuf,
+}
+
+pub fn list_library_roots(connection: &Connection) -> ApiResult<Vec<LibraryRoot>> {
+    Ok(list_library_root_records(connection)?
+        .into_iter()
+        .map(|record| record.root)
+        .collect())
+}
+
+pub fn list_library_root_records(connection: &Connection) -> ApiResult<Vec<LibraryRootRecord>> {
+    let mut statement = connection.prepare(
+        r#"
+        SELECT
+          r.id, r.display_name, r.path, r.enabled, r.state,
+          COUNT(t.id), r.last_scan_at, r.last_error
+        FROM library_roots r
+        LEFT JOIN tracks t ON t.root_id = r.id
+        GROUP BY r.id
+        ORDER BY r.display_name COLLATE NOCASE, r.created_at
+        "#,
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(LibraryRootRecord {
+            root: LibraryRoot {
+                id: row.get(0)?,
+                display_name: row.get(1)?,
+                enabled: row.get(3)?,
+                state: row.get(4)?,
+                track_count: row.get(5)?,
+                last_scan_at: row.get(6)?,
+                last_error: row.get(7)?,
+            },
+            path: PathBuf::from(row.get::<_, String>(2)?),
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+pub fn cached_tracks_for_root(
+    connection: &Connection,
+    root_id: &str,
+) -> ApiResult<Vec<IncomingTrack>> {
+    let mut statement = connection.prepare(
+        r#"
+        SELECT
+          title, artist, album, duration_ms, path, subsong, artwork_url,
+          track_number, disc_number, year, genre, favorite, file_size, modified_at,
+          l.text, l.source, l.synced
+        FROM tracks
+        LEFT JOIN lyrics l ON l.track_id = tracks.id
+        WHERE root_id=?1
+        ORDER BY path, subsong
+        "#,
+    )?;
+    let rows = statement.query_map(params![root_id], |row| {
+        Ok(IncomingTrack {
+            title: row.get(0)?,
+            artist: row.get(1)?,
+            album: row.get(2)?,
+            duration_ms: row.get::<_, u64>(3)?,
+            path: row.get(4)?,
+            subsong: row.get(5)?,
+            artwork_url: row.get(6)?,
+            track_number: row.get(7)?,
+            disc_number: row.get(8)?,
+            year: row.get(9)?,
+            genre: row.get(10)?,
+            favorite: row.get(11)?,
+            file_size: row.get(12)?,
+            modified_at: row.get(13)?,
+            embedded_synced_lyrics: None,
+            embedded_lyrics: None,
+            lyrics_text: row.get(14)?,
+            lyrics_source: row.get(15)?,
+            lyrics_synced: row.get::<_, Option<bool>>(16)?.unwrap_or(false),
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+pub fn cached_rejections_for_root(
+    connection: &Connection,
+    root_id: &str,
+) -> ApiResult<Vec<ScanRejection>> {
+    let mut statement = connection.prepare(
+        r#"
+        SELECT path_key, file_size, modified_at
+        FROM scan_rejections
+        WHERE root_id=?1
+        ORDER BY path_key
+        "#,
+    )?;
+    let rows = statement.query_map(params![root_id], |row| {
+        Ok(ScanRejection {
+            path_key: row.get(0)?,
+            file_size: row.get(1)?,
+            modified_at: row.get(2)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+pub fn get_library_root(
+    connection: &Connection,
+    root_id: &str,
+) -> ApiResult<Option<LibraryRootRecord>> {
+    connection
+        .query_row(
+            r#"
+            SELECT
+              r.id, r.display_name, r.path, r.enabled, r.state,
+              (SELECT COUNT(*) FROM tracks t WHERE t.root_id = r.id),
+              r.last_scan_at, r.last_error
+            FROM library_roots r
+            WHERE r.id = ?1
+            "#,
+            params![root_id],
+            |row| {
+                Ok(LibraryRootRecord {
+                    root: LibraryRoot {
+                        id: row.get(0)?,
+                        display_name: row.get(1)?,
+                        enabled: row.get(3)?,
+                        state: row.get(4)?,
+                        track_count: row.get(5)?,
+                        last_scan_at: row.get(6)?,
+                        last_error: row.get(7)?,
+                    },
+                    path: PathBuf::from(row.get::<_, String>(2)?),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+pub fn add_library_root(connection: &Connection, path: &Path) -> ApiResult<LibraryRoot> {
+    let canonical = path.canonicalize().map_err(|error| {
+        ApiError::new(
+            "library_root_invalid",
+            format!("could not open {}: {error}", path.display()),
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err(ApiError::invalid(
+            "the selected media root is not a directory",
+        ));
+    }
+    let normalized = canonical
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
+    let id = Uuid::new_v5(&Uuid::NAMESPACE_URL, normalized.as_bytes()).to_string();
+    let display_name = canonical
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("Media")
+        .to_owned();
+    connection.execute(
+        r#"
+        INSERT INTO library_roots (
+          id, display_name, path, enabled, state, created_at
+        ) VALUES (?1, ?2, ?3, 1, 'idle', ?4)
+        ON CONFLICT(path) DO UPDATE SET
+          enabled=1, display_name=excluded.display_name
+        "#,
+        params![
+            id,
+            display_name,
+            canonical.to_string_lossy().into_owned(),
+            chrono::Utc::now().to_rfc3339()
+        ],
+    )?;
+    get_library_root(connection, &id)?
+        .map(|record| record.root)
+        .ok_or_else(|| ApiError::new("database_error", "library root was not persisted"))
+}
+
+pub fn remove_library_root(connection: &mut Connection, root_id: &str) -> ApiResult<bool> {
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "DELETE FROM tracks_fts WHERE id IN (SELECT id FROM tracks WHERE root_id = ?1)",
+        params![root_id],
+    )?;
+    let removed =
+        transaction.execute("DELETE FROM library_roots WHERE id = ?1", params![root_id])?;
+    // The foreign key from tracks to roots is intentionally soft so external
+    // migration records can survive independently. Removing a managed root,
+    // however, explicitly removes all of its library entries.
+    transaction.execute("DELETE FROM tracks WHERE root_id = ?1", params![root_id])?;
+    transaction.commit()?;
+    Ok(removed > 0)
+}
+
+pub fn begin_scan_generation(connection: &Connection, root_id: &str) -> ApiResult<String> {
+    if get_library_root(connection, root_id)?.is_none() {
+        return Err(ApiError::not_found(format!(
+            "unknown library root: {root_id}"
+        )));
+    }
+    let id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    connection.execute(
+        r#"
+        INSERT INTO scan_generations(id, root_id, state, started_at)
+        VALUES (?1, ?2, 'scanning', ?3)
+        "#,
+        params![id, root_id, now],
+    )?;
+    connection.execute(
+        "UPDATE library_roots SET state='scanning', last_error=NULL WHERE id=?1",
+        params![root_id],
+    )?;
+    Ok(id)
+}
+
+pub fn fail_scan_generation(
+    connection: &Connection,
+    generation_id: &str,
+    root_id: &str,
+    error: &str,
+) -> ApiResult<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    connection.execute(
+        r#"
+        UPDATE scan_generations
+        SET state='failed', error=?2, completed_at=?3
+        WHERE id=?1
+        "#,
+        params![generation_id, error, now],
+    )?;
+    connection.execute(
+        "UPDATE library_roots SET state='error', last_error=?2 WHERE id=?1",
+        params![root_id, error],
+    )?;
+    Ok(())
+}
+
+pub fn complete_unchanged_root_scan(
+    connection: &Connection,
+    generation_id: &str,
+    root_id: &str,
+    discovered_files: u64,
+    imported_tracks: u64,
+    rejected_files: u64,
+) -> ApiResult<()> {
+    let transaction = connection.unchecked_transaction()?;
+    let now = chrono::Utc::now().to_rfc3339();
+    transaction.execute(
+        r#"
+        UPDATE scan_generations
+        SET state='completed', discovered_files=?2, imported_tracks=?3,
+            rejected_files=?4, completed_at=?5
+        WHERE id=?1 AND root_id=?6
+        "#,
+        params![
+            generation_id,
+            discovered_files,
+            imported_tracks,
+            rejected_files,
+            now,
+            root_id
+        ],
+    )?;
+    transaction.execute(
+        r#"
+        UPDATE library_roots
+        SET state='ready', last_scan_at=?2, last_error=NULL
+        WHERE id=?1
+        "#,
+        params![root_id, now],
+    )?;
+    transaction.execute(
+        "DELETE FROM scan_track_members WHERE generation_id=?1",
+        params![generation_id],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+pub fn commit_root_scan(
+    connection: &mut Connection,
+    generation_id: &str,
+    root_id: &str,
+    tracks: &[IncomingTrack],
+    rejections: &[ScanRejection],
+    discovered_files: u64,
+    rejected_files: u64,
+) -> ApiResult<u64> {
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "DELETE FROM scan_track_members WHERE generation_id=?1",
+        params![generation_id],
+    )?;
+    for incoming in tracks {
+        if incoming.path.trim().is_empty() {
+            continue;
+        }
+        let id = stable_track_id_for_subsong(&incoming.path, incoming.subsong);
+        let title = if incoming.title.trim().is_empty() {
+            Path::new(&incoming.path)
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or("Unknown track")
+                .to_owned()
+        } else {
+            incoming.title.clone()
+        };
+        let artist = nonempty_or(&incoming.artist, "Unknown artist");
+        let album = nonempty_or(&incoming.album, "Unknown album");
+        transaction.execute(
+            r#"
+            INSERT INTO tracks (
+              id, title, artist, album, duration_ms, path, subsong, root_id,
+              file_size, modified_at, external, artwork_url, track_number,
+              disc_number, year, genre, favorite, added_at
+            ) VALUES (
+              ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13,
+              ?14, ?15, ?16, ?17
+            )
+            ON CONFLICT(id) DO UPDATE SET
+              title=excluded.title, artist=excluded.artist, album=excluded.album,
+              duration_ms=excluded.duration_ms, path=excluded.path,
+              subsong=excluded.subsong, root_id=excluded.root_id, external=0,
+              file_size=excluded.file_size, modified_at=excluded.modified_at,
+              artwork_url=COALESCE(excluded.artwork_url, tracks.artwork_url),
+              track_number=excluded.track_number, disc_number=excluded.disc_number,
+              year=excluded.year, genre=excluded.genre
+            "#,
+            params![
+                id,
+                title,
+                artist,
+                album,
+                incoming.duration_ms as i64,
+                incoming.path,
+                incoming.subsong,
+                root_id,
+                incoming.file_size,
+                incoming.modified_at,
+                incoming.artwork_url,
+                incoming.track_number,
+                incoming.disc_number,
+                incoming.year,
+                incoming.genre,
+                incoming.favorite,
+                chrono::Utc::now().to_rfc3339(),
+            ],
+        )?;
+        transaction.execute("DELETE FROM tracks_fts WHERE id=?1", params![id])?;
+        transaction.execute(
+            "INSERT INTO tracks_fts(id, title, artist, album, genre, path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, title, artist, album, incoming.genre, incoming.path],
+        )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO scan_track_members(generation_id, track_id) VALUES (?1, ?2)",
+            params![generation_id, id],
+        )?;
+        persist_lyrics(&transaction, &id, incoming)?;
+    }
+
+    transaction.execute(
+        r#"
+        DELETE FROM tracks_fts
+        WHERE id IN (
+          SELECT id FROM tracks
+          WHERE root_id=?1
+            AND id NOT IN (
+              SELECT track_id FROM scan_track_members WHERE generation_id=?2
+            )
+        )
+        "#,
+        params![root_id, generation_id],
+    )?;
+    transaction.execute(
+        r#"
+        DELETE FROM tracks
+        WHERE root_id=?1
+          AND id NOT IN (
+            SELECT track_id FROM scan_track_members WHERE generation_id=?2
+          )
+        "#,
+        params![root_id, generation_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM scan_rejections WHERE root_id=?1",
+        params![root_id],
+    )?;
+    for rejection in rejections {
+        transaction.execute(
+            r#"
+            INSERT INTO scan_rejections(root_id, path_key, file_size, modified_at)
+            VALUES (?1, ?2, ?3, ?4)
+            "#,
+            params![
+                root_id,
+                rejection.path_key,
+                rejection.file_size,
+                rejection.modified_at
+            ],
+        )?;
+    }
+    let imported_tracks: u64 = transaction.query_row(
+        "SELECT COUNT(*) FROM scan_track_members WHERE generation_id=?1",
+        params![generation_id],
+        |row| row.get(0),
+    )?;
+    let now = chrono::Utc::now().to_rfc3339();
+    transaction.execute(
+        r#"
+        UPDATE scan_generations
+        SET state='completed', discovered_files=?2, imported_tracks=?3,
+            rejected_files=?4, completed_at=?5
+        WHERE id=?1
+        "#,
+        params![
+            generation_id,
+            discovered_files,
+            imported_tracks,
+            rejected_files,
+            now
+        ],
+    )?;
+    transaction.execute(
+        r#"
+        UPDATE library_roots
+        SET state='ready', last_scan_at=?2, last_error=NULL
+        WHERE id=?1
+        "#,
+        params![root_id, now],
+    )?;
+    transaction.execute(
+        "DELETE FROM scan_track_members WHERE generation_id=?1",
+        params![generation_id],
+    )?;
+    transaction.commit()?;
+    Ok(imported_tracks)
+}
+
+fn persist_lyrics(
+    connection: &Connection,
+    track_id: &str,
+    incoming: &IncomingTrack,
+) -> ApiResult<()> {
+    if let Some(text) = incoming
+        .lyrics_text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        connection.execute(
+            r#"
+            INSERT INTO lyrics(track_id, text, source, synced)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(track_id) DO UPDATE SET
+              text=excluded.text, source=excluded.source, synced=excluded.synced
+            "#,
+            params![
+                track_id,
+                text,
+                incoming.lyrics_source,
+                incoming.lyrics_synced
+            ],
+        )?;
+    } else {
+        connection.execute("DELETE FROM lyrics WHERE track_id=?1", params![track_id])?;
+    }
+    Ok(())
+}
+
+pub fn create_migration_run(
+    connection: &Connection,
+    source_path: Option<&str>,
+) -> ApiResult<MigrationStatus> {
+    let id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    connection.execute(
+        r#"
+        INSERT INTO migration_runs(id, source_path, state, phase, started_at)
+        VALUES (?1, ?2, 'staging', 'reading_source', ?3)
+        "#,
+        params![id, source_path, now],
+    )?;
+    migration_status(connection, Some(&id))
+}
+
+pub fn fail_migration(connection: &Connection, id: &str, error: &str) -> ApiResult<()> {
+    connection.execute(
+        r#"
+        UPDATE migration_runs
+        SET state='failed', phase='failed', error=?2, completed_at=?3
+        WHERE id=?1 AND cancelled=0
+        "#,
+        params![id, error, chrono::Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+pub fn latest_migration_status(connection: &Connection) -> ApiResult<MigrationStatus> {
+    migration_status(connection, None)
+}
+
+pub fn get_migration_status(
+    connection: &Connection,
+    migration_id: &str,
+) -> ApiResult<MigrationStatus> {
+    migration_status(connection, Some(migration_id))
+}
+
+fn migration_status(connection: &Connection, id: Option<&str>) -> ApiResult<MigrationStatus> {
+    let (sql, value) = match id {
+        Some(id) => (
+            r#"
+            SELECT id, state, phase, discovered_tracks, imported_tracks,
+              imported_playlists, missing_items, error, cancelled,
+              started_at, completed_at
+            FROM migration_runs WHERE id=?1
+            "#,
+            Some(id),
+        ),
+        None => (
+            r#"
+            SELECT id, state, phase, discovered_tracks, imported_tracks,
+              imported_playlists, missing_items, error, cancelled,
+              started_at, completed_at
+            FROM migration_runs ORDER BY started_at DESC LIMIT 1
+            "#,
+            None,
+        ),
+    };
+    let result = if let Some(value) = value {
+        connection
+            .query_row(sql, params![value], migration_status_from_row)
+            .optional()?
+    } else {
+        connection
+            .query_row(sql, [], migration_status_from_row)
+            .optional()?
+    };
+    Ok(result.unwrap_or_default())
+}
+
+fn migration_status_from_row(row: &Row<'_>) -> rusqlite::Result<MigrationStatus> {
+    let state: String = row.get(1)?;
+    let cancelled: bool = row.get(8)?;
+    let state = if cancelled {
+        MigrationLifecycle::Cancelled
+    } else {
+        match state.as_str() {
+            "inspecting" => MigrationLifecycle::Inspecting,
+            "staging" => MigrationLifecycle::Staging,
+            "verifying" => MigrationLifecycle::Verifying,
+            "committing" => MigrationLifecycle::Committing,
+            "completed" => MigrationLifecycle::Completed,
+            "cancelled" => MigrationLifecycle::Cancelled,
+            "failed" => MigrationLifecycle::Failed,
+            _ => MigrationLifecycle::Idle,
+        }
+    };
+    let cancellable = matches!(
+        state,
+        MigrationLifecycle::Inspecting
+            | MigrationLifecycle::Staging
+            | MigrationLifecycle::Verifying
+    );
+    Ok(MigrationStatus {
+        id: Some(row.get(0)?),
+        state,
+        phase: row.get(2)?,
+        discovered_tracks: row.get(3)?,
+        imported_tracks: row.get(4)?,
+        imported_playlists: row.get(5)?,
+        missing_items: row.get(6)?,
+        cancellable,
+        error: row.get(7)?,
+        started_at: row.get(9)?,
+        completed_at: row.get(10)?,
+    })
+}
+
+pub fn cancel_migration(connection: &Connection, id: &str) -> ApiResult<bool> {
+    let changed = connection.execute(
+        r#"
+        UPDATE migration_runs
+        SET state='cancelled', phase='cancelled', cancelled=1, completed_at=?2
+        WHERE id=?1 AND state IN ('inspecting', 'staging', 'verifying')
+        "#,
+        params![id, chrono::Utc::now().to_rfc3339()],
+    )?;
+    Ok(changed > 0)
+}
+
+#[derive(Debug, Clone)]
+pub struct MigrationPlaylistInput {
+    pub source_index: u32,
+    pub name: String,
+    pub items: Vec<IncomingTrack>,
+}
+
+pub fn stage_migration(
+    connection: &mut Connection,
+    migration_id: &str,
+    roots: &[String],
+    tracks: &[IncomingTrack],
+    playlists: &[MigrationPlaylistInput],
+) -> ApiResult<()> {
+    let transaction = connection.transaction()?;
+    let cancelled: bool = transaction.query_row(
+        "SELECT cancelled FROM migration_runs WHERE id=?1",
+        params![migration_id],
+        |row| row.get(0),
+    )?;
+    if cancelled {
+        return Err(ApiError::new(
+            "migration_cancelled",
+            "migration was cancelled",
+        ));
+    }
+    transaction.execute(
+        "DELETE FROM migration_roots WHERE migration_id=?1",
+        params![migration_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM migration_tracks WHERE migration_id=?1",
+        params![migration_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM migration_playlists WHERE migration_id=?1",
+        params![migration_id],
+    )?;
+    for root in roots {
+        transaction.execute(
+            "INSERT OR IGNORE INTO migration_roots(migration_id, path) VALUES (?1, ?2)",
+            params![migration_id, root],
+        )?;
+    }
+    for track in tracks {
+        transaction.execute(
+            r#"
+            INSERT INTO migration_tracks(
+              migration_id, path, subsong, metadata_json, file_exists
+            ) VALUES (?1, ?2, ?3, ?4, ?5)
+            "#,
+            params![
+                migration_id,
+                track.path,
+                track.subsong,
+                serde_json::to_string(track)?,
+                Path::new(&track.path).is_file(),
+            ],
+        )?;
+    }
+    for playlist in playlists {
+        transaction.execute(
+            r#"
+            INSERT INTO migration_playlists(migration_id, source_index, name)
+            VALUES (?1, ?2, ?3)
+            "#,
+            params![migration_id, playlist.source_index, playlist.name],
+        )?;
+        for (position, item) in playlist.items.iter().enumerate() {
+            transaction.execute(
+                r#"
+                INSERT INTO migration_playlist_items(
+                  migration_id, source_index, position, path, subsong
+                ) VALUES (?1, ?2, ?3, ?4, ?5)
+                "#,
+                params![
+                    migration_id,
+                    playlist.source_index,
+                    position as u64,
+                    item.path,
+                    item.subsong,
+                ],
+            )?;
+        }
+    }
+    let missing_items: u64 = transaction.query_row(
+        "SELECT COUNT(*) FROM migration_tracks WHERE migration_id=?1 AND file_exists=0",
+        params![migration_id],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        r#"
+        UPDATE migration_runs
+        SET state='verifying', phase='staged', discovered_tracks=?2,
+            imported_playlists=?3, missing_items=?4
+        WHERE id=?1
+        "#,
+        params![
+            migration_id,
+            tracks.len() as u64,
+            playlists.len() as u64,
+            missing_items
+        ],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+pub fn commit_migration(
+    connection: &mut Connection,
+    migration_id: &str,
+) -> ApiResult<MigrationStatus> {
+    let transaction = connection.transaction()?;
+    let cancelled: bool = transaction.query_row(
+        "SELECT cancelled FROM migration_runs WHERE id=?1",
+        params![migration_id],
+        |row| row.get(0),
+    )?;
+    if cancelled {
+        return Err(ApiError::new(
+            "migration_cancelled",
+            "migration was cancelled",
+        ));
+    }
+    transaction.execute(
+        "UPDATE migration_runs SET state='committing', phase='atomic_commit' WHERE id=?1",
+        params![migration_id],
+    )?;
+
+    let mut roots = Vec::<(String, String)>::new();
+    {
+        let mut statement = transaction.prepare(
+            "SELECT path FROM migration_roots WHERE migration_id=?1 ORDER BY length(path) DESC",
+        )?;
+        let values = statement.query_map(params![migration_id], |row| row.get::<_, String>(0))?;
+        for value in values {
+            let path = PathBuf::from(value?);
+            if !path.is_dir() {
+                continue;
+            }
+            let canonical = path.canonicalize()?;
+            let normalized = canonical
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_lowercase();
+            let id = Uuid::new_v5(&Uuid::NAMESPACE_URL, normalized.as_bytes()).to_string();
+            let display_name = canonical
+                .file_name()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("Imported media")
+                .to_owned();
+            transaction.execute(
+                r#"
+                INSERT INTO library_roots(id, display_name, path, enabled, state, created_at)
+                VALUES (?1, ?2, ?3, 1, 'pending_scan', ?4)
+                ON CONFLICT(path) DO UPDATE SET enabled=1
+                "#,
+                params![
+                    id,
+                    display_name,
+                    canonical.to_string_lossy().into_owned(),
+                    chrono::Utc::now().to_rfc3339()
+                ],
+            )?;
+            roots.push((id, normalized));
+        }
+    }
+
+    let mut imported_tracks = 0_u64;
+    {
+        let mut statement = transaction.prepare(
+            r#"
+            SELECT metadata_json
+            FROM migration_tracks
+            WHERE migration_id=?1 AND file_exists=1
+            ORDER BY path, subsong
+            "#,
+        )?;
+        let values = statement.query_map(params![migration_id], |row| row.get::<_, String>(0))?;
+        for value in values {
+            let incoming: IncomingTrack = serde_json::from_str(&value?)?;
+            let normalized_path = incoming.path.replace('\\', "/").to_lowercase();
+            let root_id = roots
+                .iter()
+                .find(|(_, root)| {
+                    normalized_path == *root
+                        || normalized_path
+                            .strip_prefix(root.as_str())
+                            .is_some_and(|suffix| suffix.starts_with('/'))
+                })
+                .map(|(id, _)| id.clone());
+            let external = root_id.is_none();
+            let id = stable_track_id_for_subsong(&incoming.path, incoming.subsong);
+            let title = if incoming.title.trim().is_empty() {
+                Path::new(&incoming.path)
+                    .file_stem()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("Unknown track")
+                    .to_owned()
+            } else {
+                incoming.title.clone()
+            };
+            let artist = nonempty_or(&incoming.artist, "Unknown artist");
+            let album = nonempty_or(&incoming.album, "Unknown album");
+            transaction.execute(
+                r#"
+                INSERT INTO tracks (
+                  id, title, artist, album, duration_ms, path, subsong, root_id,
+                  external, artwork_url, track_number, disc_number, year, genre,
+                  favorite, added_at
+                ) VALUES (
+                  ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                  root_id=excluded.root_id, external=excluded.external
+                "#,
+                params![
+                    id,
+                    title,
+                    artist,
+                    album,
+                    incoming.duration_ms,
+                    incoming.path,
+                    incoming.subsong,
+                    root_id,
+                    external,
+                    incoming.artwork_url,
+                    incoming.track_number,
+                    incoming.disc_number,
+                    incoming.year,
+                    incoming.genre,
+                    incoming.favorite,
+                    chrono::Utc::now().to_rfc3339(),
+                ],
+            )?;
+            transaction.execute("DELETE FROM tracks_fts WHERE id=?1", params![id])?;
+            transaction.execute(
+                "INSERT INTO tracks_fts(id, title, artist, album, genre, path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, title, artist, album, incoming.genre, incoming.path],
+            )?;
+            persist_lyrics(&transaction, &id, &incoming)?;
+            imported_tracks += 1;
+        }
+    }
+
+    let mut used_names = {
+        let mut statement = transaction.prepare("SELECT name FROM playlists")?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        names
+    };
+    let mut playlist_statement = transaction.prepare(
+        r#"
+        SELECT source_index, name
+        FROM migration_playlists
+        WHERE migration_id=?1
+        ORDER BY source_index
+        "#,
+    )?;
+    let playlist_rows = playlist_statement
+        .query_map(params![migration_id], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(playlist_statement);
+    for (source_index, requested_name) in playlist_rows {
+        let name = unique_playlist_name(&requested_name, &used_names);
+        used_names.push(name.clone());
+        let playlist_id = Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("foobaka-migration:{migration_id}:{source_index}").as_bytes(),
+        )
+        .to_string();
+        transaction.execute(
+            r#"
+            INSERT INTO playlists(id, name, description, updated_at)
+            VALUES (?1, ?2, 'Imported from foobar2000', ?3)
+            "#,
+            params![playlist_id, name, chrono::Utc::now().to_rfc3339()],
+        )?;
+        let mut items = transaction.prepare(
+            r#"
+            SELECT path, subsong
+            FROM migration_playlist_items
+            WHERE migration_id=?1 AND source_index=?2
+            ORDER BY position
+            "#,
+        )?;
+        let item_rows = items
+            .query_map(params![migration_id, source_index], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(items);
+        let mut position = 0_u64;
+        for (path, subsong) in item_rows {
+            let track_id = stable_track_id_for_subsong(&path, subsong);
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1)",
+                params![track_id],
+                |row| row.get(0),
+            )?;
+            if exists {
+                transaction.execute(
+                    "INSERT INTO playlist_tracks(playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+                    params![playlist_id, track_id, position],
+                )?;
+                position += 1;
+            }
+        }
+    }
+    transaction.execute(
+        r#"
+        UPDATE migration_runs
+        SET state='completed', phase='completed', imported_tracks=?2,
+            completed_at=?3
+        WHERE id=?1
+        "#,
+        params![
+            migration_id,
+            imported_tracks,
+            chrono::Utc::now().to_rfc3339()
+        ],
+    )?;
+    transaction.commit()?;
+    migration_status(connection, Some(migration_id))
+}
+
+fn unique_playlist_name(requested: &str, used_names: &[String]) -> String {
+    let base = if requested.trim().is_empty() {
+        "Imported playlist"
+    } else {
+        requested.trim()
+    };
+    if !used_names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(base))
+    {
+        return base.into();
+    }
+    for suffix in 2_u32.. {
+        let candidate = format!("{base} ({suffix})");
+        if !used_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+pub fn track_location(connection: &Connection, track_id: &str) -> ApiResult<Option<(String, u32)>> {
+    connection
+        .query_row(
+            "SELECT path, subsong FROM tracks WHERE id=?1",
+            params![track_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+pub fn set_artwork_url(
+    connection: &Connection,
+    track_id: &str,
+    artwork_url: &str,
+) -> ApiResult<()> {
+    let updated = connection.execute(
+        "UPDATE tracks SET artwork_url=?2 WHERE id=?1",
+        params![track_id, artwork_url],
+    )?;
+    if updated == 0 {
+        return Err(ApiError::not_found(format!(
+            "unknown track for artwork cache: {track_id}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn set_artwork_url_if_missing(
+    connection: &Connection,
+    track_id: &str,
+    artwork_url: &str,
+) -> ApiResult<()> {
+    let current = connection
+        .query_row(
+            "SELECT artwork_url FROM tracks WHERE id=?1",
+            params![track_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+    match current {
+        None => Err(ApiError::not_found(format!(
+            "unknown track for artwork cache: {track_id}"
+        ))),
+        Some(Some(_)) => Ok(()),
+        Some(None) => {
+            connection.execute(
+                "UPDATE tracks SET artwork_url=?2 WHERE id=?1 AND artwork_url IS NULL",
+                params![track_id, artwork_url],
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn cache_revision(connection: &Connection, key: &str) -> ApiResult<u64> {
+    let value = connection
+        .query_row(
+            "SELECT value FROM cache_meta WHERE key=?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(value
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0))
+}
+
+fn stable_collection_id(kind: &str, value: &str) -> String {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("foobaka:{kind}:{}", value.trim().to_lowercase()).as_bytes(),
+    )
+    .to_string()
+}
+
+fn find_album_identity(connection: &Connection, album_id: &str) -> ApiResult<Option<String>> {
+    let mut statement =
+        connection.prepare("SELECT MIN(album) FROM tracks GROUP BY lower(album)")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let album = row?;
+        if stable_collection_id("album", &album) == album_id {
+            return Ok(Some(album));
+        }
+    }
+    Ok(None)
+}
+
+fn find_artist_identity(connection: &Connection, artist_id: &str) -> ApiResult<Option<String>> {
+    let mut statement =
+        connection.prepare("SELECT MIN(artist) FROM tracks GROUP BY lower(artist)")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let artist = row?;
+        if stable_collection_id("artist", &artist) == artist_id {
+            return Ok(Some(artist));
+        }
+    }
+    Ok(None)
+}
+
+fn collect_string_column<P: Params>(
+    connection: &Connection,
+    sql: &str,
+    params: P,
+) -> ApiResult<Vec<String>> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(params, |row| row.get::<_, String>(0))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
 fn fts_query(query: &str) -> String {
     query
         .split_whitespace()
@@ -726,9 +3171,9 @@ fn fts_query(query: &str) -> String {
 }
 
 const TRACK_COLUMNS: &str =
-    "id, title, artist, album, duration_ms, path, artwork_url, track_number, disc_number, year, genre, favorite";
+    "id, title, artist, album, duration_ms, path, subsong, artwork_url, track_number, disc_number, year, genre, favorite";
 const TRACK_COLUMNS_PREFIXED: &str =
-    "t.id, t.title, t.artist, t.album, t.duration_ms, t.path, t.artwork_url, t.track_number, t.disc_number, t.year, t.genre, t.favorite";
+    "t.id, t.title, t.artist, t.album, t.duration_ms, t.path, t.subsong, t.artwork_url, t.track_number, t.disc_number, t.year, t.genre, t.favorite";
 
 fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
     track_from_row_offset(row, 0)
@@ -742,12 +3187,13 @@ fn track_from_row_offset(row: &Row<'_>, offset: usize) -> rusqlite::Result<Track
         album: row.get(offset + 3)?,
         duration_ms: row.get(offset + 4)?,
         path: row.get(offset + 5)?,
-        artwork_url: row.get(offset + 6)?,
-        track_number: row.get(offset + 7)?,
-        disc_number: row.get(offset + 8)?,
-        year: row.get(offset + 9)?,
-        genre: row.get(offset + 10)?,
-        favorite: row.get(offset + 11)?,
+        subsong: row.get(offset + 6)?,
+        artwork_url: row.get(offset + 7)?,
+        track_number: row.get(offset + 8)?,
+        disc_number: row.get(offset + 9)?,
+        year: row.get(offset + 10)?,
+        genre: row.get(offset + 11)?,
+        favorite: row.get(offset + 12)?,
     })
 }
 
@@ -770,6 +3216,33 @@ mod tests {
         connection
     }
 
+    fn insert_numbered_tracks(connection: &mut Connection, count: usize) -> Vec<String> {
+        let transaction = connection.transaction().unwrap();
+        let mut ids = Vec::with_capacity(count);
+        for index in 0..count {
+            let path = format!(r"D:\Bulk\track-{index:05}.flac");
+            let id = stable_track_id(&path);
+            transaction
+                .execute(
+                    r#"
+                    INSERT INTO tracks(
+                      id, title, artist, album, duration_ms, path, subsong, added_at
+                    ) VALUES (?1, ?2, 'Bulk Artist', 'Bulk Album', 1000, ?3, 0, ?4)
+                    "#,
+                    params![
+                        id,
+                        format!("Track {index:05}"),
+                        path,
+                        chrono::Utc::now().to_rfc3339()
+                    ],
+                )
+                .unwrap();
+            ids.push(id);
+        }
+        transaction.commit().unwrap();
+        ids
+    }
+
     #[test]
     fn stable_ids_ignore_windows_path_case_and_separator() {
         assert_eq!(
@@ -784,6 +3257,382 @@ mod tests {
         let page = search_tracks(&connection, "signal lum", 0, 20, "search").unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.items[0].title, "Signal Bloom");
+        assert_eq!(
+            search_tracks(&connection, "electronic", 0, 20, "search")
+                .unwrap()
+                .total,
+            3
+        );
+    }
+
+    #[test]
+    fn library_summary_reports_collection_and_playlist_statistics() {
+        let connection = database();
+        let stats = summary(&connection).unwrap();
+
+        assert_eq!(stats.track_count, 12);
+        assert_eq!(stats.album_count, 4);
+        assert_eq!(stats.artist_count, 4);
+        assert_eq!(stats.playlist_count, 2);
+        assert_eq!(stats.favorite_count, 3);
+        assert_eq!(stats.playlist_item_count, 10);
+        assert!(stats.total_duration_ms > 0);
+        assert!(stats.playlist_duration_ms > 0);
+    }
+
+    #[test]
+    fn favorite_update_round_trips_through_library_pages() {
+        let connection = database();
+        let track = list_tracks(&connection, "tracks", None, 0, 1)
+            .unwrap()
+            .items
+            .remove(0);
+
+        let updated = set_favorite(&connection, &track.id, !track.favorite).unwrap();
+        let favorites = list_tracks(&connection, "favorites", None, 0, 500).unwrap();
+
+        assert_eq!(updated.favorite, !track.favorite);
+        assert_eq!(
+            favorites
+                .items
+                .iter()
+                .any(|candidate| candidate.id == track.id),
+            updated.favorite
+        );
+        assert!(set_favorite(&connection, "missing", true).is_err());
+    }
+
+    #[test]
+    fn album_artist_and_track_location_are_stable_and_paged() {
+        let connection = database();
+        let first_album_page = list_albums(&connection, None, 0, 2).unwrap();
+        let second_album_page = list_albums(&connection, None, 2, 2).unwrap();
+        let artists = list_artists(&connection, None, 0, 2).unwrap();
+        let track = list_tracks(&connection, "tracks", None, 0, 1)
+            .unwrap()
+            .items
+            .remove(0);
+        let located = locate_track(&connection, &track.id).unwrap().unwrap();
+
+        assert_eq!(first_album_page.total, 4);
+        assert_eq!(first_album_page.items.len(), 2);
+        assert_eq!(second_album_page.items.len(), 2);
+        assert_eq!(artists.total, 4);
+        assert_eq!(located.track.id, track.id);
+        assert_eq!(located.track_index, 0);
+        let album_source = PlaybackSource::Album {
+            album_id: located.album_id.clone(),
+        };
+        assert_eq!(
+            resolve_playback_source(&connection, &album_source)
+                .unwrap()
+                .len(),
+            3
+        );
+        let album_tracks = list_collection_tracks(&connection, &album_source, 0, 2).unwrap();
+        assert_eq!(album_tracks.total, 3);
+        assert_eq!(album_tracks.items.len(), 2);
+
+        let artist_tracks = list_collection_tracks(
+            &connection,
+            &PlaybackSource::Artist {
+                artist_id: located.artist_id,
+            },
+            0,
+            2,
+        )
+        .unwrap();
+        assert!(artist_tracks.total >= 3);
+        assert_eq!(artist_tracks.items.len(), 2);
+    }
+
+    #[test]
+    fn compilation_tracks_with_different_artists_share_one_album_detail() {
+        let connection = database();
+        for (index, artist) in ["Vocalist A", "Vocalist B"].into_iter().enumerate() {
+            let path = format!(r"D:\Compilation\shared-{index}.flac");
+            connection
+                .execute(
+                    r#"
+                    INSERT INTO tracks(
+                      id, title, artist, album, duration_ms, path, subsong, added_at
+                    ) VALUES (?1, ?2, ?3, 'Shared Soundtrack', 1000, ?4, 0, ?5)
+                    "#,
+                    params![
+                        stable_track_id(&path),
+                        format!("Song {index}"),
+                        artist,
+                        path,
+                        chrono::Utc::now().to_rfc3339()
+                    ],
+                )
+                .unwrap();
+        }
+
+        let albums = list_albums(&connection, Some("Shared Soundtrack"), 0, 10).unwrap();
+        assert_eq!(albums.total, 1);
+        assert_eq!(albums.items[0].track_count, 2);
+        assert_eq!(albums.items[0].artist, "多位艺人");
+        let detail = list_collection_tracks(
+            &connection,
+            &PlaybackSource::Album {
+                album_id: albums.items[0].id.clone(),
+            },
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(detail.total, 2);
+        assert_eq!(detail.items.len(), 2);
+    }
+
+    #[test]
+    fn library_sort_modes_are_applied_server_side() {
+        let connection = database();
+        let tracks = list_tracks_sorted(&connection, "tracks", None, Some("title:asc"), 0, 50)
+            .unwrap()
+            .items;
+        assert!(tracks
+            .windows(2)
+            .all(|pair| pair[0].title.to_lowercase() <= pair[1].title.to_lowercase()));
+
+        for sort in ["artist:asc", "album:asc", "year:desc", "recent:desc"] {
+            assert_eq!(
+                list_tracks_sorted(&connection, "tracks", None, Some(sort), 0, 50)
+                    .unwrap()
+                    .total,
+                12
+            );
+        }
+        for sort in [
+            "title:asc",
+            "artist:asc",
+            "year:desc",
+            "trackCount:desc",
+            "recent:desc",
+        ] {
+            assert_eq!(
+                list_albums_sorted(&connection, None, Some(sort), 0, 50)
+                    .unwrap()
+                    .total,
+                4
+            );
+        }
+        for sort in ["name:asc", "trackCount:desc", "albumCount:desc"] {
+            assert_eq!(
+                list_artists_sorted(&connection, None, Some(sort), 0, 50)
+                    .unwrap()
+                    .total,
+                4
+            );
+        }
+    }
+
+    #[test]
+    fn track_location_uses_the_same_filter_and_sort_as_the_visible_page() {
+        let connection = database();
+        for (view, query, sort) in [
+            ("tracks", None, Some("title:asc")),
+            ("tracks", None, Some("year:desc")),
+            ("favorites", None, Some("artist:asc")),
+            ("tracks", Some("electronic"), Some("title:asc")),
+            ("tracks", Some("electronic"), None),
+        ] {
+            let page = list_tracks_sorted(&connection, view, query, sort, 0, 500).unwrap();
+            assert!(!page.items.is_empty());
+            for (index, track) in page.items.iter().enumerate() {
+                let located = locate_track_sorted(&connection, &track.id, view, query, sort)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    located.track_index, index as u64,
+                    "wrong position for {} in {view:?}/{query:?}/{sort:?}",
+                    track.title
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn library_playback_context_uses_the_visible_sort_and_filter() {
+        let connection = database();
+        for (view, query, sort) in [
+            ("tracks", None, "title:asc"),
+            ("tracks", None, "year:desc"),
+            ("favorites", None, "artist:asc"),
+            ("tracks", Some("electronic"), "title:asc"),
+        ] {
+            let visible = list_tracks_sorted(&connection, view, query, Some(sort), 0, 500)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>();
+            let source = PlaybackSource::Library {
+                view: Some(view.to_owned()),
+                query: query.map(str::to_owned),
+                sort: Some(serde_json::Value::String(sort.to_owned())),
+            };
+
+            assert_eq!(
+                resolve_playback_source(&connection, &source).unwrap(),
+                visible
+            );
+        }
+    }
+
+    #[test]
+    fn similar_radio_excludes_the_queue_and_relaxes_to_the_library() {
+        let connection = database();
+        let tracks = list_tracks(&connection, "tracks", None, 0, 50)
+            .unwrap()
+            .items;
+        let current = tracks[0].id.clone();
+        let excluded = tracks
+            .iter()
+            .take(3)
+            .map(|track| track.id.clone())
+            .collect::<Vec<_>>();
+        let candidates = similar_track_candidates(&connection, &current, &excluded, 30).unwrap();
+
+        assert!(!candidates.is_empty());
+        assert!(candidates.iter().all(|id| !excluded.contains(id)));
+        assert!(candidates.len() <= 30);
+    }
+
+    #[test]
+    fn playlist_crud_collision_and_item_paging_are_deterministic() {
+        let mut connection = database();
+        let first = create_playlist(&connection, "Road", Some("one")).unwrap();
+        let second = create_playlist(&connection, "road", None).unwrap();
+        assert_eq!(first.name, "Road");
+        assert_eq!(second.name, "road (2)");
+
+        let ids = list_tracks(&connection, "tracks", None, 0, 5)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|track| track.id)
+            .collect::<Vec<_>>();
+        let added = add_playlist_tracks(&mut connection, &first.id, &ids).unwrap();
+        let page = playlist_items(&connection, &first.id, 1, 2).unwrap();
+        assert_eq!(added.track_count, 5);
+        assert_eq!(page.total, 5);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].position, 1);
+
+        let removed = remove_playlist_items(&mut connection, &first.id, &[1, 3]).unwrap();
+        let compacted = playlist_items(&connection, &first.id, 0, 10).unwrap();
+        assert_eq!(removed.track_count, 3);
+        assert_eq!(
+            compacted
+                .items
+                .iter()
+                .map(|item| item.position)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        let renamed = rename_playlist(&connection, &first.id, "Focus Current").unwrap();
+        assert_eq!(renamed.name, "Focus Current (2)");
+        assert!(delete_playlist(&connection, &second.id).unwrap());
+        assert!(!delete_playlist(&connection, &second.id).unwrap());
+    }
+
+    #[test]
+    fn queue_pages_preserve_101_items_without_truncation() {
+        let mut connection = database();
+        let ids = insert_numbered_tracks(&mut connection, 101);
+
+        let queue = replace_queue(&mut connection, &ids).unwrap();
+        let first = queue_page(&connection, 0, 100, false).unwrap();
+        let second = queue_page(&connection, 100, 100, false).unwrap();
+
+        assert_eq!(queue.total, 101);
+        assert_eq!(first.items.len(), 100);
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].track.id, ids[100]);
+    }
+
+    #[test]
+    fn queue_accepts_more_than_5001_items_and_rolls_back_failed_replace() {
+        let mut connection = database();
+        let ids = insert_numbered_tracks(&mut connection, 5_021);
+        let initial = replace_queue(&mut connection, &ids).unwrap();
+        let tail = queue_page(&connection, 5_000, 500, true).unwrap();
+
+        assert_eq!(initial.total, 5_021);
+        assert_eq!(tail.items.len(), 21);
+        assert!(tail.autoplay_similar);
+        assert_eq!(tail.items[0].track.id, ids[5_000]);
+
+        let error =
+            replace_queue(&mut connection, &[ids[0].clone(), "missing".into()]).unwrap_err();
+        let after = queue(&connection).unwrap();
+        assert_eq!(error.code, "not_found");
+        assert_eq!(after.revision, initial.revision);
+        assert_eq!(after.total, initial.total);
+        assert_eq!(after.items[0].track.id, ids[0]);
+        assert_eq!(
+            after.items.last().unwrap().track.id,
+            ids.last().unwrap().as_str()
+        );
+    }
+
+    #[test]
+    fn queue_remove_and_move_rebuild_positions_atomically() {
+        let mut connection = database();
+        let ids = insert_numbered_tracks(&mut connection, 4);
+        replace_queue(&mut connection, &ids).unwrap();
+
+        let moved = move_queue_item(&mut connection, 0, 3).unwrap();
+        assert_eq!(moved.items[3].track.id, ids[0]);
+        let removed = remove_queue_item(&mut connection, 1).unwrap();
+        assert_eq!(removed.total, 3);
+        assert_eq!(
+            removed
+                .items
+                .iter()
+                .map(|item| item.position)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn queue_generation_migration_preserves_legacy_queue() {
+        let connection = database();
+        let ids = list_tracks(&connection, "tracks", None, 0, 3)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|track| track.id)
+            .collect::<Vec<_>>();
+        connection
+            .execute("DELETE FROM queue_generations", [])
+            .unwrap();
+        connection.execute("DELETE FROM queue", []).unwrap();
+        for (position, track_id) in ids.iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO queue(position, track_id) VALUES (?1, ?2)",
+                    params![position as u64, track_id],
+                )
+                .unwrap();
+        }
+
+        ensure_queue_schema_v2(&connection).unwrap();
+        let migrated = queue(&connection).unwrap();
+
+        assert_eq!(migrated.total, 3);
+        assert_eq!(
+            migrated
+                .items
+                .iter()
+                .map(|item| item.track.id.as_str())
+                .collect::<Vec<_>>(),
+            ids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -797,6 +3646,13 @@ mod tests {
             album: "Real Album".into(),
             duration_ms: 123_000,
             path: r"D:\Music\Real Track.flac".into(),
+            file_size: None,
+            modified_at: None,
+            embedded_synced_lyrics: None,
+            embedded_lyrics: None,
+            lyrics_text: None,
+            lyrics_source: None,
+            lyrics_synced: false,
             artwork_url: None,
             track_number: Some(1),
             disc_number: Some(1),
@@ -835,5 +3691,196 @@ mod tests {
         assert_eq!(committed.track_count, 0);
         assert_eq!(summary(&connection).unwrap().track_count, 0);
         assert!(queue(&connection).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn startup_cleanup_recovers_empty_snapshot_and_preserves_real_playlists() {
+        let mut connection = database();
+        connection
+            .execute(
+                "INSERT INTO playlists(id, name, description, updated_at) VALUES (?1, ?2, NULL, ?3)",
+                params![
+                    "user-playlist",
+                    "User playlist",
+                    chrono::Utc::now().to_rfc3339()
+                ],
+            )
+            .unwrap();
+        begin_snapshot(&mut connection, "empty-snapshot").unwrap();
+        ingest_snapshot_page(&mut connection, "empty-snapshot", &[], true).unwrap();
+
+        let cleanup = remove_legacy_demo_data(&mut connection).unwrap();
+
+        assert_eq!(
+            cleanup,
+            LegacyDemoCleanup {
+                tracks: 0,
+                playlists: 2,
+                fts_rows: 0,
+            }
+        );
+        assert_eq!(summary(&connection).unwrap().track_count, 0);
+        assert_eq!(
+            playlists(&connection)
+                .unwrap()
+                .into_iter()
+                .map(|playlist| playlist.id)
+                .collect::<Vec<_>>(),
+            vec!["user-playlist"]
+        );
+        assert_eq!(
+            remove_legacy_demo_data(&mut connection).unwrap(),
+            LegacyDemoCleanup::default()
+        );
+    }
+
+    #[test]
+    fn managed_scan_accepts_multiple_subsongs_from_one_cue_path() {
+        let mut connection = database();
+        let root_path = std::env::temp_dir().join(format!("foobaka-root-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root_path).unwrap();
+        let cue_path = root_path.join("album.cue");
+        std::fs::write(&cue_path, b"FILE \"album.flac\" WAVE").unwrap();
+        let root = add_library_root(&connection, &root_path).unwrap();
+        let generation = begin_scan_generation(&connection, &root.id).unwrap();
+        let make_track = |subsong, title: &str| IncomingTrack {
+            subsong,
+            title: title.into(),
+            artist: "Cue Artist".into(),
+            album: "Cue Album".into(),
+            duration_ms: 60_000,
+            path: cue_path.to_string_lossy().into_owned(),
+            file_size: Some(32),
+            modified_at: Some("1".into()),
+            embedded_synced_lyrics: None,
+            embedded_lyrics: None,
+            lyrics_text: None,
+            lyrics_source: None,
+            lyrics_synced: false,
+            artwork_url: None,
+            track_number: Some(subsong + 1),
+            disc_number: Some(1),
+            year: Some(2026),
+            genre: Some("Test".into()),
+            favorite: false,
+        };
+        let tracks = [make_track(0, "Part One"), make_track(1, "Part Two")];
+
+        let imported =
+            commit_root_scan(&mut connection, &generation, &root.id, &tracks, &[], 1, 0).unwrap();
+
+        assert_eq!(imported, 2);
+        assert_eq!(list_library_roots(&connection).unwrap()[0].track_count, 2);
+        assert_ne!(
+            stable_track_id_for_subsong(&tracks[0].path, 0),
+            stable_track_id_for_subsong(&tracks[1].path, 1)
+        );
+        std::fs::remove_dir_all(&root_path).unwrap();
+    }
+
+    #[test]
+    fn managed_scan_persists_rejected_candidate_stamps() {
+        let mut connection = database();
+        let root_path = std::env::temp_dir().join(format!("foobaka-root-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root_path).unwrap();
+        let root = add_library_root(&connection, &root_path).unwrap();
+        let generation = begin_scan_generation(&connection, &root.id).unwrap();
+        let rejection = ScanRejection {
+            path_key: "e:/music/unsupported.cue".into(),
+            file_size: 42,
+            modified_at: "1234".into(),
+        };
+
+        commit_root_scan(
+            &mut connection,
+            &generation,
+            &root.id,
+            &[],
+            std::slice::from_ref(&rejection),
+            1,
+            1,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cached_rejections_for_root(&connection, &root.id).unwrap(),
+            vec![rejection]
+        );
+        std::fs::remove_dir_all(&root_path).unwrap();
+    }
+
+    #[test]
+    fn foobaka_queue_replacement_increments_revision() {
+        let mut connection = database();
+        let ids = list_tracks(&connection, "tracks", None, 0, 3)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|track| track.id)
+            .collect::<Vec<_>>();
+
+        let first = replace_queue(&mut connection, &ids[..2]).unwrap();
+        let second = replace_queue(&mut connection, &ids[1..]).unwrap();
+
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.total, 2);
+        assert_eq!(second.revision, 2);
+        assert_eq!(second.total, 2);
+    }
+
+    #[test]
+    fn migration_commit_suffixes_duplicate_playlist_names_atomically() {
+        let mut connection = database();
+        let media_path =
+            std::env::temp_dir().join(format!("foobaka-migration-{}.flac", Uuid::new_v4()));
+        std::fs::write(&media_path, b"test").unwrap();
+        let track = IncomingTrack {
+            subsong: 0,
+            title: "Imported".into(),
+            artist: "Legacy".into(),
+            album: "Legacy Album".into(),
+            duration_ms: 1_000,
+            path: media_path.to_string_lossy().into_owned(),
+            file_size: Some(4),
+            modified_at: None,
+            embedded_synced_lyrics: None,
+            embedded_lyrics: None,
+            lyrics_text: None,
+            lyrics_source: None,
+            lyrics_synced: false,
+            artwork_url: None,
+            track_number: Some(1),
+            disc_number: Some(1),
+            year: None,
+            genre: None,
+            favorite: false,
+        };
+        let status = create_migration_run(&connection, Some("legacy")).unwrap();
+        let migration_id = status.id.unwrap();
+        let inputs = [
+            MigrationPlaylistInput {
+                source_index: 0,
+                name: "Focus Current".into(),
+                items: vec![track.clone()],
+            },
+            MigrationPlaylistInput {
+                source_index: 1,
+                name: "Focus Current".into(),
+                items: vec![track.clone()],
+            },
+        ];
+        stage_migration(&mut connection, &migration_id, &[], &[track], &inputs).unwrap();
+
+        let completed = commit_migration(&mut connection, &migration_id).unwrap();
+        let names = playlists(&connection)
+            .unwrap()
+            .into_iter()
+            .map(|playlist| playlist.name)
+            .collect::<Vec<_>>();
+
+        assert_eq!(completed.state, MigrationLifecycle::Completed);
+        assert!(names.iter().any(|name| name == "Focus Current (2)"));
+        assert!(names.iter().any(|name| name == "Focus Current (3)"));
+        std::fs::remove_file(media_path).unwrap();
     }
 }

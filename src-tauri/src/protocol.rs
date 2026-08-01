@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 pub mod kind {
@@ -25,6 +25,10 @@ pub enum ClientFrame {
         protocol_version: u32,
         token: String,
         client: String,
+        backend_instance_id: String,
+        bridge_version: String,
+        foobar_version: String,
+        architecture: String,
         capabilities: Vec<String>,
     },
     Response {
@@ -56,6 +60,7 @@ pub enum ClientFrame {
 pub enum ServerFrame {
     Welcome {
         session: String,
+        backend_instance_id: String,
         capabilities: Vec<String>,
     },
     Request {
@@ -124,6 +129,10 @@ where
                 protocol_version: body.v,
                 token: body.token,
                 client: body.client,
+                backend_instance_id: body.backend_instance_id,
+                bridge_version: body.bridge_version,
+                foobar_version: body.foobar_version,
+                architecture: body.architecture,
                 capabilities: body.capabilities,
             })
         }
@@ -183,6 +192,7 @@ where
     match frame {
         ServerFrame::Welcome {
             session,
+            backend_instance_id,
             capabilities,
         } => {
             write_raw_frame(
@@ -192,6 +202,7 @@ where
                     v: PROTOCOL_VERSION,
                     message_type: "welcome",
                     session,
+                    backend_instance_id,
                     capabilities,
                     limits: LimitsEnvelope {
                         max_payload_bytes: MAX_FRAME_BYTES,
@@ -281,6 +292,14 @@ struct HelloEnvelope {
     message_type: String,
     token: String,
     client: String,
+    #[serde(default, rename = "backendInstanceId")]
+    backend_instance_id: String,
+    #[serde(default, rename = "bridgeVersion")]
+    bridge_version: String,
+    #[serde(default, rename = "foobarVersion")]
+    foobar_version: String,
+    #[serde(default)]
+    architecture: String,
     #[serde(default)]
     capabilities: Vec<String>,
 }
@@ -334,6 +353,8 @@ struct WelcomeEnvelope<'a> {
     #[serde(rename = "type")]
     message_type: &'static str,
     session: &'a str,
+    #[serde(rename = "backendInstanceId")]
+    backend_instance_id: &'a str,
     capabilities: &'a [String],
     limits: LimitsEnvelope,
 }
@@ -399,7 +420,7 @@ mod tests {
         assert_eq!(
             decoded,
             json!({
-                "v": 1,
+                "v": 2,
                 "type": "request",
                 "id": "req-7",
                 "method": "player.seek",

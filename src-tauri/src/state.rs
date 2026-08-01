@@ -1,14 +1,17 @@
 use crate::{
+    backend::BackendManager,
     db,
     error::{ApiError, ApiResult},
     models::{AppInfo, PlayerState},
     rpc::BridgeRpc,
+    scanner::LibraryScanner,
     session::{AppPaths, PipeRuntime, SessionDescriptor},
     settings::AppSettings,
 };
 use parking_lot::{Mutex, RwLock};
 use rusqlite::Connection;
 use std::{
+    collections::VecDeque,
     io::Write,
     sync::{Arc, OnceLock},
 };
@@ -19,28 +22,56 @@ static OPERATIONAL_LOG_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 
 pub struct AppState {
     pub database: Arc<Mutex<Connection>>,
+    /// Serializes every mutation of Foobaka's managed playback queue. The
+    /// Bridge revision is optimistic-concurrency state, so two otherwise valid
+    /// writers must never stage replacements against the same base revision.
+    pub queue_mutation: Arc<tokio::sync::Mutex<()>>,
     pub settings: RwLock<AppSettings>,
     pub player: Arc<Mutex<PlayerState>>,
+    pub recent_tracks: Mutex<VecDeque<String>>,
     pub paths: AppPaths,
     pub session: SessionDescriptor,
     pub pipe: PipeRuntime,
     pub rpc: BridgeRpc,
+    pub backend: Arc<BackendManager>,
+    pub scanner: Arc<LibraryScanner>,
 }
 
 impl AppState {
     pub fn initialize(app: &tauri::AppHandle) -> ApiResult<Self> {
         let paths = AppPaths::resolve(app)?;
         initialize_process_logging()?;
-        let settings = AppSettings::load(&paths.settings_file).unwrap_or_else(|error| {
+        let mut settings = AppSettings::load(&paths.settings_file).unwrap_or_else(|error| {
             tracing::warn!(%error, "settings file is invalid; using defaults");
             AppSettings::default()
         });
+        let backend_instance_id = settings
+            .backend_instance_id
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if settings.backend_instance_id.as_deref() != Some(&backend_instance_id) {
+            settings.backend_instance_id = Some(backend_instance_id.clone());
+            settings.save(&paths.settings_file)?;
+        }
         let mut database = db::open(&paths.database_file)?;
-        db::seed_demo_if_empty(&mut database)?;
+        let demo_cleanup = db::remove_legacy_demo_data(&mut database)?;
+        if demo_cleanup.total() > 0 {
+            tracing::info!(
+                tracks = demo_cleanup.tracks,
+                playlists = demo_cleanup.playlists,
+                fts_rows = demo_cleanup.fts_rows,
+                "removed legacy prototype demo data"
+            );
+        }
         let version = app.package_info().version.to_string();
-        let session = SessionDescriptor::create(&version);
+        let session = SessionDescriptor::create(&version, &backend_instance_id);
         session.write(&paths.session_file)?;
         let pipe = PipeRuntime::new(&session.pipe_name);
+        let backend = BackendManager::new(paths.clone());
+        let database = Arc::new(Mutex::new(database));
+        let rpc = BridgeRpc::new();
+        let scanner = LibraryScanner::new(database.clone(), rpc.clone());
 
         tracing::info!(
             version = %version,
@@ -53,13 +84,17 @@ impl AppState {
         append_operational_log("core initialized");
 
         Ok(Self {
-            database: Arc::new(Mutex::new(database)),
+            database,
+            queue_mutation: Arc::new(tokio::sync::Mutex::new(())),
             settings: RwLock::new(settings),
             player: Arc::new(Mutex::new(PlayerState::default())),
+            recent_tracks: Mutex::new(VecDeque::with_capacity(100)),
             paths,
             session,
             pipe,
-            rpc: BridgeRpc::new(),
+            rpc,
+            backend,
+            scanner,
         })
     }
 
@@ -75,6 +110,9 @@ impl AppState {
     }
 
     pub fn cleanup(&self) {
+        if let Err(error) = self.backend.stop() {
+            tracing::warn!(%error, "could not stop managed foobar2000 backend");
+        }
         self.pipe.request_shutdown();
         let marker = self
             .paths

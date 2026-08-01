@@ -1,0 +1,855 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="1129"
+   height="1137"
+   viewBox="0 0 1129 1137"
+   role="img"
+   aria-labelledby="title desc"
+   version="1.1"
+   id="svg59"
+   sodipodi:docname="Fooboreal-icon-layered.svg"
+   inkscape:version="1.4 (86a8ad7, 2024-10-11)"
+   inkscape:export-filename="Fooboreal-icon-layered.png"
+   inkscape:export-xdpi="96"
+   inkscape:export-ydpi="96"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns:xlink="http://www.w3.org/1999/xlink"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg"
+   xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+   xmlns:cc="http://creativecommons.org/ns#"
+   xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <sodipodi:namedview
+     id="namedview59"
+     pagecolor="#ffffff"
+     bordercolor="#000000"
+     borderopacity="0.25"
+     inkscape:showpageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:zoom="0.46969697"
+     inkscape:cx="225.67742"
+     inkscape:cy="521.6129"
+     inkscape:window-width="2560"
+     inkscape:window-height="1476"
+     inkscape:window-x="-12"
+     inkscape:window-y="-12"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="icon-tile" />
+  <title
+     id="title">Fooboreal layered icon</title>
+  <desc
+     id="desc">A north star, orbit and waveform mark split into editable SVG layers.</desc>
+  <defs
+     id="defs39">
+    <!-- Canvas and tile palettes are deliberately separate so either layer can be hidden. -->
+    <linearGradient
+       id="canvasGradient"
+       x1="0"
+       y1="0"
+       x2="1"
+       y2="1">
+      <stop
+         offset="0"
+         stop-color="#020d22"
+         id="stop1" />
+      <stop
+         offset="0.52"
+         stop-color="#061735"
+         id="stop2" />
+      <stop
+         offset="1"
+         stop-color="#0a2248"
+         id="stop3" />
+    </linearGradient>
+    <radialGradient
+       id="canvasVignette"
+       cx="0.5"
+       cy="0.43000001"
+       r="0.72000003">
+      <stop
+         offset="0"
+         stop-color="#0c2851"
+         stop-opacity="0.18"
+         id="stop4" />
+      <stop
+         offset="0.72"
+         stop-color="#030e24"
+         stop-opacity="0.08"
+         id="stop5" />
+      <stop
+         offset="1"
+         stop-color="#000817"
+         stop-opacity="0.52"
+         id="stop6" />
+    </radialGradient>
+    <linearGradient
+       id="tileGradient"
+       x1="198.68019"
+       y1="57.297356"
+       x2="1082.4147"
+       y2="1190.2903"
+       gradientTransform="scale(0.99647576,1.0035367)"
+       gradientUnits="userSpaceOnUse">
+      <stop
+         offset="0"
+         stop-color="#122a50"
+         id="stop7" />
+      <stop
+         offset="0.5"
+         stop-color="#0a1b38"
+         id="stop8" />
+      <stop
+         offset="1"
+         stop-color="#06122c"
+         id="stop9" />
+    </linearGradient>
+    <radialGradient
+       id="tileLight"
+       cx="585.03204"
+       cy="491.02094"
+       r="818.43463"
+       gradientTransform="scale(0.99638988,1.0036232)"
+       fx="585.03204"
+       fy="491.02094"
+       gradientUnits="userSpaceOnUse">
+      <stop
+         offset="0"
+         stop-color="#173865"
+         stop-opacity="0.28"
+         id="stop10" />
+      <stop
+         offset="0.65"
+         stop-color="#0b1d3b"
+         stop-opacity="0.08"
+         id="stop11" />
+      <stop
+         offset="1"
+         stop-color="#020b20"
+         stop-opacity="0.33"
+         id="stop12" />
+    </radialGradient>
+    <linearGradient
+       id="tileStroke"
+       x1="62.721043"
+       y1="57.297356"
+       x2="1195.714"
+       y2="1190.2903"
+       gradientTransform="scale(0.99647576,1.0035367)"
+       gradientUnits="userSpaceOnUse">
+      <stop
+         offset="0"
+         stop-color="#5b78b7"
+         id="stop13" />
+      <stop
+         offset="0.3"
+         stop-color="#314f87"
+         id="stop14" />
+      <stop
+         offset="0.72"
+         stop-color="#203a6b"
+         id="stop15" />
+      <stop
+         offset="1"
+         stop-color="#152c56"
+         id="stop16" />
+    </linearGradient>
+    <linearGradient
+       id="orbitGradient"
+       x1="0.1"
+       y1="0.050000001"
+       x2="0.92000002"
+       y2="0.92000002">
+      <stop
+         offset="0"
+         stop-color="#d9ebff"
+         id="stop17" />
+      <stop
+         offset="0.18"
+         stop-color="#74adff"
+         id="stop18" />
+      <stop
+         offset="0.52"
+         stop-color="#3c8dff"
+         id="stop19" />
+      <stop
+         offset="0.84"
+         stop-color="#9876ff"
+         id="stop20" />
+      <stop
+         offset="1"
+         stop-color="#c791ff"
+         id="stop21" />
+    </linearGradient>
+    <linearGradient
+       id="waveGradient"
+       x1="0"
+       y1="0"
+       x2="0.80000001"
+       y2="1">
+      <stop
+         offset="0"
+         stop-color="#ad8bff"
+         id="stop22" />
+      <stop
+         offset="0.48"
+         stop-color="#b587ff"
+         id="stop23" />
+      <stop
+         offset="1"
+         stop-color="#6d93ff"
+         id="stop24" />
+    </linearGradient>
+    <linearGradient
+       id="starGradient"
+       x1="672.9679"
+       y1="241.14375"
+       x2="672.9679"
+       y2="825.30981"
+       gradientTransform="scale(0.93466572,1.0699012)"
+       gradientUnits="userSpaceOnUse">
+      <stop
+         offset="0"
+         stop-color="#ffffff"
+         id="stop25" />
+      <stop
+         offset="0.46"
+         stop-color="#eef7ff"
+         id="stop26" />
+      <stop
+         offset="1"
+         stop-color="#b9d8ff"
+         id="stop27" />
+    </linearGradient>
+    <radialGradient
+       id="starCore"
+       cx="0.5"
+       cy="0.5"
+       r="0.60000002">
+      <stop
+         offset="0"
+         stop-color="#ffffff"
+         id="stop28" />
+      <stop
+         offset="0.55"
+         stop-color="#eef8ff"
+         id="stop29" />
+      <stop
+         offset="1"
+         stop-color="#9dc4ff"
+         stop-opacity="0.8"
+         id="stop30" />
+    </radialGradient>
+    <filter
+       id="tileShadow"
+       x="-0.03809524"
+       y="-0.038162544"
+       width="1.0761905"
+       height="1.0763251">
+      <feGaussianBlur
+         stdDeviation="18"
+         id="feGaussianBlur30" />
+    </filter>
+    <filter
+       id="softGlowBlue"
+       x="-0.4645279"
+       y="-0.49353371"
+       width="1.9290558"
+       height="1.9870674">
+      <feGaussianBlur
+         stdDeviation="13"
+         result="blur"
+         id="feGaussianBlur31" />
+      <feColorMatrix
+         in="blur"
+         type="matrix"
+         values="0 0 0 0 0.16  0 0 0 0 0.49  0 0 0 0 1  0 0 0 0.82 0"
+         result="blueBlur"
+         id="feColorMatrix31" />
+      <feMerge
+         id="feMerge32">
+        <feMergeNode
+           in="blueBlur"
+           id="feMergeNode31" />
+        <feMergeNode
+           in="SourceGraphic"
+           id="feMergeNode32" />
+      </feMerge>
+    </filter>
+    <filter
+       id="softGlowViolet"
+       x="-0.66489885"
+       y="-0.21666667"
+       width="2.3285109"
+       height="1.4333333">
+      <feGaussianBlur
+         stdDeviation="11"
+         result="blur"
+         id="feGaussianBlur32" />
+      <feColorMatrix
+         in="blur"
+         type="matrix"
+         values="0 0 0 0 0.45  0 0 0 0 0.28  0 0 0 0 1  0 0 0 0.78 0"
+         result="violetBlur"
+         id="feColorMatrix32" />
+      <feMerge
+         id="feMerge34">
+        <feMergeNode
+           in="violetBlur"
+           id="feMergeNode33" />
+        <feMergeNode
+           in="SourceGraphic"
+           id="feMergeNode34" />
+      </feMerge>
+    </filter>
+    <filter
+       id="starGlow"
+       x="-0.12897196"
+       y="-0.12897196"
+       width="1.2579439"
+       height="1.2579439">
+      <feGaussianBlur
+         stdDeviation="18"
+         result="outer"
+         id="feGaussianBlur34" />
+      <feGaussianBlur
+         in="SourceGraphic"
+         stdDeviation="5"
+         result="inner"
+         id="feGaussianBlur35" />
+      <feMerge
+         id="feMerge37">
+        <feMergeNode
+           in="outer"
+           id="feMergeNode35" />
+        <feMergeNode
+           in="inner"
+           id="feMergeNode36" />
+        <feMergeNode
+           in="SourceGraphic"
+           id="feMergeNode37" />
+      </feMerge>
+    </filter>
+    <filter
+       id="nodeGlow"
+       x="-0.47045455"
+       y="-0.47045455"
+       width="1.9409091"
+       height="1.9409091">
+      <feGaussianBlur
+         stdDeviation="8"
+         result="blur"
+         id="feGaussianBlur37" />
+      <feMerge
+         id="feMerge39">
+        <feMergeNode
+           in="blur"
+           id="feMergeNode38" />
+        <feMergeNode
+           in="SourceGraphic"
+           id="feMergeNode39" />
+      </feMerge>
+    </filter>
+    <path
+       id="orbitTop"
+       d="m 307,359 a 408,408 0 0 1 649,10" />
+    <path
+       id="orbitBottom"
+       d="m 243,489 a 408,408 0 0 0 405,524" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#orbitGradient"
+       id="linearGradient59"
+       x1="1391.3009"
+       y1="545.46887"
+       x2="1419.2291"
+       y2="575.09998"
+       gradientTransform="matrix(0.58722022,0,0,1.7029386,-676.7313,296.94664)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#orbitGradient"
+       id="linearGradient60"
+       x1="1277.2419"
+       y1="608.43408"
+       x2="1299.2449"
+       y2="631.77863"
+       gradientTransform="matrix(0.76540997,0,0,1.6700814,-832.25442,214.25581)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#orbitGradient"
+       id="linearGradient61"
+       x1="784.28699"
+       y1="885.41095"
+       x2="896.41357"
+       y2="1004.3746"
+       gradientTransform="scale(1.0033134,0.99669751)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#orbitGradient"
+       id="linearGradient10"
+       x1="67.04908"
+       y1="268.82892"
+       x2="593.6283"
+       y2="827.5166"
+       gradientTransform="scale(1.9495736,0.51293268)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#orbitGradient"
+       id="linearGradient11"
+       x1="126.1345"
+       y1="249.57909"
+       x2="881.16644"
+       y2="1050.6497"
+       gradientTransform="scale(0.88391624,1.1313289)"
+       gradientUnits="userSpaceOnUse" />
+    <radialGradient
+       inkscape:collect="always"
+       xlink:href="#starCore"
+       id="radialGradient11"
+       cx="307"
+       cy="359"
+       r="28.200001"
+       fx="307"
+       fy="359"
+       gradientUnits="userSpaceOnUse" />
+    <radialGradient
+       inkscape:collect="always"
+       xlink:href="#starCore"
+       id="radialGradient12"
+       cx="632.25385"
+       cy="602.93225"
+       r="158.99548"
+       gradientTransform="scale(0.9924811,1.0075759)"
+       fx="632.25385"
+       fy="602.93225"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#waveGradient"
+       id="linearGradient12"
+       x1="1609.2496"
+       y1="232.48802"
+       x2="1694.2052"
+       y2="338.68256"
+       gradientTransform="scale(0.59996908,1.6667526)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#waveGradient"
+       id="linearGradient13"
+       x1="376.50586"
+       y1="1507.7747"
+       x2="397.52014"
+       y2="1534.0425"
+       gradientTransform="scale(2.6267851,0.38069349)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#waveGradient"
+       id="linearGradient14"
+       x1="263.61792"
+       y1="2221.9849"
+       x2="292.90271"
+       y2="2258.5908"
+       gradientTransform="scale(3.660601,0.27317918)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#waveGradient"
+       id="linearGradient15"
+       x1="266.78702"
+       y1="2275.3242"
+       x2="295.1842"
+       y2="2310.8208"
+       gradientTransform="scale(3.5496479,0.28171808)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#waveGradient"
+       id="linearGradient16"
+       x1="353.16748"
+       y1="1873.049"
+       x2="375.36658"
+       y2="1900.7979"
+       gradientTransform="scale(2.7748874,0.36037499)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#waveGradient"
+       id="linearGradient17"
+       x1="809.263"
+       y1="671.69513"
+       x2="913.17682"
+       y2="801.5874"
+       gradientTransform="scale(1.1702006,0.85455436)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#waveGradient"
+       id="linearGradient18"
+       x1="1219.8748"
+       y1="529.36853"
+       x2="1338.1016"
+       y2="677.15216"
+       gradientTransform="scale(0.75786475,1.3194967)"
+       gradientUnits="userSpaceOnUse" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#waveGradient"
+       id="linearGradient19"
+       x1="1115.6018"
+       y1="208.80057"
+       x2="1534.1283"
+       y2="731.95862"
+       gradientTransform="scale(0.73439436,1.3616662)"
+       gradientUnits="userSpaceOnUse" />
+  </defs>
+  <!-- Layer 1: page/background. Hide this group for a transparent export. -->
+  <g
+     id="background"
+     inkscape:groupmode="layer"
+     inkscape:label="Background"
+     data-layer="background"
+     transform="translate(-62.5,-57.5)" />
+  <!-- Layer 2: rounded-square icon tile. This is independent of the page background. -->
+  <g
+     id="icon-tile"
+     inkscape:groupmode="layer"
+     inkscape:label="Icon tile"
+     data-layer="icon-tile"
+     transform="translate(-62.5,-57.5)">
+    <rect
+       id="tile-base"
+       x="67"
+       y="62"
+       width="1120"
+       height="1128"
+       rx="188"
+       fill="url(#tileGradient)"
+       stroke="url(#tileStroke)"
+       stroke-width="9"
+       style="fill:url(#tileGradient);stroke:url(#tileStroke)" />
+    <rect
+       id="tile-light"
+       x="76"
+       y="71"
+       width="1102"
+       height="1110"
+       rx="180"
+       fill="url(#tileLight)"
+       opacity="0.92"
+       style="fill:url(#tileLight)" />
+    <rect
+       id="tile-inner-edge"
+       x="80"
+       y="75"
+       width="1094"
+       height="1102"
+       rx="176"
+       fill="none"
+       stroke="#6d8ecb"
+       stroke-opacity="0.12"
+       stroke-width="2" />
+  </g>
+  <!-- Layer 3: atmospheric glows, kept separate from the editable marks. -->
+  <g
+     id="effects"
+     inkscape:groupmode="layer"
+     inkscape:label="Effects"
+     data-layer="effects"
+     pointer-events="none"
+     transform="translate(-62.5,-57.5)">
+    <circle
+       cx="628"
+       cy="606"
+       r="214"
+       fill="#55a6ff"
+       opacity="0.07"
+       filter="url(#starGlow)"
+       id="circle39" />
+    <use
+       xlink:href="#orbitTop"
+       fill="none"
+       stroke="#3b8dff"
+       stroke-width="20"
+       stroke-linecap="round"
+       opacity="0.18"
+       filter="url(#softGlowBlue)"
+       id="use39" />
+    <use
+       xlink:href="#orbitBottom"
+       fill="none"
+       stroke="#3b8dff"
+       stroke-width="22"
+       stroke-linecap="round"
+       opacity="0.16"
+       filter="url(#softGlowBlue)"
+       id="use40" />
+    <path
+       d="m 970,392 c 13,33 9,57 35,69 25,11 25,28 3,37 -23,10 -20,31 4,41 14,6 15,14 10,21"
+       fill="none"
+       stroke="#b68aff"
+       stroke-width="20"
+       stroke-linecap="round"
+       opacity="0.18"
+       filter="url(#softGlowViolet)"
+       id="path40" />
+    <path
+       d="m 1032,703 c -24,3 -33,18 -23,36 9,15 -2,29 -20,40 -11,7 -15,23 -19,41 -6,26 -20,47 -41,69"
+       fill="none"
+       stroke="#b68aff"
+       stroke-width="20"
+       stroke-linecap="round"
+       opacity="0.18"
+       filter="url(#softGlowViolet)"
+       id="path41" />
+  </g>
+  <!-- Layer 4: orbit and its markers. -->
+  <g
+     id="orbit"
+     inkscape:groupmode="layer"
+     inkscape:label="Orbit"
+     data-layer="orbit"
+     transform="translate(-62.5,-57.5)">
+    <use
+       id="orbit-top-stroke"
+       xlink:href="#orbitTop"
+       fill="none"
+       stroke="url(#orbitGradient)"
+       stroke-width="9"
+       stroke-linecap="round"
+       filter="url(#softGlowBlue)"
+       style="stroke:url(#linearGradient10)" />
+    <use
+       id="orbit-bottom-stroke"
+       xlink:href="#orbitBottom"
+       fill="none"
+       stroke="url(#orbitGradient)"
+       stroke-width="9"
+       stroke-linecap="round"
+       filter="url(#softGlowBlue)"
+       style="stroke:url(#linearGradient11)" />
+    <g
+       id="orbit-top-node"
+       filter="url(#nodeGlow)">
+      <circle
+         cx="307"
+         cy="359"
+         r="22"
+         fill="url(#starCore)"
+         stroke="#cbe7ff"
+         stroke-width="3"
+         id="circle41"
+         style="fill:url(#radialGradient11)" />
+      <circle
+         cx="307"
+         cy="359"
+         r="13"
+         fill="#6ba7ff"
+         opacity="0.72"
+         id="circle42" />
+    </g>
+    <g
+       id="orbit-left-dots"
+       fill="#bfe0ff"
+       filter="url(#nodeGlow)">
+      <circle
+         cx="284"
+         cy="394"
+         r="5"
+         id="circle43" />
+      <circle
+         cx="271"
+         cy="420"
+         r="5.5"
+         id="circle44" />
+      <circle
+         cx="255"
+         cy="448"
+         r="6"
+         id="circle45" />
+      <circle
+         cx="242"
+         cy="478"
+         r="6.5"
+         id="circle46" />
+    </g>
+    <g
+       id="orbit-bottom-dots"
+       fill="#a6c9ff"
+       filter="url(#nodeGlow)">
+      <circle
+         cx="674"
+         cy="1010"
+         r="5"
+         id="circle47" />
+      <circle
+         cx="708"
+         cy="1007"
+         r="5.5"
+         id="circle48" />
+      <circle
+         cx="742"
+         cy="1000"
+         r="6"
+         id="circle49" />
+      <circle
+         cx="776"
+         cy="989"
+         r="7"
+         id="circle50" />
+      <circle
+         cx="808"
+         cy="976"
+         r="8"
+         id="circle51" />
+      <circle
+         cx="839"
+         cy="959"
+         r="9"
+         id="circle52" />
+      <circle
+         cx="866"
+         cy="939"
+         r="10"
+         id="circle53" />
+      <circle
+         cx="892"
+         cy="915"
+         r="10"
+         id="circle54" />
+    </g>
+    <g
+       id="orbit-bottom-bars"
+       fill="url(#orbitGradient)"
+       filter="url(#softGlowBlue)"
+       style="fill:url(#linearGradient61)"
+       transform="translate(15.967742,4.2580645)">
+      <rect
+         x="138.26869"
+         y="1222.9467"
+         width="20"
+         height="58"
+         rx="10"
+         transform="rotate(-34)"
+         id="rect54"
+         style="fill:url(#linearGradient59)" />
+      <rect
+         x="143.30556"
+         y="1228.1495"
+         width="20.538105"
+         height="44.812984"
+         rx="10.269053"
+         transform="matrix(0.84137531,-0.54045128,0.57799111,0.81604306,0,0)"
+         id="rect55"
+         style="fill:url(#linearGradient60);stroke-width:1.13061" />
+    </g>
+  </g>
+  <!-- Layer 5: north-star foreground mark. -->
+  <g
+     id="north-star"
+     inkscape:groupmode="layer"
+     inkscape:label="North star"
+     data-layer="north-star"
+     filter="url(#starGlow)"
+     transform="translate(-62.5,-57.5)">
+    <path
+       id="star-rays"
+       d="M 628,258 651,568 775,448 663,582 902,606 663,629 775,774 650,642 628,883 605,642 478,774 592,629 356,606 592,582 478,448 605,568 Z"
+       fill="url(#starGradient)"
+       style="fill:url(#starGradient)" />
+    <path
+       id="star-core"
+       d="M 628,474 655,579 759,606 655,634 628,741 600,634 496,606 600,579 Z"
+       fill="url(#starCore)"
+       opacity="0.96"
+       style="fill:url(#radialGradient12)" />
+    <path
+       id="star-horizontal-glint"
+       d="m 352,606 253,-11 23,11 -23,11 z m 276,0 23,-11 255,11 -255,11 z"
+       fill="#ffffff"
+       opacity="0.9" />
+  </g>
+  <!-- Layer 6: right-side waveform / equalizer symbol. -->
+  <g
+     id="waveform"
+     inkscape:groupmode="layer"
+     inkscape:label="Waveform"
+     data-layer="waveform"
+     fill="none"
+     stroke="url(#waveGradient)"
+     stroke-linecap="round"
+     filter="url(#softGlowViolet)"
+     style="stroke:url(#linearGradient19)"
+     transform="translate(-62.5,-57.5)">
+    <path
+       id="waveform-upper"
+       d="m 970,392 c 13,33 9,57 35,69 25,11 25,28 3,37 -23,10 -20,31 4,41 14,6 15,14 10,21"
+       stroke-width="9"
+       style="stroke:url(#linearGradient12)" />
+    <g
+       id="waveform-bars"
+       stroke-width="10"
+       style="stroke:url(#linearGradient17)">
+      <path
+         d="m 994,579 h 59"
+         id="path55"
+         style="stroke:url(#linearGradient13)" />
+      <path
+         d="m 970,612 h 124"
+         id="path56"
+         style="stroke:url(#linearGradient14)" />
+      <path
+         d="m 952,646 h 116"
+         id="path57"
+         style="stroke:url(#linearGradient15)" />
+      <path
+         d="m 985,680 h 67"
+         id="path58"
+         style="stroke:url(#linearGradient16)" />
+    </g>
+    <path
+       id="waveform-lower"
+       d="m 1032,703 c -24,3 -33,18 -23,36 9,15 -2,29 -20,40 -11,7 -15,23 -19,41 -6,26 -20,47 -41,69"
+       stroke-width="9"
+       style="stroke:url(#linearGradient18)" />
+  </g>
+  <!-- Optional guide layer: non-rendering labels for editors and design tools. -->
+  <g
+     id="editor-notes"
+     inkscape:groupmode="layer"
+     inkscape:label="Editor notes"
+     data-layer="editor-notes"
+     display="none"
+     transform="translate(-62.5,-57.5)">
+    <text
+       x="96"
+       y="112"
+       fill="#ffffff"
+       font-family="sans-serif"
+       font-size="20px"
+       id="text58">Toggle background to export transparent artwork</text>
+    <text
+       x="96"
+       y="142"
+       fill="#ffffff"
+       font-family="sans-serif"
+       font-size="20px"
+       id="text59">Icon tile is independent from page background</text>
+  </g>
+  <metadata
+     id="metadata10">
+    <rdf:RDF>
+      <cc:Work
+         rdf:about="">
+        <dc:title>Fooboreal layered icon</dc:title>
+      </cc:Work>
+    </rdf:RDF>
+  </metadata>
+</svg>

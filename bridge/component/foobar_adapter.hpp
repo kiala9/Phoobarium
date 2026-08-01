@@ -3,6 +3,8 @@
 #include "foo_foobaka_bridge/adapter.hpp"
 
 #include <functional>
+#include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -32,13 +34,22 @@ class FoobarAdapter final : public IBridgeAdapter {
 
  private:
   struct SdkCallbacks;
+  struct QueueReplaceStage;
 
   void dispatch_to_foobar_main(std::function<void()> operation);
   void handle_on_foobar_main(RequestEnvelope request);
   void handle_playback_request(const RequestEnvelope& request);
   void handle_library_request(const RequestEnvelope& request);
+  void handle_media_request(const RequestEnvelope& request);
+  void handle_artwork_request(const RequestEnvelope& request);
+  void handle_host_request(const RequestEnvelope& request);
   void handle_playlist_request(const RequestEnvelope& request);
   void handle_queue_request(const RequestEnvelope& request);
+  void handle_audio_request(const RequestEnvelope& request);
+  void enqueue_artwork_job(std::function<void()> job);
+  void drain_artwork_jobs();
+  [[nodiscard]] std::string audio_settings_json() const;
+  void on_audio_settings_changed(std::string_view source);
   [[nodiscard]] IBridgeHost* host() const noexcept;
 
   mutable std::mutex mutex_;
@@ -48,6 +59,14 @@ class FoobarAdapter final : public IBridgeAdapter {
   std::string snapshot_id_;
   std::vector<std::string> snapshot_items_;
   std::uint64_t snapshot_counter_{0};
+  std::uint64_t playback_queue_revision_{0};
+  std::uint64_t queue_transaction_counter_{0};
+  std::unique_ptr<QueueReplaceStage> queue_replace_stage_;
+  std::uint64_t audio_settings_revision_{1};
+  bool suppress_audio_events_{false};
+  std::mutex artwork_jobs_mutex_;
+  std::deque<std::function<void()>> artwork_jobs_;
+  bool artwork_worker_running_{false};
 };
 
 }  // namespace foobaka::bridge::component

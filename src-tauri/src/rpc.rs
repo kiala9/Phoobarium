@@ -27,6 +27,7 @@ struct RpcInner {
     active_generation: AtomicU64,
     connection: RwLock<Option<RpcConnection>>,
     pending: Mutex<HashMap<String, PendingCall>>,
+    capabilities: RwLock<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -48,6 +49,7 @@ impl BridgeRpc {
                 active_generation: AtomicU64::new(0),
                 connection: RwLock::new(None),
                 pending: Mutex::new(HashMap::new()),
+                capabilities: RwLock::new(Vec::new()),
             }),
         }
     }
@@ -58,16 +60,33 @@ impl BridgeRpc {
     }
 
     pub fn attach(&self, writer: mpsc::Sender<ServerFrame>) -> u64 {
+        self.attach_with_capabilities(writer, Vec::new())
+    }
+
+    pub fn attach_with_capabilities(
+        &self,
+        writer: mpsc::Sender<ServerFrame>,
+        capabilities: Vec<String>,
+    ) -> u64 {
         let generation = self.inner.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.fail_all(ApiError::new(
             "NOT_READY",
             "the bridge connection was replaced",
         ));
         *self.inner.connection.write() = Some(RpcConnection { generation, writer });
+        *self.inner.capabilities.write() = capabilities;
         self.inner
             .active_generation
             .store(generation, Ordering::Release);
         generation
+    }
+
+    pub fn supports(&self, capability: &str) -> bool {
+        self.inner
+            .capabilities
+            .read()
+            .iter()
+            .any(|candidate| candidate == capability)
     }
 
     pub fn detach(&self, generation: u64, reason: impl Into<String>) {
@@ -87,6 +106,7 @@ impl BridgeRpc {
             .is_some_and(|connection| connection.generation == generation);
         if should_clear {
             *self.inner.connection.write() = None;
+            self.inner.capabilities.write().clear();
         }
         self.fail_generation(generation, ApiError::new("SHUTTING_DOWN", reason.into()));
     }
@@ -167,13 +187,14 @@ impl BridgeRpc {
         self.resolve(id, Ok(result))
     }
 
-    pub fn resolve_error(
+    pub fn resolve_error_with_details(
         &self,
         id: &str,
         code: impl Into<String>,
         message: impl Into<String>,
+        details: Value,
     ) -> bool {
-        self.resolve(id, Err(ApiError::new(code, message)))
+        self.resolve(id, Err(ApiError::new(code, message).with_details(details)))
     }
 
     fn resolve(&self, id: &str, result: ApiResult<Value>) -> bool {
@@ -224,6 +245,7 @@ impl Default for BridgeRpc {
 pub fn normalize_bridge_error_code(code: &str) -> &'static str {
     match code.trim().to_ascii_uppercase().as_str() {
         "NOT_READY" | "BUSY" => "NOT_READY",
+        "STATE_CONFLICT" | "CONFLICT" => "STATE_CONFLICT",
         "NOT_FOUND" => "NOT_FOUND",
         "INVALID_ARGUMENT" | "INVALID_PARAMS" | "INVALID_ENVELOPE" | "INVALID_JSON" => {
             "INVALID_ARGUMENT"

@@ -4,7 +4,9 @@ export type PageId =
   | "artists"
   | "songs"
   | "playlists"
-  | "search";
+  | "search"
+  | "library"
+  | "audio";
 
 export type Track = {
   id: string;
@@ -17,6 +19,9 @@ export type Track = {
   genre: string;
   hue: number;
   liked: boolean;
+  artworkUrl?: string | null;
+  trackNumber?: number | null;
+  discNumber?: number | null;
 };
 export type Album = {
   id: string;
@@ -26,6 +31,8 @@ export type Album = {
   hue: number;
   trackCount: number;
   description: string;
+  artworkTrackId?: string;
+  trackIds?: string[];
 };
 
 export type Artist = {
@@ -34,6 +41,8 @@ export type Artist = {
   hue: number;
   listeners: string;
   caption: string;
+  artworkTrackId?: string;
+  trackIds?: string[];
 };
 
 export type Playlist = {

@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -133,21 +134,38 @@ void test_limits_and_streaming() {
 
 void test_envelopes() {
   const std::vector<std::string> capabilities{
-      "player.read", "artwork.read"};
+      "player.read", "player.queue.chunked", "player.playback-order",
+      "artwork.read"};
   const auto hello =
       foobaka::bridge::make_hello("0123456789abcdef0123456789abcdef",
-                                  "unit-test", capabilities);
+                                  "unit-test", "backend-unit-test", "0.4.0",
+                                  "2.25.10", "x64", capabilities);
   const auto parsed_hello = foobaka::bridge::parse_handshake(hello);
-  CHECK(parsed_hello.protocol == 1);
+  CHECK(parsed_hello.protocol == 2);
   CHECK(parsed_hello.client == "unit-test");
-  CHECK(parsed_hello.capabilities.size() == 2);
+  CHECK(parsed_hello.backend_instance_id == "backend-unit-test");
+  CHECK(parsed_hello.bridge_version == "0.4.0");
+  CHECK(parsed_hello.capabilities.size() == 4);
+  CHECK(parsed_hello.capabilities[1] == "player.queue.chunked");
+  CHECK(parsed_hello.capabilities[2] == "player.playback-order");
 
   const auto request = foobaka::bridge::parse_request(
-      R"({"v":1,"type":"request","id":"r-1","method":"player.getState","params":{"verbose":true,"fields":["track",{"timing":true}]}})");
+      R"({"v":2,"type":"request","id":"r-1","method":"player.getState","params":{"verbose":true,"fields":["track",{"timing":true}]}})");
   CHECK(request.id == "r-1");
   CHECK(request.method == "player.getState");
   CHECK(request.params_json ==
         R"({"verbose":true,"fields":["track",{"timing":true}]})");
+
+  const auto begin_queue = foobaka::bridge::parse_request(
+      R"({"v":2,"type":"request","id":"queue-begin","method":"player.beginQueueReplace","params":{"baseRevision":7,"total":1200}})");
+  CHECK(begin_queue.method == "player.beginQueueReplace");
+  CHECK(begin_queue.params_json == R"({"baseRevision":7,"total":1200})");
+
+  const auto append_chunk = foobaka::bridge::parse_request(
+      R"({"v":2,"type":"request","id":"queue-append","method":"player.appendQueueChunk","params":{"transactionId":"queue-1","paths":["C:\\Music\\one.flac"],"subsongs":[0]}})");
+  CHECK(append_chunk.method == "player.appendQueueChunk");
+  CHECK(append_chunk.params_json ==
+        R"({"transactionId":"queue-1","paths":["C:\\Music\\one.flac"],"subsongs":[0]})");
 
   const auto event =
       foobaka::bridge::make_event(
@@ -165,6 +183,7 @@ void test_envelopes() {
   };
   constexpr std::array error_codes{
       ErrorCodeCase{ErrorCode::Busy, "NOT_READY"},
+      ErrorCodeCase{ErrorCode::StateConflict, "STATE_CONFLICT"},
       ErrorCodeCase{ErrorCode::NotFound, "NOT_FOUND"},
       ErrorCodeCase{ErrorCode::InvalidParams, "INVALID_ARGUMENT"},
       ErrorCodeCase{ErrorCode::UnknownMethod, "UNSUPPORTED"},
@@ -208,9 +227,9 @@ std::filesystem::path write_session_file(
     const std::filesystem::path& directory, std::string_view pipe_name) {
   const auto path = directory / "session.json";
   std::ofstream output(path, std::ios::binary);
-  output << R"({"protocolVersion":1,"pipeName":")"
+  output << R"({"protocolVersion":2,"pipeName":")"
          << foobaka::bridge::escape_json_string(pipe_name)
-         << R"(","token":"0123456789abcdef0123456789abcdef","pid":1234,"appVersion":"0.1.0","createdAt":"2026-07-30T00:00:00Z","expiresAt":"2026-07-30T12:00:00Z"})";
+         << R"(","token":"0123456789abcdef0123456789abcdef","pid":1234,"appVersion":"0.1.0","backendInstanceId":"backend-unit-test","mode":"managed","createdAt":"2026-07-30T00:00:00Z","expiresAt":"2026-07-30T12:00:00Z"})";
   output.close();
   return path;
 }
@@ -220,10 +239,11 @@ void test_session_discovery() {
   const auto session_path = write_session_file(
       temporary.path(), R"(\\.\pipe\foobaka-next-unit-test)");
   const auto session = foobaka::bridge::discover_session(session_path);
-  CHECK(session.protocol_version == 1);
+  CHECK(session.protocol_version == 2);
   CHECK(session.process_id == 1234);
   CHECK(session.endpoint == R"(\\.\pipe\foobaka-next-unit-test)");
   CHECK(session.app_version == "0.1.0");
+  CHECK(session.backend_instance_id == "backend-unit-test");
 
   write_session_file(temporary.path(), R"(\\.\pipe\untrusted)");
   check_protocol_error(
@@ -360,13 +380,13 @@ void test_runtime_transport_contract() {
 
   scripted->push(Frame{
       FrameKind::Welcome,
-      bytes(R"({"v":1,"type":"welcome","session":"runtime-test","capabilities":[],"limits":{"max_payload_bytes":8388608}})")});
+      bytes(R"({"v":2,"type":"welcome","session":"runtime-test","backendInstanceId":"backend-unit-test","capabilities":[],"limits":{"max_payload_bytes":8388608}})")});
   scripted->push(Frame{
       FrameKind::Request,
-      bytes(R"({"v":1,"type":"request","id":"state-1","method":"player.getState","params":{}})")});
+      bytes(R"({"v":2,"type":"request","id":"state-1","method":"player.getState","params":{}})")});
   scripted->push(Frame{
       FrameKind::Ping,
-      bytes(R"({"v":1,"type":"ping","id":"ping-1"})")});
+      bytes(R"({"v":2,"type":"ping","id":"ping-1"})")});
 
   CHECK(scripted->wait_for_writes(3));
   written = scripted->writes();
@@ -374,17 +394,22 @@ void test_runtime_transport_contract() {
   const auto response = FrameCodec::decode_packet(written[1]);
   CHECK(response.kind == FrameKind::Response);
   CHECK(response.payload_as_string() ==
-        R"({"v":1,"type":"response","id":"state-1","ok":true,"result":{"state":"stopped"}})");
+        R"({"v":2,"type":"response","id":"state-1","ok":true,"result":{"state":"stopped"}})");
   const auto pong = FrameCodec::decode_packet(written[2]);
   CHECK(pong.kind == FrameKind::Pong);
   CHECK(pong.payload_as_string() ==
-        R"({"v":1,"type":"pong","seq":1,"id":"ping-1"})");
+        R"({"v":2,"type":"pong","seq":1,"id":"ping-1"})");
   runtime.stop();
 }
 
 }  // namespace
 
 int main() {
+#ifdef _WIN32
+  _putenv_s("FOOBAKA_BACKEND_INSTANCE_ID", "backend-unit-test");
+#else
+  setenv("FOOBAKA_BACKEND_INSTANCE_ID", "backend-unit-test", 1);
+#endif
   test_wire_contract();
   test_limits_and_streaming();
   test_envelopes();

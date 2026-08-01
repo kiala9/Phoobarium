@@ -1,28 +1,29 @@
 #[cfg(windows)]
 mod windows {
     use crate::{
-        db::{self, IncomingTrack},
-        models::{BridgeLifecycle, BridgeStatus, PlayerState},
+        backend::BackendManager,
+        commands, db,
+        models::{BridgeLifecycle, BridgeStatus, PlaybackStatus, PlayerState},
         protocol::{read_client_frame, write_server_frame, ClientFrame, ServerFrame},
         rpc::{normalize_bridge_error_code, BridgeRpc},
         session::SessionDescriptor,
-        state::{append_operational_log, AppState},
+        state::append_operational_log,
     };
     use parking_lot::{Mutex, RwLock};
     use rusqlite::Connection;
-    use serde_json::{json, Value};
+    use serde_json::Value;
     use std::{
         ffi::c_void,
         io,
         mem::size_of,
         ptr,
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
             Arc,
         },
         time::Duration,
     };
-    use tauri::{AppHandle, Emitter, Manager};
+    use tauri::{AppHandle, Emitter};
     use tokio::{
         net::windows::named_pipe::{NamedPipeServer, ServerOptions},
         sync::mpsc,
@@ -38,16 +39,38 @@ mod windows {
     };
 
     const WRITER_QUEUE_CAPACITY: usize = 128;
-    const LIBRARY_SNAPSHOT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+    const PLAYER_REFRESH_SETTLE: Duration = Duration::from_millis(72);
+    static PLAYER_REFRESH_REVISION: AtomicU64 = AtomicU64::new(0);
+
+    fn should_retain_previous_position(status: &PlaybackStatus) -> bool {
+        !matches!(status, PlaybackStatus::Stopped)
+    }
     const SERVER_CAPABILITIES: &[&str] = &[
         "bridge.core",
+        "bridge.v2",
         "player.read",
         "player.control",
-        "library.read",
-        "library.events",
+        "player.queue",
+        "player.queue.chunked",
+        "player.queue.current-preserving-replace",
+        "player.playback-order",
+        "media.inspect",
+        "library.roots",
         "playlist.read",
         "queue.read",
         "artwork.read",
+        "audio.read",
+        "audio.write",
+        "audio.settings.read",
+        "audio.settings.write",
+        "audio.output",
+        "audio.dsp",
+        "audio.replaygain",
+        "audio.replayGain",
+        "audio.playbackOrder",
+        "audio.playback",
+        "host.openPreferences",
+        "host.lifecycle",
     ];
 
     pub fn spawn(
@@ -56,7 +79,9 @@ mod windows {
         bridge: Arc<RwLock<BridgeStatus>>,
         player: Arc<Mutex<PlayerState>>,
         database: Arc<Mutex<Connection>>,
+        queue_mutation: Arc<tokio::sync::Mutex<()>>,
         rpc: BridgeRpc,
+        backend: Arc<BackendManager>,
         shutdown: Arc<AtomicBool>,
     ) {
         tauri::async_runtime::spawn(async move {
@@ -66,7 +91,9 @@ mod windows {
                 bridge.clone(),
                 player,
                 database,
+                queue_mutation,
                 rpc,
+                backend,
                 shutdown,
             )
             .await
@@ -89,7 +116,9 @@ mod windows {
         bridge: Arc<RwLock<BridgeStatus>>,
         player: Arc<Mutex<PlayerState>>,
         database: Arc<Mutex<Connection>>,
+        queue_mutation: Arc<tokio::sync::Mutex<()>>,
         rpc: BridgeRpc,
+        backend: Arc<BackendManager>,
         shutdown: Arc<AtomicBool>,
     ) -> io::Result<()> {
         let mut first_instance = true;
@@ -102,11 +131,20 @@ mod windows {
                 Ok(Ok(())) => {
                     update_status(&app, &bridge, BridgeLifecycle::Authenticating, None, None);
                     if let Err(error) = serve_connection(
-                        &app, server, descriptor, &bridge, &player, &database, &rpc,
+                        &app,
+                        server,
+                        descriptor,
+                        &bridge,
+                        &player,
+                        &database,
+                        &queue_mutation,
+                        &rpc,
+                        &backend,
                     )
                     .await
                     {
                         tracing::warn!(%error, "bridge client disconnected");
+                        backend.mark_bridge_connected(false);
                         update_status(
                             &app,
                             &bridge,
@@ -209,17 +247,30 @@ mod windows {
         bridge: &Arc<RwLock<BridgeStatus>>,
         player: &Arc<Mutex<PlayerState>>,
         database: &Arc<Mutex<Connection>>,
+        queue_mutation: &Arc<tokio::sync::Mutex<()>>,
         rpc: &BridgeRpc,
+        backend: &Arc<BackendManager>,
     ) -> io::Result<()> {
         let hello = tokio::time::timeout(Duration::from_secs(8), read_client_frame(&mut server))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bridge hello timed out"))??;
 
-        let (client, client_capabilities) = match hello {
+        let (
+            client,
+            client_capabilities,
+            backend_instance_id,
+            bridge_version,
+            foobar_version,
+            architecture,
+        ) = match hello {
             ClientFrame::Hello {
                 protocol_version,
                 token,
                 client,
+                backend_instance_id,
+                bridge_version,
+                foobar_version,
+                architecture,
                 capabilities,
             } => {
                 if protocol_version != crate::protocol::PROTOCOL_VERSION {
@@ -257,7 +308,30 @@ mod windows {
                         "invalid session token",
                     ));
                 }
-                (client, capabilities)
+                if backend_instance_id != descriptor.backend_instance_id {
+                    write_server_frame(
+                        &mut server,
+                        &ServerFrame::Error {
+                            id: None,
+                            code: "INSTANCE_MISMATCH".into(),
+                            message: "bridge connected from a different foobar2000 instance".into(),
+                            details: Value::Null,
+                        },
+                    )
+                    .await?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "backend instance id mismatch",
+                    ));
+                }
+                (
+                    client,
+                    capabilities,
+                    backend_instance_id,
+                    bridge_version,
+                    foobar_version,
+                    architecture,
+                )
             }
             _ => {
                 write_server_frame(
@@ -291,7 +365,8 @@ mod windows {
             &mut server,
             &ServerFrame::Welcome {
                 session: format!("foobaka-next-{}", descriptor.pid),
-                capabilities,
+                backend_instance_id: descriptor.backend_instance_id.clone(),
+                capabilities: capabilities.clone(),
             },
         )
         .await?;
@@ -299,12 +374,30 @@ mod windows {
         let (mut reader, mut writer) = tokio::io::split(server);
         let (writer_sender, mut writer_receiver) = mpsc::channel(WRITER_QUEUE_CAPACITY);
         let heartbeat_sender = writer_sender.clone();
-        let generation = rpc.attach(writer_sender);
+        let generation = rpc.attach_with_capabilities(writer_sender, capabilities);
         let _ = heartbeat_sender.try_send(ServerFrame::Ping {
             id: format!("connect-{generation}"),
         });
-        update_status(app, bridge, BridgeLifecycle::Connected, Some(client), None);
-        spawn_library_snapshot(app.clone(), database.clone(), rpc.clone());
+        {
+            let mut status = bridge.write();
+            status.state = BridgeLifecycle::Connected;
+            status.connected_client = Some(client);
+            status.backend_instance_id = Some(backend_instance_id);
+            status.bridge_version = Some(bridge_version);
+            status.foobar_version = Some(foobar_version);
+            status.architecture = Some(architecture);
+            status.last_error = None;
+            status.since = chrono::Utc::now().to_rfc3339();
+            let _ = app.emit("bridge-status", status.clone());
+        }
+        backend.mark_bridge_connected(true);
+        restore_managed_queue(
+            app.clone(),
+            player.clone(),
+            database.clone(),
+            queue_mutation.clone(),
+            rpc.clone(),
+        );
 
         // A framed read must not be cancelled after consuming a partial prefix.
         // Keep reads uninterrupted and dedicate a task to the bounded writer queue.
@@ -316,7 +409,7 @@ mod windows {
         });
         let result = loop {
             match read_client_frame(&mut reader).await {
-                Ok(frame) => handle_client_frame(app, player, database, rpc, frame),
+                Ok(frame) => handle_client_frame(app, player, rpc, frame),
                 Err(error) => {
                     append_operational_log(&format!("bridge read ended: {error}"));
                     break Err(error);
@@ -331,7 +424,6 @@ mod windows {
     fn handle_client_frame(
         app: &AppHandle,
         player: &Arc<Mutex<PlayerState>>,
-        database: &Arc<Mutex<Connection>>,
         rpc: &BridgeRpc,
         frame: ClientFrame,
     ) {
@@ -351,7 +443,12 @@ mod windows {
                 details,
             } => {
                 if let Some(id) = id {
-                    if !rpc.resolve_error(&id, normalize_bridge_error_code(&code), message) {
+                    if !rpc.resolve_error_with_details(
+                        &id,
+                        normalize_bridge_error_code(&code),
+                        message,
+                        details.clone(),
+                    ) {
                         tracing::debug!(request_id = %id, ?details, "late bridge error");
                     }
                 } else {
@@ -362,7 +459,7 @@ mod windows {
                 sequence,
                 event,
                 data,
-            } => handle_event(app, player, database, sequence, &event, data),
+            } => handle_event(app, player, rpc, sequence, &event, data),
             ClientFrame::Pong { sequence, id } => {
                 tracing::trace!(sequence, ping_id = %id, "bridge pong");
             }
@@ -378,207 +475,313 @@ mod windows {
     fn handle_event(
         app: &AppHandle,
         player: &Arc<Mutex<PlayerState>>,
-        database: &Arc<Mutex<Connection>>,
+        rpc: &BridgeRpc,
         sequence: u64,
         event: &str,
         data: Value,
     ) {
         match event {
             "playback.changed" | "track.changed" | "player.changed" => {
-                let parsed = serde_json::from_value::<PlayerState>(data.clone()).or_else(|_| {
-                    serde_json::from_value::<PlayerState>(
-                        data.get("player").cloned().unwrap_or(Value::Null),
-                    )
-                });
-                if let Ok(mut next_player) = parsed {
-                    if let Some(track) = next_player.track.as_mut() {
-                        db::normalize_track_identity(track);
-                    }
-                    next_player.mock = false;
-                    *player.lock() = next_player.clone();
-                    let _ = app.emit("player-state", next_player);
-                } else {
-                    tracing::warn!(sequence, event, "could not decode player event");
-                }
+                let _ = data;
+                tracing::trace!(sequence, event, "refreshing canonical player state");
+                request_player_refresh(
+                    app.clone(),
+                    player.clone(),
+                    rpc.clone(),
+                    PLAYER_REFRESH_SETTLE,
+                );
             }
-            "library.changed" | "library.snapshot" | "library.snapshotPage" => {
-                if let Err(error) = ingest_snapshot_value(database, &data) {
-                    tracing::warn!(%error, sequence, event, "could not ingest bridge library batch");
-                }
-                let _ = app.emit("library-changed", ());
-            }
+            "library.changed" | "library.snapshot" | "library.snapshotPage" => tracing::debug!(
+                sequence,
+                event,
+                "ignored backend library event; Foobaka owns the media library"
+            ),
             "artwork.ready" => {
                 let _ = app.emit("artwork-ready", data);
+            }
+            "audio.settingsChanged" => {
+                let _ = app.emit("audio-settings", data);
             }
             _ => tracing::debug!(sequence, event, "ignored unknown bridge event"),
         }
     }
 
-    fn spawn_library_snapshot(app: AppHandle, database: Arc<Mutex<Connection>>, rpc: BridgeRpc) {
+    fn request_player_refresh(
+        app: AppHandle,
+        player: Arc<Mutex<PlayerState>>,
+        rpc: BridgeRpc,
+        settle: Duration,
+    ) {
+        let revision = PLAYER_REFRESH_REVISION.fetch_add(1, Ordering::AcqRel) + 1;
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = synchronize_library(&app, &database, &rpc).await {
-                if let Some(state) = app.try_state::<AppState>() {
-                    let marker = state
-                        .paths
-                        .session_file
-                        .with_file_name("library-snapshot.error.json");
-                    let payload = json!({
-                        "code": &error.code,
-                        "message": &error.message,
-                        "failedAt": chrono::Utc::now().to_rfc3339(),
-                    });
-                    let _ = std::fs::write(marker, payload.to_string());
+            if !settle.is_zero() {
+                tokio::time::sleep(settle).await;
+            }
+            if PLAYER_REFRESH_REVISION.load(Ordering::Acquire) != revision {
+                return;
+            }
+            let payload = match rpc.call("player.getState", serde_json::json!({})).await {
+                Ok(payload) => payload,
+                Err(error) => {
+                    tracing::debug!(%error, "could not refresh player state");
+                    return;
                 }
-                tracing::info!(%error, "bridge library snapshot is not available; keeping cached data");
-                append_operational_log(&format!(
-                    "library snapshot unavailable: {} {}",
-                    error.code, error.message
-                ));
+            };
+            if PLAYER_REFRESH_REVISION.load(Ordering::Acquire) != revision {
+                return;
+            }
+            match serde_json::from_value::<PlayerState>(payload) {
+                Ok(mut next_player) => {
+                    if let Some(track) = next_player.track.as_mut() {
+                        db::normalize_track_identity(track);
+                    }
+                    next_player.mock = false;
+                    let mut current = player.lock();
+                    // foobar briefly reports no active handle between its stop
+                    // and new-track callbacks. Keep the last selected media in
+                    // that transient window so the UI never flashes back to an
+                    // empty player while audio is switching or the output chain
+                    // is being rebuilt.
+                    if next_player.track.is_none() {
+                        next_player.track = current.track.clone();
+                        if next_player.duration_ms == 0 {
+                            next_player.duration_ms = current.duration_ms;
+                        }
+                        // A real stopped snapshot is authoritative. Retaining
+                        // the old position here left a naturally completed
+                        // track frozen at its final seek position.
+                        if next_player.position_ms == 0
+                            && should_retain_previous_position(&next_player.status)
+                        {
+                            next_player.position_ms = current.position_ms;
+                        }
+                    }
+                    if next_player.source.is_none() {
+                        next_player.source = current.source.clone();
+                    }
+                    commands::retain_managed_queue_binding(&mut next_player, &current);
+                    next_player.active =
+                        !matches!(next_player.status, crate::models::PlaybackStatus::Stopped);
+                    *current = next_player.clone();
+                    drop(current);
+                    let _ = app.emit("player-state", next_player);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "player.getState returned an invalid snapshot");
+                }
             }
         });
     }
 
-    async fn synchronize_library(
-        app: &AppHandle,
-        database: &Arc<Mutex<Connection>>,
-        rpc: &BridgeRpc,
-    ) -> crate::error::ApiResult<()> {
-        let begin = rpc
-            .call_with_timeout(
-                "library.beginSnapshot",
-                json!({}),
-                LIBRARY_SNAPSHOT_RPC_TIMEOUT,
-            )
-            .await?;
-        let snapshot_id = snapshot_id(&begin).ok_or_else(|| {
-            crate::error::ApiError::new(
-                "PROTOCOL_ERROR",
-                "library.beginSnapshot omitted snapshotId",
-            )
-        })?;
-        db::begin_snapshot(&mut database.lock(), &snapshot_id)?;
-        let mut page = begin;
-
-        for _ in 0..10_000 {
-            let parsed = parse_snapshot_page(&page)?;
-            let result = db::ingest_snapshot_page(
-                &mut database.lock(),
-                &snapshot_id,
-                &parsed.tracks,
-                parsed.complete,
-            )?;
-            if result.completed {
-                let _ = app.emit("library-changed", ());
-                if let Some(state) = app.try_state::<AppState>() {
-                    let marker = state
-                        .paths
-                        .session_file
-                        .with_file_name("library-snapshot.ready.json");
-                    let payload = json!({
-                        "snapshotId": snapshot_id,
-                        "trackCount": result.track_count,
-                        "completedAt": chrono::Utc::now().to_rfc3339(),
-                    });
-                    if let Err(error) = std::fs::write(&marker, payload.to_string()) {
-                        tracing::warn!(%error, path = %marker.display(), "could not write library snapshot marker");
-                    }
-                }
-                tracing::info!(
-                    track_count = result.track_count,
-                    "library snapshot committed"
+    fn restore_managed_queue(
+        app: AppHandle,
+        player: Arc<Mutex<PlayerState>>,
+        database: Arc<Mutex<Connection>>,
+        queue_mutation: Arc<tokio::sync::Mutex<()>>,
+        rpc: BridgeRpc,
+    ) {
+        tauri::async_runtime::spawn(async move {
+            if !rpc.supports("player.queue.current-preserving-replace") {
+                tracing::warn!(
+                    "skipping managed queue restore because the connected Bridge cannot preserve the current playback cursor"
                 );
-                append_operational_log(&format!(
-                    "library snapshot committed: {} tracks",
-                    result.track_count
-                ));
-                return Ok(());
+                request_player_refresh(app, player, rpc, PLAYER_REFRESH_SETTLE);
+                return;
             }
+            let result = async {
+                let _queue_guard = queue_mutation.lock().await;
+                let (track_ids, locations) = {
+                    let connection = database.lock();
+                    let track_ids = db::queue_track_ids(&connection)?;
+                    let locations = db::track_locations_for_ids(&connection, &track_ids)?;
+                    (track_ids, locations)
+                };
+                let revision = commands::replace_bridge_queue_reconciled(&rpc, &locations).await?;
+                let queue = db::replace_queue_with_revision(
+                    &mut database.lock(),
+                    &track_ids,
+                    Some(revision),
+                )?;
+                let snapshot = {
+                    let mut current = player.lock();
+                    let old_current_index = current.current_index;
+                    current.queue_revision = queue.revision;
+                    current.queue_total = queue.total;
+                    current.current_index = current.track.as_ref().and_then(|track| {
+                        old_current_index
+                            .filter(|index| {
+                                track_ids
+                                    .get(*index as usize)
+                                    .is_some_and(|track_id| track_id == &track.id)
+                            })
+                            .or_else(|| {
+                                track_ids
+                                    .iter()
+                                    .position(|track_id| track_id == &track.id)
+                                    .map(|position| position as u64)
+                            })
+                    });
+                    current.clone()
+                };
+                Ok::<_, crate::error::ApiError>(snapshot)
+            }
+            .await;
 
-            page = rpc
-                .call_with_timeout(
-                    "library.getPage",
-                    json!({
-                        "snapshotId": snapshot_id,
-                        "cursor": parsed.cursor,
-                    }),
-                    LIBRARY_SNAPSHOT_RPC_TIMEOUT,
+            match result {
+                Ok(snapshot) => {
+                    tracing::info!(
+                        revision = snapshot.queue_revision,
+                        total = snapshot.queue_total,
+                        "restored the Foobaka queue after Bridge connection"
+                    );
+                    let _ = app.emit("player-state", snapshot);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not restore the Foobaka queue after Bridge connection");
+                }
+            }
+            request_player_refresh(app, player, rpc, PLAYER_REFRESH_SETTLE);
+        });
+    }
+
+    pub fn spawn_migration_endpoint(
+        descriptor: SessionDescriptor,
+        rpc: BridgeRpc,
+        shutdown: Arc<AtomicBool>,
+    ) {
+        tauri::async_runtime::spawn(async move {
+            let result = serve_migration_endpoint(&descriptor, &rpc, shutdown).await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "legacy migration pipe stopped");
+            }
+        });
+    }
+
+    async fn serve_migration_endpoint(
+        descriptor: &SessionDescriptor,
+        rpc: &BridgeRpc,
+        shutdown: Arc<AtomicBool>,
+    ) -> io::Result<()> {
+        let server = create_server(&descriptor.pipe_name, true)?;
+        tokio::time::timeout(Duration::from_secs(20), server.connect())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "legacy foobar2000 did not connect within 20 seconds",
                 )
-                .await?;
-        }
-        Err(crate::error::ApiError::new(
-            "INTERNAL",
-            "library snapshot exceeded the page safety limit",
-        ))
-    }
-
-    struct SnapshotPage {
-        tracks: Vec<IncomingTrack>,
-        cursor: Value,
-        complete: bool,
-    }
-
-    fn parse_snapshot_page(value: &Value) -> crate::error::ApiResult<SnapshotPage> {
-        let items = value
-            .get("tracks")
-            .or_else(|| value.get("items"))
-            .cloned()
-            .unwrap_or_else(|| json!([]));
-        let tracks = serde_json::from_value(items).map_err(|error| {
-            crate::error::ApiError::new(
-                "PROTOCOL_ERROR",
-                format!("invalid library snapshot tracks: {error}"),
-            )
-        })?;
-        let complete = value
-            .get("complete")
-            .or_else(|| value.get("done"))
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                let no_more = value
-                    .get("hasMore")
-                    .and_then(Value::as_bool)
-                    .is_some_and(|has_more| !has_more);
-                let terminal_cursor = value.get("nextCursor").is_some_and(Value::is_null);
-                no_more || terminal_cursor
-            });
-        let cursor = value
-            .get("nextCursor")
-            .or_else(|| value.get("cursor"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        Ok(SnapshotPage {
-            tracks,
-            cursor,
-            complete,
-        })
-    }
-
-    fn snapshot_id(value: &Value) -> Option<String> {
-        value
-            .get("snapshotId")
-            .or_else(|| value.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    }
-
-    fn ingest_snapshot_value(
-        database: &Arc<Mutex<Connection>>,
-        value: &Value,
-    ) -> crate::error::ApiResult<()> {
-        let Some(snapshot_id) = snapshot_id(value) else {
-            return Ok(());
-        };
-        let page = parse_snapshot_page(value)?;
-        let mut database = database.lock();
-        match db::ingest_snapshot_page(&mut database, &snapshot_id, &page.tracks, page.complete) {
-            Ok(_) => Ok(()),
-            Err(error) if error.code == "snapshot_mismatch" => {
-                db::begin_snapshot(&mut database, &snapshot_id)?;
-                db::ingest_snapshot_page(&mut database, &snapshot_id, &page.tracks, page.complete)?;
-                Ok(())
+            })??;
+        let mut server = server;
+        let hello = tokio::time::timeout(Duration::from_secs(8), read_client_frame(&mut server))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "legacy migration Bridge hello timed out",
+                )
+            })??;
+        let capabilities = match hello {
+            ClientFrame::Hello {
+                protocol_version,
+                token,
+                backend_instance_id,
+                capabilities,
+                ..
+            } => {
+                if protocol_version != crate::protocol::PROTOCOL_VERSION
+                    || token != descriptor.token
+                    || backend_instance_id != descriptor.backend_instance_id
+                {
+                    write_server_frame(
+                        &mut server,
+                        &ServerFrame::Error {
+                            id: None,
+                            code: "AUTH_FAILED".into(),
+                            message: "legacy migration Bridge identity mismatch".into(),
+                            details: Value::Null,
+                        },
+                    )
+                    .await?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "legacy migration Bridge identity mismatch",
+                    ));
+                }
+                capabilities
             }
-            Err(error) => Err(error),
-        }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy migration endpoint expected HELLO",
+                ))
+            }
+        };
+        write_server_frame(
+            &mut server,
+            &ServerFrame::Welcome {
+                session: format!("foobaka-migration-{}", descriptor.pid),
+                backend_instance_id: descriptor.backend_instance_id.clone(),
+                capabilities,
+            },
+        )
+        .await?;
+
+        let (mut reader, mut writer) = tokio::io::split(server);
+        let (writer_sender, mut writer_receiver) = mpsc::channel(WRITER_QUEUE_CAPACITY);
+        let generation = rpc.attach(writer_sender);
+        let writer_task = tauri::async_runtime::spawn(async move {
+            while let Some(frame) = writer_receiver.recv().await {
+                write_server_frame(&mut writer, &frame).await?;
+            }
+            Ok::<_, io::Error>(())
+        });
+        let result = loop {
+            if shutdown.load(Ordering::Acquire) {
+                break Ok(());
+            }
+            match read_client_frame(&mut reader).await {
+                Ok(ClientFrame::Response { id, result }) => {
+                    rpc.resolve_response(&id, result);
+                }
+                Ok(ClientFrame::Error {
+                    id: Some(id),
+                    code,
+                    message,
+                    ..
+                }) => {
+                    rpc.resolve_error_with_details(
+                        &id,
+                        normalize_bridge_error_code(&code),
+                        message,
+                        Value::Null,
+                    );
+                }
+                Ok(ClientFrame::Event { .. })
+                | Ok(ClientFrame::Pong { .. })
+                | Ok(ClientFrame::Binary { .. }) => {}
+                Ok(ClientFrame::Hello { .. }) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "legacy migration Bridge repeated HELLO",
+                    ))
+                }
+                Ok(ClientFrame::Error {
+                    id: None,
+                    code,
+                    message,
+                    ..
+                }) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{code}: {message}"),
+                    ))
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        rpc.detach(generation, "legacy migration pipe closed");
+        writer_task.abort();
+        result
     }
 
     fn update_status(
@@ -598,10 +801,29 @@ mod windows {
         };
         let _ = app.emit("bridge-status", snapshot);
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{should_retain_previous_position, PlaybackStatus, SERVER_CAPABILITIES};
+
+        #[test]
+        fn stopped_snapshot_resets_position_instead_of_reusing_the_previous_frame() {
+            assert!(!should_retain_previous_position(&PlaybackStatus::Stopped));
+            assert!(should_retain_previous_position(&PlaybackStatus::Playing));
+            assert!(should_retain_previous_position(&PlaybackStatus::Paused));
+        }
+
+        #[test]
+        fn handshake_accepts_current_preserving_queue_replacement() {
+            assert!(SERVER_CAPABILITIES.contains(&"player.queue.current-preserving-replace"));
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use windows::spawn;
+#[cfg(windows)]
+pub use windows::spawn_migration_endpoint;
 
 #[cfg(not(windows))]
 pub fn spawn(
@@ -610,8 +832,18 @@ pub fn spawn(
     _bridge: std::sync::Arc<parking_lot::RwLock<crate::models::BridgeStatus>>,
     _player: std::sync::Arc<parking_lot::Mutex<crate::models::PlayerState>>,
     _database: std::sync::Arc<parking_lot::Mutex<rusqlite::Connection>>,
+    _queue_mutation: std::sync::Arc<tokio::sync::Mutex<()>>,
     _rpc: crate::rpc::BridgeRpc,
+    _backend: std::sync::Arc<crate::backend::BackendManager>,
     _shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     tracing::info!("named-pipe bridge is disabled on this platform");
+}
+
+#[cfg(not(windows))]
+pub fn spawn_migration_endpoint(
+    _descriptor: crate::session::SessionDescriptor,
+    _rpc: crate::rpc::BridgeRpc,
+    _shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
 }

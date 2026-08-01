@@ -1,340 +1,218 @@
-# Foobaka local bridge protocol v1
+# Foobaka local Bridge protocol v2
 
-This is the normative interoperability contract between the Tauri desktop
-process and `foo_foobaka_bridge`. Protocol integers in this document are fixed
-for version 1.
+This is the interoperability contract between the Tauri process and
+`foo_foobaka_bridge`. v1 is accepted only as a legacy migration compatibility
+concept; the managed daily backend requires v2 capabilities and instance
+identity.
 
-## Topology and discovery
+## Discovery and identity
 
-Tauri is the named-pipe server and the only owner/writer of:
-
-```text
-%LOCALAPPDATA%\Foobaka\run\session.json
-```
-
-The foobar component is a reconnecting client. Tauri creates a randomized pipe
-whose full name begins with:
-
-```text
-\\.\pipe\foobaka-next-
-```
-
-Tauri writes the descriptor atomically (sibling temporary file, flush, replace)
-only after the server is ready to accept connections:
+Tauri creates a random pipe under `\\.\pipe\foobaka-next-...` and atomically
+writes a current-user-only session descriptor:
 
 ```json
 {
-  "protocolVersion": 1,
+  "protocolVersion": 2,
   "pipeName": "\\\\.\\pipe\\foobaka-next-<random>",
-  "token": "<at least 128 bits of cryptographic randomness>",
+  "token": "<cryptographically random capability>",
+  "backendInstanceId": "<random managed instance identity>",
   "pid": 1234,
   "appVersion": "0.1.0",
-  "createdAt": "2026-07-30T00:00:00Z"
+  "createdAt": "2026-07-31T00:00:00Z",
+  "expiresAt": "2026-07-31T01:00:00Z"
 }
 ```
 
-Field names are case-sensitive. Unknown fields must be ignored. The bridge
-rejects another protocol version, an empty/oversized descriptor, tokens shorter
-than 32 encoded characters, and pipe names outside the reserved prefix.
-
-The descriptor contains a bearer token and must be readable only by the current
-Windows user. The server must also restrict the pipe ACL to that user. Neither
-side logs the token.
-
-The bridge retries a missing/invalid descriptor or unavailable pipe. A
-disconnect invalidates authentication and in-flight requests. Tauri creates a
-new randomized pipe and token on restart, replaces `session.json`, and closes
-the old server. The bridge re-reads discovery before every connection attempt.
-No protocol event is replayed automatically; Tauri should request fresh state
-after `WELCOME`.
+The managed process receives `FOOBAKA_SESSION_FILE` and
+`FOOBAKA_BACKEND_INSTANCE_ID`. The Bridge reads only that descriptor and sends
+the same identity in `HELLO`. Tauri rejects a wrong token, expired session,
+wrong identity, unsupported version, or pipe outside the reserved prefix.
 
 ## Framing
 
-Every message is one frame:
-
 ```text
 offset  size  field
-0       4     payloadLength, unsigned 32-bit little-endian
+0       4     payloadLength, u32 little-endian
 4       1     frameKind
-5       N     payload bytes
+5       N     payload
 ```
 
-`payloadLength` is the number of payload bytes only. It excludes the one-byte
-`frameKind`. The complete frame size is therefore `5 + payloadLength`.
+`payloadLength` excludes the kind byte. The maximum payload is 8 MiB. Readers
+must handle split frames, sticky frames, and multiple frames per read, and must
+reject an oversized declaration before allocating its payload.
 
-The maximum payload length is **8 MiB (8,388,608 bytes)**. A receiver rejects
-the connection as soon as a larger declared length is available; it does not
-buffer the declared payload. Reads may split or coalesce frames, so receivers
-must use a streaming decoder. JSON payloads are UTF-8 without BOM or a trailing
-NUL.
-
-### Frame kinds
-
-| Value | Name | Payload |
+| Value | Kind | Payload |
 | ---: | --- | --- |
-| `0x01` | `HELLO` | JSON hello envelope |
-| `0x02` | `WELCOME` | JSON welcome envelope |
-| `0x10` | `REQUEST` | JSON request envelope |
-| `0x11` | `RESPONSE` | JSON successful response envelope |
-| `0x12` | `EVENT` | JSON event envelope |
-| `0x20` | `PING` | JSON ping envelope |
-| `0x21` | `PONG` | JSON pong envelope |
-| `0x30` | `BINARY` | Binary transfer payload described below |
-| `0xFF` | `ERROR` | JSON error envelope |
-
-Kinds are semantic rather than directional. In v1 the normal direction is:
-bridge sends `HELLO`, Tauri sends `WELCOME` and `REQUEST`, bridge sends
-`RESPONSE`/`EVENT`/`BINARY`, and either side may use `PING`/`PONG` or `ERROR`.
-An unexpected known kind is a protocol error.
+| `0x01` | `HELLO` | JSON handshake |
+| `0x02` | `WELCOME` | JSON negotiated identity/capabilities |
+| `0x10` | `REQUEST` | JSON request |
+| `0x11` | `RESPONSE` | JSON result |
+| `0x12` | `EVENT` | JSON ordered event |
+| `0x20` | `PING` | JSON liveness probe |
+| `0x21` | `PONG` | JSON liveness response |
+| `0x30` | `BINARY` | reserved bounded binary frame |
+| `0xFF` | `ERROR` | JSON structured error |
 
 ## Handshake
 
-The bridge's first frame after connecting must be `HELLO`:
+The Bridge's first frame is:
 
 ```json
 {
-  "v": 1,
+  "v": 2,
   "type": "hello",
-  "token": "<token copied from session.json>",
+  "token": "<session token>",
+  "backendInstanceId": "<managed identity>",
   "client": "foo_foobaka_bridge",
+  "bridgeVersion": "0.4.2",
+  "foobarVersion": "2.25.10",
+  "architecture": "x64",
   "capabilities": [
+    "bridge.core",
     "player.read",
     "player.control",
-    "library.read",
-    "library.events",
+    "player.queue",
+    "player.queue.chunked",
+    "player.queue.current-preserving-replace",
+    "player.playback-order",
+    "media.inspect",
+    "library.roots",
     "playlist.read",
-    "queue.read"
+    "queue.read",
+    "artwork.read",
+    "audio.read",
+    "audio.write",
+    "audio.settings.read",
+    "audio.settings.write",
+    "audio.output",
+    "audio.dsp",
+    "audio.replaygain",
+    "audio.replayGain",
+    "audio.playbackOrder",
+    "audio.playback",
+    "audio.spectrum",
+    "host.openPreferences"
   ]
 }
 ```
 
-Tauri compares the token without data-dependent early exit and validates
-`v`. On success its first frame is `WELCOME`:
+`WELCOME` echoes protocol v2, the accepted `backendInstanceId`, server session
+identity, negotiated capabilities, and payload limit. Requests are illegal
+before `WELCOME`. Tauri requests a canonical `player.getState` immediately
+after connection and after partial playback events.
+
+## Envelopes and errors
+
+Requests use opaque IDs:
 
 ```json
-{
-  "v": 1,
-  "type": "welcome",
-  "session": "<server session id>",
-  "capabilities": ["player.read", "player.control"],
-  "limits": {
-    "max_payload_bytes": 8388608
-  }
-}
+{"v":2,"type":"request","id":"req-42","method":"player.getState","params":{}}
 ```
 
-The `capabilities` in `WELCOME` are the negotiated intersection. Requests must
-not be sent before `WELCOME`. Authentication/version failure produces an
-`ERROR` if safe to do so, then the server closes the connection.
+A request receives exactly one correlated `RESPONSE` or `ERROR`. Events carry a
+monotonic `seq`; a gap or reconnect requires a full state refresh. Stable error
+codes are:
 
-Capability names are lowercase dot-separated stable identifiers. Additive
-capabilities may be introduced without changing protocol v1. A side must not
-assume an unnegotiated capability. `bridge.core` denotes framing, handshake,
-errors, ping/pong, and request dispatch independent of optional SDK adapters.
+- `NOT_READY`
+- `NOT_FOUND`
+- `INVALID_ARGUMENT`
+- `UNSUPPORTED`
+- `VERSION_MISMATCH`
+- `INTERNAL`
+- `AUTH_FAILED`
+- `FRAME_TOO_LARGE`
+- `PROTOCOL_ERROR`
+- `SHUTTING_DOWN`
+- `STATE_CONFLICT` — the supplied audio settings revision is stale; details
+  include `currentRevision` and the current settings snapshot.
 
-## JSON envelopes
+## v2 methods
 
-All envelopes contain `v: 1` and a string `type`. Receivers ignore unknown
-object fields but reject a missing required field, the wrong JSON type, invalid
-UTF-8/JSON, or an envelope larger than the frame limit.
+Playback:
 
-### Request
+- `player.getState`, `player.play`, `player.pause`, `player.stop`. State includes
+  `queueRevision`, `queueTotal`, `currentIndex`, `activePlaybackOrder` (`{id,name}` or `null`) and
+  `availablePlaybackOrders` (`[{id,name}]`). The compatibility `shuffle` and
+  `repeatMode` (`off`, `all`, or `one`) fields are derived from the active
+  foobar playback order.
+- `player.previous`, `player.next`, `player.seek`, `player.setVolume`
+- `player.setPlaybackOrder` takes `{"orderId":"<stable foobar GUID>"}` and
+  returns the selected `activePlaybackOrder`.
+- `player.playTrack` takes `path`/`subsong` and optionally the paired
+  `queueRevision`/`queueIndex`. A valid pair starts that item in the existing
+  `Foobaka Playback` playlist; the legacy one-item fallback is used only when
+  there is no valid queue reference.
+- `player.replaceQueue` with the complete ordered locations and Foobaka queue
+  revision. `player.appendQueue` takes `paths`/`subsongs` and an optional
+  `baseRevision`; `player.playQueueIndex` takes `queueRevision`/`queueIndex`.
+- With `player.queue.chunked`, a replacement is staged without changing the
+  live playlist: `player.beginQueueReplace` takes
+  `{"baseRevision":0,"total":1200}` and returns `transactionId`; each awaited
+  `player.appendQueueChunk` takes `transactionId` plus equally sized `paths`
+  and `subsongs` arrays (at most 1,000 items per chunk);
+  `player.commitQueueReplace` or
+  `player.cancelQueueReplace` takes that `transactionId`. Commit succeeds only
+  when the staged count equals `total` and the live revision still equals
+  `baseRevision`, then returns `count` and the new `revision`.
+- `player.queue.current-preserving-replace` guarantees that replacing a queue
+  which still contains the live item keeps the unchanged prefix and the exact
+  playing occurrence attached to foobar's playlist cursor. Heartbeat refresh
+  requires this capability so repeated future-tail replacement cannot make a
+  Random/Shuffle cursor replay the current or first row.
 
-Tauri chooses a non-empty request ID, unique among its in-flight requests:
+Foobaka library adapters:
 
-```json
-{
-  "v": 1,
-  "type": "request",
-  "id": "req-42",
-  "method": "player.getState",
-  "params": {}
-}
-```
+- `media.inspectPaths` — returns only files/subsongs the foobar SDK can parse,
+  with duration, tags, and embedded lyrics.
+- `artwork.get` — extracts front-cover bytes for a path/subsong. Tauri supplies
+  a random path inside its private artwork-staging directory so large covers do
+  not exceed the frame limit; the Bridge caps staged input at 64 MiB and returns
+  only encoding/length metadata. Rust reads that exact path, deletes it, and
+  produces the bounded WebP thumbnails. Base64 remains a ≤5 MiB compatibility
+  fallback when no staging path is supplied.
 
-IDs are opaque UTF-8 strings up to 128 encoded bytes. Methods are strings up to
-256 encoded bytes. `params` defaults to JSON `null`.
+Legacy migration reads:
 
-Every accepted request gets exactly one `RESPONSE` or `ERROR` with the same ID.
-A successful response is:
+- `library.getRoots`
+- `library.beginSnapshot`, `library.getPage`
+- `playlist.list`, `playlist.getItems`
+- `queue.get`
 
-```json
-{
-  "v": 1,
-  "type": "response",
-  "id": "req-42",
-  "ok": true,
-  "result": {
-    "state": "playing"
-  }
-}
-```
+Host:
 
-The v1 command namespace is:
+- `host.exit`
+- `host.openPreferences`
+- `host.showNativeUi`, `host.hideNativeUi`
 
-- `player.*` for state and playback controls;
-- `library.beginSnapshot` and `library.getPage` for a stable paginated snapshot;
-- `playlist.*` for playlist reads and mutations;
-- `queue.*` for playback queue reads and mutations;
-- `artwork.get` for asynchronous artwork transfer;
-- `track.getDetails` for canonical metadata;
-- `host.showNativeUi` and `host.hideNativeUi` for the foobar window.
+Audio settings:
 
-Individual method/parameter/result schemas are capability-owned and may be
-extended additively. Unsupported methods return `UNSUPPORTED`. Implementations
-must not silently alias old `playback.*` or `library.snapshot` names.
+- `audio.getSpectrum` — reads one real-time FFT frame from foobar's
+  `visualisation_stream`. The request accepts `bands` (16–96) and a power-of-two
+  `fftSize` (256–4096). The response contains `available`, normalized `bands`
+  in the 0–1 range, `sampleRate`, and the effective `fftSize`; unavailable
+  backlog returns a zero frame instead of synthetic production data.
+- `audio.getSettings` — returns the current output, DSP chain/presets,
+  ReplayGain, and playback-order settings plus a monotonic `revision` and
+  negotiated `capabilities`. Output is normalized as `output.current`, DSP as
+  `chain`/`available`/`presets`, and playback as `orders`/`activeOrderId`.
+- `audio.applySettings` — applies the normalized `settings` object when
+  `revision` matches the current snapshot. The legacy `draft` key is accepted
+  as an input alias. A stale revision fails with `STATE_CONFLICT`; service
+  failures attempt a complete rollback and report `rolledBack` in error details.
+- `audio.openPreferences` — opens the native foobar preferences page for
+  component-specific options that Bridge v2 cannot model.
 
-`player.seek` uses `{"positionMs": <non-negative number>}`. A library sync
-begins with `library.beginSnapshot`, whose result contains `snapshotId`,
-`tracks`, `nextCursor`, and `complete`. While `complete` is false, Tauri calls
-`library.getPage` with `{"snapshotId":"...","cursor":<nextCursor>}`. Each page
-repeats `snapshotId` and returns the same page fields. The bridge invalidates a
-snapshot after a library mutation; a stale ID returns `NOT_FOUND`.
-
-`playlist.list` takes `{}` and returns:
-
-```json
-{
-  "playlists": [
-    {
-      "id": "0",
-      "name": "Default",
-      "itemCount": 12,
-      "active": true,
-      "playing": false
-    }
-  ]
-}
-```
-
-Playlist IDs are opaque strings. `playlist.getItems` takes
-`{"playlistId":"0","cursor":0,"limit":250}` and returns:
-
-```json
-{
-  "playlistId": "0",
-  "cursor": 0,
-  "total": 12,
-  "items": [],
-  "nextCursor": null,
-  "complete": true
-}
-```
-
-`limit` is optional and the bridge caps it at 500. Each `items` entry is a
-canonical track object. A missing playlist returns `NOT_FOUND`.
-
-`queue.get` takes `{}` and returns
-`{"items":[{"index":0,"playlistId":"0","playlistItemIndex":3,"track":{}}]}`.
-For a queue item not associated with a playlist, `playlistId` and
-`playlistItemIndex` are `null`. Queue order is array order.
-
-### Event and sequence numbers
-
-Bridge events carry a monotonically increasing unsigned 64-bit `seq`:
-
-```json
-{
-  "v": 1,
-  "type": "event",
-  "seq": 17,
-  "event": "player.changed",
-  "data": {
-    "state": "paused"
-  }
-}
-```
-
-Sequence numbers start at 1 for a loaded component runtime and never decrease
-across reconnects in that runtime. They provide ordering and gap detection, not
-durable replay. Tauri must refresh state when it sees a gap or reconnects.
-
-Initial event names are `player.changed`, `track.changed`,
-`library.changed`, and `artwork.ready`.
-
-### Ping and pong
-
-Either side may probe a live authenticated connection:
-
-```json
-{"v":1,"type":"ping","id":"probe-7"}
-```
-
-The peer responds promptly:
-
-```json
-{"v":1,"type":"pong","seq":18,"id":"probe-7"}
-```
-
-The `id` is echoed. The bridge increments its outbound sequence for `PONG`.
-Transport EOF, not a missed single probe, is the primary disconnect signal.
-
-### Error
-
-Errors use frame kind `ERROR`:
-
-```json
-{
-  "v": 1,
-  "type": "error",
-  "id": "req-42",
-  "code": "INVALID_ARGUMENT",
-  "message": "positionMs must be non-negative",
-  "details": null
-}
-```
-
-`id` is the request ID when applicable and `null` for connection-level errors.
-`message` is diagnostic and not a stable programmatic value. `details` is JSON
-and may be `null`.
-
-Stable v1 error codes:
-
-| Code | Meaning |
-| --- | --- |
-| `NOT_READY` | Required SDK/host state is temporarily unavailable |
-| `NOT_FOUND` | Requested track, snapshot, playlist, or artwork does not exist |
-| `INVALID_ARGUMENT` | Request fields or method parameters failed validation |
-| `UNSUPPORTED` | Method/capability is not implemented or negotiated |
-| `VERSION_MISMATCH` | Peer/session protocol version is unsupported |
-| `INTERNAL` | Unexpected implementation error |
-| `AUTH_FAILED` | Discovery token did not match |
-| `FRAME_TOO_LARGE` | Declared or outgoing payload exceeds 8 MiB |
-| `PROTOCOL_ERROR` | Invalid framing, JSON, kind, or handshake order |
-| `SHUTTING_DOWN` | Peer is no longer accepting work |
-
-An error does not automatically close the connection. Framing errors,
-authentication failures, handshake-order violations, and repeated malformed
-envelopes should close it after sending an error when safe.
-
-## Binary artwork payload
-
-`BINARY` avoids base64 expansion. Its payload is:
-
-```text
-offset  size  field
-0       8     seq, unsigned 64-bit little-endian
-8       2     transferIdLength, unsigned 16-bit little-endian
-10      M     transferId UTF-8 bytes
-10+M    N     binary bytes
-```
-
-The total payload, including this 10-byte prefix and transfer ID, must not
-exceed 8 MiB. `transferId` is non-empty and at most 1,024 bytes. The preceding
-`artwork.ready` event identifies content type, dimensions, byte length, and the
-same transfer ID; its returned `seq` is repeated in the binary prefix. Unknown
-transfer IDs or mismatched lengths are discarded. Version 1 does not chunk a
-single binary asset.
+The Bridge may emit `player.changed`, `track.changed`, `library.changed`,
+`playlist.changed`, `queue.changed`, `host.shuttingDown`, and
+`bridge.capabilitiesChanged`. Audio setting callbacks emit
+`audio.settingsChanged` with `source`, `revision`, and `settings`. Progress is corrected at one-second cadence;
+60 Hz interpolation is a frontend concern.
 
 ## Threading contract
 
-The bridge owns one dedicated blocking IO thread for discovery, connect, reads,
-frame decoding, and request dispatch. Named-pipe writes are serialized because
-SDK callbacks may publish concurrently.
-
-The IO thread must never call a foobar SDK service directly. The adapter copies
-each request and schedules work through the SDK's main-thread callback facility.
-Playback, library, and artwork callbacks copy SDK-owned data before returning,
-then publish through the thread-safe bridge host. Shutdown first prevents new
-callbacks, cancels/unregisters SDK work, closes the pipe to unblock IO, joins the
-IO thread, and finally releases adapter state.
+Named-pipe reads and request dispatch run on a dedicated Bridge I/O thread.
+foobar SDK services are used only on permitted threads; playback and playlist
+mutations are marshalled to the foobar main thread. Artwork extraction uses the
+SDK's threaded processing facility. Callbacks copy SDK-owned data before
+publishing, all writes are serialized, and shutdown stops callbacks before
+closing/joining transport resources.

@@ -10,7 +10,7 @@
 
 namespace foobaka::bridge {
 
-inline constexpr std::uint32_t kProtocolVersion = 1;
+inline constexpr std::uint32_t kProtocolVersion = 2;
 inline constexpr std::uint32_t kMaxPayloadBytes = 8U * 1024U * 1024U;
 inline constexpr std::size_t kFrameHeaderBytes = 5;
 
@@ -41,6 +41,7 @@ enum class ErrorCode {
   UnknownMethod,
   InvalidParams,
   Busy,
+  StateConflict,
   InternalError,
   ShuttingDown,
 };

@@ -22,6 +22,8 @@ pub struct AppPaths {
     pub settings_file: PathBuf,
     pub database_file: PathBuf,
     pub session_file: PathBuf,
+    pub backend_foobar_dir: PathBuf,
+    pub backend_download_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -34,10 +36,21 @@ impl AppPaths {
         let cache_dir = product_root.join("cache");
         let log_dir = product_root.join("logs");
         let session_dir = product_root.join("run");
+        let backend_dir = product_root.join("backend");
+        let backend_foobar_dir = backend_dir.join("foobar2000");
+        let backend_download_dir = backend_dir.join("downloads");
 
-        for directory in [&data_dir, &cache_dir, &log_dir, &session_dir] {
+        for directory in [
+            &data_dir,
+            &cache_dir,
+            &log_dir,
+            &session_dir,
+            &backend_dir,
+            &backend_download_dir,
+        ] {
             fs::create_dir_all(directory)?;
         }
+        protect_owner_only(&session_dir)?;
 
         Ok(Self {
             settings_file: data_dir.join("settings.json"),
@@ -46,6 +59,8 @@ impl AppPaths {
             data_dir,
             cache_dir,
             log_dir,
+            backend_foobar_dir,
+            backend_download_dir,
         })
     }
 }
@@ -58,12 +73,23 @@ pub struct SessionDescriptor {
     pub token: String,
     pub pid: u32,
     pub app_version: String,
+    pub backend_instance_id: String,
+    pub mode: String,
     pub created_at: String,
     pub expires_at: String,
 }
 
 impl SessionDescriptor {
-    pub fn create(app_version: &str) -> Self {
+    pub fn create(app_version: &str, backend_instance_id: &str) -> Self {
+        Self::create_for_mode(app_version, backend_instance_id, "managed")
+    }
+
+    pub fn create_legacy_migration(app_version: &str) -> Self {
+        let backend_instance_id = Uuid::new_v4().to_string();
+        Self::create_for_mode(app_version, &backend_instance_id, "legacy_migration")
+    }
+
+    fn create_for_mode(app_version: &str, backend_instance_id: &str, mode: &str) -> Self {
         let pid = std::process::id();
         let instance_id = Uuid::new_v4().simple().to_string();
         let created_at = chrono::Utc::now();
@@ -73,6 +99,8 @@ impl SessionDescriptor {
             token: Uuid::new_v4().simple().to_string(),
             pid,
             app_version: app_version.into(),
+            backend_instance_id: backend_instance_id.into(),
+            mode: mode.into(),
             created_at: created_at.to_rfc3339(),
             expires_at: (created_at + chrono::Duration::hours(12)).to_rfc3339(),
         }
@@ -88,12 +116,69 @@ impl SessionDescriptor {
         fs::create_dir_all(parent)?;
         let temporary = path.with_extension("json.tmp");
         fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
+        protect_owner_only(&temporary)?;
         if path.exists() {
             fs::remove_file(path)?;
         }
         fs::rename(temporary, path)?;
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn protect_owner_only(path: &Path) -> ApiResult<()> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR,
+        },
+    };
+
+    let sddl = "D:P(A;;GA;;;OW)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            ptr::null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let applied = unsafe {
+        SetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    };
+    unsafe {
+        LocalFree(descriptor.cast());
+    }
+    if applied == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn protect_owner_only(_path: &Path) -> ApiResult<()> {
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +204,10 @@ impl PipeRuntime {
                 },
                 protocol_version: crate::protocol::PROTOCOL_VERSION,
                 connected_client: None,
+                backend_instance_id: None,
+                bridge_version: None,
+                foobar_version: None,
+                architecture: None,
                 last_error: None,
                 since: chrono::Utc::now().to_rfc3339(),
             })),

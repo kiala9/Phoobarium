@@ -1,4 +1,5 @@
 use serde::Serialize;
+use serde_json::Value;
 use std::fmt::{Display, Formatter};
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -8,6 +9,8 @@ pub type ApiResult<T> = Result<T, ApiError>;
 pub struct ApiError {
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 impl ApiError {
@@ -15,7 +18,13 @@ impl ApiError {
         Self {
             code: code.into(),
             message: message.into(),
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

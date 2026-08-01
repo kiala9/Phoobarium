@@ -6,9 +6,15 @@ use std::{
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    /// Legacy/external foobar2000 path. It is retained only as a migration
+    /// source after the managed backend is installed.
     pub foobar_path: Option<PathBuf>,
+    pub backend_instance_id: Option<String>,
+    pub backend_version: Option<String>,
+    pub autoplay_similar: bool,
 }
 
 impl AppSettings {

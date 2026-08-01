@@ -1,13 +1,283 @@
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  backend,
+  describeBackendError,
+  type QueueItem,
+  type QueuePage,
+} from "../../services/backend";
+import { toLibraryTrack } from "../../store/libraryStore";
 import { playerActions, usePlayerStore } from "../../store/playerStore";
 import { CoverArt } from "../ui/CoverArt";
 import { Icon } from "../ui/Icon";
+import { LocateCurrentButton } from "../ui/LocateCurrentButton";
+import { MenuButton } from "../ui/MenuSurface";
+
+const PAGE_SIZE = 120;
+
+type QueueItemsByPosition = Map<number, QueueItem>;
 
 export function QueueDrawer() {
   const open = usePlayerStore((state) => state.queueOpen);
-  const queue = usePlayerStore((state) => state.queue);
   const current = usePlayerStore((state) => state.currentTrack);
+  const currentIndex = usePlayerStore((state) => state.currentIndex);
+  const playing = usePlayerStore((state) => state.playing);
+  const [itemsByPosition, setItemsByPosition] = useState<QueueItemsByPosition>(new Map());
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [locating, setLocating] = useState(false);
+  const [reordering, setReordering] = useState(false);
+  const [dragPosition, setDragPosition] = useState<number | null>(null);
+  const [dropSlot, setDropSlot] = useState<number | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const itemsRef = useRef<QueueItemsByPosition>(new Map());
+  const revisionRef = useRef<number | null>(null);
+  const dropSlotRef = useRef<number | null>(null);
+  const requestGeneration = useRef(0);
+  const pendingPages = useRef(new Set<string>());
+  const suppressNextQueueRefresh = useRef(false);
+  const mutationInFlight = useRef(false);
+
+  const loadPage = useCallback(async (requestedOffset = 0, reset = false): Promise<QueuePage | undefined> => {
+    const offset = Math.max(0, Math.floor(requestedOffset / PAGE_SIZE) * PAGE_SIZE);
+    if (reset) {
+      requestGeneration.current += 1;
+      revisionRef.current = null;
+    }
+
+    const generation = requestGeneration.current;
+    const requestKey = `${generation}:${offset}`;
+    if (pendingPages.current.has(requestKey)) return undefined;
+    pendingPages.current.add(requestKey);
+    setLoading(true);
+
+    try {
+      const page = await backend.queueGetPage({ offset, limit: PAGE_SIZE });
+      if (generation !== requestGeneration.current) return page;
+
+      const revisionChanged = revisionRef.current !== null && revisionRef.current !== page.revision;
+      const next = reset || revisionChanged ? new Map<number, QueueItem>() : new Map(itemsRef.current);
+      for (const item of page.items) next.set(item.position, item);
+      itemsRef.current = next;
+      revisionRef.current = page.revision;
+      setItemsByPosition(next);
+      setTotal(page.total);
+
+      const loadedTracks = [...next.values()]
+        .sort((left, right) => left.position - right.position)
+        .map((item) => toLibraryTrack(item.track));
+      playerActions.replaceQueue(loadedTracks, {
+        queueRevision: page.revision,
+        queueTotal: page.total,
+        currentIndex: page.currentIndex,
+        autoplaySimilar: page.autoplaySimilar,
+      });
+      return page;
+    } finally {
+      pendingPages.current.delete(requestKey);
+      if (pendingPages.current.size === 0) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void loadPage(0, true);
+  }, [loadPage, open]);
+
+  useEffect(() => {
+    if (!actionError) return;
+    const timer = window.setTimeout(() => setActionError(null), 5_000);
+    return () => window.clearTimeout(timer);
+  }, [actionError]);
+
+  useEffect(() => {
+    if (!open) return;
+    const refresh = () => {
+      if (suppressNextQueueRefresh.current) {
+        suppressNextQueueRefresh.current = false;
+        return;
+      }
+      void loadPage(0, true);
+    };
+    window.addEventListener("foobaka:queue-changed", refresh);
+    return () => window.removeEventListener("foobaka:queue-changed", refresh);
+  }, [loadPage, open]);
+
+  const indexedCurrent = currentIndex === null
+    ? undefined
+    : itemsByPosition.get(currentIndex);
+  const loadedCurrentPosition = [...itemsByPosition.values()]
+    .find((item) => item.track.id === current.id)?.position;
+  const currentPosition = currentIndex !== null && !indexedCurrent
+    ? currentIndex
+    : indexedCurrent?.track.id === current.id
+      ? currentIndex
+      : loadedCurrentPosition ?? currentIndex;
+
+  const virtualizer = useVirtualizer({
+    count: total,
+    estimateSize: () => 72,
+    getScrollElement: () => listRef.current,
+    getItemKey: (index) => {
+      const item = itemsByPosition.get(index);
+      return item ? `${item.position}-${item.track.id}` : `queue-placeholder-${index}`;
+    },
+    overscan: 8,
+  });
+  const rows = virtualizer.getVirtualItems();
+
+  useEffect(() => {
+    const missing = rows.find((row) => row.index < total && !itemsByPosition.has(row.index));
+    if (missing && !loading) void loadPage(missing.index);
+  }, [itemsByPosition, loadPage, loading, rows, total]);
 
   if (!open) return null;
+
+  const releaseRefreshSuppression = () => {
+    window.setTimeout(() => {
+      suppressNextQueueRefresh.current = false;
+    }, 250);
+  };
+
+  const refreshAround = async (position: number) => {
+    await loadPage(position, true);
+    requestAnimationFrame(() => {
+      virtualizer.scrollToIndex(position, { align: "center" });
+    });
+  };
+
+  const playQueueItem = async (item: QueueItem) => {
+    const track = toLibraryTrack(item.track);
+    setActionError(null);
+    try {
+      await playerActions.playQueueItem(item.position, track);
+    } catch (error) {
+      setActionError(describeBackendError(error));
+    }
+  };
+
+  const locateCurrent = async () => {
+    const target = currentPosition;
+    if (target === null || target < 0 || target >= total) {
+      setActionError("当前歌曲不在这份播放队列中");
+      return;
+    }
+    setActionError(null);
+    setLocating(true);
+    try {
+      if (!itemsRef.current.has(target)) await loadPage(target);
+      requestAnimationFrame(() => {
+        virtualizer.scrollToIndex(target, { align: "center" });
+      });
+    } catch (error) {
+      setActionError(describeBackendError(error));
+    } finally {
+      setLocating(false);
+    }
+  };
+
+  const moveQueueItem = async (fromPosition: number, toPosition: number) => {
+    if (fromPosition === toPosition || mutationInFlight.current) return;
+    const expectedTrackId = itemsRef.current.get(fromPosition)?.track.id;
+    const expectedRevision = revisionRef.current ?? undefined;
+    setActionError(null);
+    mutationInFlight.current = true;
+    setReordering(true);
+    suppressNextQueueRefresh.current = true;
+    try {
+      await backend.queueMove(fromPosition, toPosition, expectedRevision, expectedTrackId);
+      await refreshAround(toPosition);
+    } catch (error) {
+      suppressNextQueueRefresh.current = false;
+      setActionError(`调整顺序失败：${describeBackendError(error)}`);
+    } finally {
+      releaseRefreshSuppression();
+      mutationInFlight.current = false;
+      setReordering(false);
+    }
+  };
+
+  const removeQueueItem = async (position: number) => {
+    if (mutationInFlight.current || position === currentPosition) return;
+    const expectedTrackId = itemsRef.current.get(position)?.track.id;
+    const expectedRevision = revisionRef.current ?? undefined;
+    setActionError(null);
+    mutationInFlight.current = true;
+    setReordering(true);
+    suppressNextQueueRefresh.current = true;
+    try {
+      await backend.queueRemove(position, expectedRevision, expectedTrackId);
+      await refreshAround(Math.min(position, Math.max(0, total - 2)));
+    } catch (error) {
+      suppressNextQueueRefresh.current = false;
+      setActionError(`移除失败：${describeBackendError(error)}`);
+    } finally {
+      releaseRefreshSuppression();
+      mutationInFlight.current = false;
+      setReordering(false);
+    }
+  };
+
+  const beginDrag = (event: DragEvent<HTMLButtonElement>, position: number) => {
+    if (reordering) {
+      event.preventDefault();
+      return;
+    }
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", String(position));
+    setDragPosition(position);
+    dropSlotRef.current = position;
+    setDropSlot(position);
+  };
+
+  const updateDropSlot = (event: DragEvent<HTMLDivElement>, position: number) => {
+    if (dragPosition === null) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const nextSlot = event.clientY >= bounds.top + bounds.height / 2 ? position + 1 : position;
+    dropSlotRef.current = nextSlot;
+    setDropSlot(nextSlot);
+
+    const listBounds = listRef.current?.getBoundingClientRect();
+    if (!listBounds || !listRef.current) return;
+    if (event.clientY < listBounds.top + 34) listRef.current.scrollBy({ top: -18 });
+    else if (event.clientY > listBounds.bottom - 34) listRef.current.scrollBy({ top: 18 });
+  };
+
+  const commitDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const resolvedDropSlot = dropSlotRef.current;
+    if (dragPosition === null || resolvedDropSlot === null) return;
+    const fromPosition = dragPosition;
+    const insertionSlot = resolvedDropSlot;
+    const toPosition = Math.max(
+      0,
+      Math.min(total - 1, insertionSlot > fromPosition ? insertionSlot - 1 : insertionSlot),
+    );
+    setDragPosition(null);
+    dropSlotRef.current = null;
+    setDropSlot(null);
+    void moveQueueItem(fromPosition, toPosition);
+  };
+
+  const clearQueue = async () => {
+    suppressNextQueueRefresh.current = true;
+    try {
+      await playerActions.clearQueue();
+      requestGeneration.current += 1;
+      itemsRef.current = new Map();
+      revisionRef.current = null;
+      setItemsByPosition(new Map());
+      setTotal(0);
+    } catch (error) {
+      suppressNextQueueRefresh.current = false;
+      setActionError(`清除失败：${describeBackendError(error)}`);
+    } finally {
+      releaseRefreshSuppression();
+    }
+  };
 
   return (
     <aside className="drawer queue-drawer" data-testid="queue-drawer">
@@ -15,48 +285,127 @@ export function QueueDrawer() {
         <div>
           <span className="eyebrow">播放队列</span>
           <h2>接下来播放</h2>
+          <p>{total.toLocaleString("zh-CN")} 首</p>
         </div>
         <button aria-label="关闭待播清单" className="icon-button" onClick={playerActions.toggleQueue}>
           <Icon name="x" size={18} />
         </button>
       </div>
+
       <div className="queue-now">
         <span className="eyebrow">正在播放</span>
-        <div className="queue-row is-current">
-          <CoverArt hue={current.hue} size="small" title={current.title} />
-          <div>
-            <strong>{current.title}</strong>
-            <span>{current.artist}</span>
-          </div>
+        <div className="queue-row is-current" data-context-id={current.id} data-context-title={current.title} data-context-type="track">
+          <CoverArt artworkUrl={current.artworkUrl} hue={current.hue} size="small" title={current.title} trackId={current.id} />
+          <div><strong>{current.title}</strong><span>{current.artist}</span></div>
           <div className="playing-bars"><i /><i /><i /></div>
         </div>
       </div>
-      <div className="queue-section">
+
+      {actionError && <div className="queue-action-error" role="alert">{actionError}</div>}
+
+      <div className="queue-section queue-section--virtual">
         <div className="queue-section__label">
-          <span className="eyebrow">接下来</span>
-          <button>清除</button>
+          <span className="eyebrow">播放顺序</span>
+          <span className="queue-section__actions">
+            <button disabled={total === 0 || reordering} onClick={() => void clearQueue()}>清除</button>
+          </span>
         </div>
-        {queue.slice(1).map((track, index) => (
-          <button
-            className="queue-row"
-            data-track-id={track.id}
-            key={track.id}
-            onClick={() => playerActions.playTrack(track, queue)}
-          >
-            <span className="queue-row__number">{index + 1}</span>
-            <CoverArt hue={track.hue} size="tiny" title={track.title} />
-            <span className="queue-row__meta">
-              <strong>{track.title}</strong>
-              <span>{track.artist}</span>
-            </span>
-            <span className="queue-row__duration">{track.duration}</span>
-          </button>
-        ))}
+
+        <div className="queue-virtual-list-shell">
+          <div className="queue-virtual-list" ref={listRef}>
+            <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
+              {rows.map((row) => {
+              const item = itemsByPosition.get(row.index);
+              const rowStyle = {
+                left: 0,
+                position: "absolute" as const,
+                top: 0,
+                transform: `translateY(${row.start}px)`,
+                width: "100%",
+              };
+              if (!item) {
+                return (
+                  <div
+                    className="virtual-load-row queue-row-placeholder"
+                    data-index={row.index}
+                    key={row.key}
+                    ref={virtualizer.measureElement}
+                    style={rowStyle}
+                  >
+                    正在载入…
+                  </div>
+                );
+              }
+
+              const track = toLibraryTrack(item.track);
+              const isCurrent = item.position === currentPosition;
+              const isDragging = item.position === dragPosition;
+              const dropBefore = dragPosition !== null && dropSlot === item.position && !isDragging;
+              const dropAfter = dragPosition !== null && dropSlot === item.position + 1 && !isDragging;
+              return (
+                <div
+                  aria-current={isCurrent ? "true" : undefined}
+                  className={`queue-row queue-row--list${isCurrent ? " is-current" : ""}${isDragging ? " is-dragging" : ""}${dropBefore ? " is-drop-before" : ""}${dropAfter ? " is-drop-after" : ""}`}
+                  data-context-id={track.id}
+                  data-context-title={track.title}
+                  data-context-type="queue"
+                  data-current={isCurrent ? "true" : undefined}
+                  data-index={row.index}
+                  data-queue-position={item.position}
+                  key={row.key}
+                  onDragOver={(event) => updateDropSlot(event, item.position)}
+                  onDrop={commitDrop}
+                  ref={virtualizer.measureElement}
+                  style={rowStyle}
+                >
+                  <div className="queue-row__surface">
+                    <button
+                      aria-label={`${isCurrent ? "当前播放，" : ""}队列第 ${item.position + 1} 首：${track.title}`}
+                      className="queue-row__main"
+                      onClick={() => isCurrent ? playerActions.togglePlaying() : void playQueueItem(item)}
+                    >
+                      <span aria-label={isCurrent ? (playing ? "正在播放" : "已暂停") : undefined} className="queue-row__number">
+                        {isCurrent ? <Icon name={playing ? "pause" : "play"} size={12} /> : item.position + 1}
+                      </span>
+                      <CoverArt artworkUrl={track.artworkUrl} hue={track.hue} size="tiny" title={track.title} trackId={track.id} />
+                      <span className="queue-row__meta"><strong>{track.title}</strong><span>{track.artist}</span></span>
+                      <span className="queue-row__duration">{track.duration}</span>
+                    </button>
+                    <button
+                      aria-label={`拖动调整 ${track.title} 的顺序`}
+                      className="queue-row__drag"
+                      draggable={!reordering}
+                      onClick={(event) => event.stopPropagation()}
+                      onDragEnd={() => { setDragPosition(null); dropSlotRef.current = null; setDropSlot(null); }}
+                      onDragStart={(event) => beginDrag(event, item.position)}
+                      title="拖动调整顺序"
+                    >
+                      <Icon name="grip" size={14} />
+                    </button>
+                    <MenuButton
+                      ariaLabel={`队列操作：${track.title}`}
+                      items={[
+                        { id: "play", label: isCurrent ? (playing ? "暂停" : "继续播放") : "立即播放", icon: "play", onSelect: () => isCurrent ? playerActions.togglePlaying() : playQueueItem(item) },
+                        { id: "remove", label: "从队列移除", icon: "x", danger: true, disabled: isCurrent, separatorBefore: true, onSelect: () => removeQueueItem(item.position) },
+                        { id: "up", label: "移到下一首", icon: "chevron-left", disabled: isCurrent || item.position <= (currentPosition ?? -1) + 1, onSelect: () => moveQueueItem(item.position, Math.min(total - 1, (currentPosition ?? -1) + 1)) },
+                        { id: "down", label: "向后移动", icon: "chevron-right", disabled: isCurrent || item.position >= total - 1, onSelect: () => moveQueueItem(item.position, item.position + 1) },
+                      ]}
+                    >
+                      <Icon name="more" size={16} />
+                    </MenuButton>
+                  </div>
+                </div>
+              );
+              })}
+            </div>
+          </div>
+          <LocateCurrentButton
+            disabled={currentPosition === null || total === 0 || locating}
+            locating={locating}
+            onClick={() => void locateCurrent()}
+          />
+        </div>
       </div>
-      <button className="queue-autoplay">
-        <span><Icon name="sparkles" size={17} /> 自动播放相似歌曲</span>
-        <i />
-      </button>
     </aside>
   );
 }

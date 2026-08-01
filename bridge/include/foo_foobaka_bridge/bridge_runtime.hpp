@@ -20,6 +20,9 @@ struct BridgeRuntimeOptions {
   std::vector<std::string> capabilities;
   std::filesystem::path session_file;
   std::string client_name{"foo_foobaka_bridge"};
+  std::string bridge_version{"0.3.0"};
+  std::string foobar_version{"unknown"};
+  std::string architecture{"x64"};
   std::chrono::milliseconds reconnect_delay{500};
 };
 

@@ -49,7 +49,14 @@ if (-not $SdkDir) {
 $resolvedSdk = (Resolve-Path -LiteralPath $SdkDir).Path
 $cmake = Resolve-CMake
 
-& $cmake -S $bridgeRoot -B $buildRoot -A x64 "-DFOOBAR_SDK_DIR=$resolvedSdk" -DFOOBAKA_BUILD_TESTS=ON
+& $cmake -S $bridgeRoot -B $buildRoot -A x64 `
+    "-DFOOBAR_SDK_DIR=$resolvedSdk" `
+    -DFOOBAKA_BUILD_TESTS=ON `
+    -DFOOBAKA_SDK_ENABLE_PLAYBACK_ADAPTER=ON `
+    -DFOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER=ON `
+    -DFOOBAKA_SDK_ENABLE_PLAYLIST_ADAPTER=ON `
+    -DFOOBAKA_SDK_ENABLE_ARTWORK_ADAPTER=ON `
+    -DFOOBAKA_SDK_ENABLE_AUDIO_ADAPTER=ON
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $cmake --build $buildRoot --config Release --target foo_foobaka_bridge foobaka_bridge_tests --parallel
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

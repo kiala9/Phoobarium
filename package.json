@@ -17,6 +17,7 @@
     "test:visual:update": "playwright test --grep @visual --update-snapshots",
     "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml",
     "check:bridge": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-bridge.ps1",
+    "build:icons": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-icons.ps1",
     "build:bridge-sdk": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-bridge-sdk.ps1",
     "test:bridge-live": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-live-bridge.ps1",
     "package:nsis": "pnpm build:bridge-sdk && tauri build --bundles nsis",

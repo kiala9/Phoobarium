@@ -13,7 +13,9 @@ option(FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER
 option(FOOBAKA_SDK_ENABLE_PLAYLIST_ADAPTER
   "Compile playlist and playback queue read adapters in the SDK target" ON)
 option(FOOBAKA_SDK_ENABLE_ARTWORK_ADAPTER
-  "Compile the SDK-specific artwork adapter (not implemented yet)" OFF)
+  "Compile the SDK-specific artwork adapter" ON)
+option(FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER
+  "Compile output, DSP, ReplayGain and playback-order settings" ON)
 set(FOOBAR_SDK_DIR "" CACHE PATH
   "Path to an unpacked foobar2000 SDK. Enables the component target.")
 
@@ -126,7 +128,8 @@ if(FOOBAR_SDK_DIR)
       "${FOOBAKA_SDK_LIB}"
       "${FOOBAKA_COMPONENT_CLIENT_LIB}"
       "${FOOBAKA_SHARED_IMPORT_LIB}"
-      winmm)
+      winmm
+      ole32)
   target_include_directories(foo_foobaka_bridge
     PRIVATE
       "${FOOBAKA_FOOBAR_SDK_DIR}"
@@ -139,6 +142,7 @@ if(FOOBAR_SDK_DIR)
       FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER=$<BOOL:${FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER}>
       FOOBAKA_SDK_ENABLE_PLAYLIST_ADAPTER=$<BOOL:${FOOBAKA_SDK_ENABLE_PLAYLIST_ADAPTER}>
       FOOBAKA_SDK_ENABLE_ARTWORK_ADAPTER=$<BOOL:${FOOBAKA_SDK_ENABLE_ARTWORK_ADAPTER}>
+      FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER=$<BOOL:${FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER}>
       UNICODE
       _UNICODE
       NOMINMAX)

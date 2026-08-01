@@ -370,6 +370,11 @@ HandshakeRequest parse_handshake(std::string_view json) {
   request.protocol = required_u32(json, "v");
   request.token = required_string(json, "token", 256);
   request.client = required_string(json, "client", 256);
+  request.backend_instance_id =
+      required_string(json, "backendInstanceId", 128);
+  request.bridge_version = required_string(json, "bridgeVersion", 128);
+  request.foobar_version = required_string(json, "foobarVersion", 128);
+  request.architecture = required_string(json, "architecture", 32);
   request.capabilities = string_array(field(json, "capabilities"));
   return request;
 }
@@ -381,6 +386,7 @@ void validate_welcome(std::string_view json) {
         ErrorCode::InvalidEnvelope, "invalid welcome envelope version/type");
   }
   (void)required_string(json, "session", 256);
+  (void)required_string(json, "backendInstanceId", 128);
 }
 
 RequestEnvelope parse_request(std::string_view json) {
@@ -412,16 +418,23 @@ std::string parse_ping_id(std::string_view json) {
 
 std::string make_hello(
     std::string_view token, std::string_view client,
+    std::string_view backend_instance_id, std::string_view bridge_version,
+    std::string_view foobar_version, std::string_view architecture,
     std::span<const std::string> capabilities) {
-  return "{\"v\":1,\"type\":\"hello\",\"token\":\"" +
+  return "{\"v\":2,\"type\":\"hello\",\"token\":\"" +
          escape_json_string(token) + "\",\"client\":\"" +
-         escape_json_string(client) + "\",\"capabilities\":" +
+         escape_json_string(client) + "\",\"backendInstanceId\":\"" +
+         escape_json_string(backend_instance_id) +
+         "\",\"bridgeVersion\":\"" + escape_json_string(bridge_version) +
+         "\",\"foobarVersion\":\"" + escape_json_string(foobar_version) +
+         "\",\"architecture\":\"" + escape_json_string(architecture) +
+         "\",\"capabilities\":" +
          capability_array(capabilities) + "}";
 }
 
 std::string make_welcome(
     std::string_view session_id, std::span<const std::string> capabilities) {
-  return "{\"v\":1,\"type\":\"welcome\",\"session\":\"" +
+  return "{\"v\":2,\"type\":\"welcome\",\"session\":\"" +
          escape_json_string(session_id) + "\",\"capabilities\":" +
          capability_array(capabilities) +
          ",\"limits\":{\"max_payload_bytes\":8388608}}";
@@ -432,7 +445,7 @@ std::string make_response(
   if (!valid_json_value(result_json)) {
     throw ProtocolError(ErrorCode::InvalidJson, "result is not valid JSON");
   }
-  return "{\"v\":1,\"type\":\"response\",\"id\":\"" +
+  return "{\"v\":2,\"type\":\"response\",\"id\":\"" +
          escape_json_string(id) + "\",\"ok\":true,\"result\":" +
          std::string(result_json) + "}";
 }
@@ -443,7 +456,7 @@ std::string make_error(
   if (!valid_json_value(details_json)) {
     throw ProtocolError(ErrorCode::InvalidJson, "details is not valid JSON");
   }
-  std::string output{"{\"v\":1,\"type\":\"error\",\"id\":"};
+  std::string output{"{\"v\":2,\"type\":\"error\",\"id\":"};
   if (id) {
     output += "\"" + escape_json_string(*id) + "\"";
   } else {
@@ -465,14 +478,14 @@ std::string make_event(
   if (!valid_json_value(data_json)) {
     throw ProtocolError(ErrorCode::InvalidJson, "event data is not valid JSON");
   }
-  return "{\"v\":1,\"type\":\"event\",\"seq\":" +
+  return "{\"v\":2,\"type\":\"event\",\"seq\":" +
          std::to_string(sequence) + ",\"event\":\"" +
          escape_json_string(event) + "\",\"data\":" +
          std::string(data_json) + "}";
 }
 
 std::string make_pong(std::uint64_t sequence, std::string_view ping_id) {
-  return "{\"v\":1,\"type\":\"pong\",\"seq\":" +
+  return "{\"v\":2,\"type\":\"pong\",\"seq\":" +
          std::to_string(sequence) + ",\"id\":\"" +
          escape_json_string(ping_id) + "\"}";
 }

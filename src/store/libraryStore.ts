@@ -10,14 +10,17 @@ import {
   type Playlist,
   type Track,
 } from "../data/library";
-import { backend, type BackendTrack } from "../services/backend";
+import { backend, type BackendTrack, type LibrarySummary, type PlaylistSummary } from "../services/backend";
 
 type LibraryState = {
   tracks: Track[];
   playlists: Playlist[];
+  playlistSummaries: PlaylistSummary[];
+  summary: LibrarySummary;
   loading: boolean;
   hydrated: boolean;
   error: string | null;
+  favoriteOverrides: Record<string, boolean>;
 };
 
 export const isTauriRuntime = () =>
@@ -48,15 +51,30 @@ export const toLibraryTrack = (track: BackendTrack): Track => ({
   year: track.year ?? 0,
   genre: track.genre ?? "未知",
   hue: hueFrom(track.artworkUrl ?? track.album ?? track.id),
-  liked: track.favorite,
+  liked: libraryStore.getState().favoriteOverrides[track.id] ?? track.favorite,
+  artworkUrl: track.artworkUrl,
+  trackNumber: track.trackNumber,
+  discNumber: track.discNumber,
 });
 
 export const libraryStore = createStore<LibraryState>(() => ({
-  tracks: mockTracks,
-  playlists: mockPlaylists,
+  tracks: isTauriRuntime() ? [] : mockTracks,
+  playlists: isTauriRuntime() ? [] : mockPlaylists,
+  playlistSummaries: [],
+  summary: {
+    trackCount: isTauriRuntime() ? 0 : mockTracks.length,
+    albumCount: isTauriRuntime() ? 0 : mockAlbums.length,
+    artistCount: isTauriRuntime() ? 0 : mockArtists.length,
+    playlistCount: isTauriRuntime() ? 0 : mockPlaylists.length,
+    totalDurationMs: isTauriRuntime() ? 0 : mockTracks.reduce((sum, track) => sum + track.seconds * 1_000, 0),
+    playlistItemCount: 0,
+    playlistDurationMs: 0,
+    favoriteCount: isTauriRuntime() ? 0 : mockTracks.filter((track) => track.liked).length,
+  },
   loading: false,
   hydrated: false,
   error: null,
+  favoriteOverrides: {},
 }));
 
 let hydration: Promise<void> | null = null;
@@ -64,33 +82,24 @@ let hydration: Promise<void> | null = null;
 export const libraryActions = {
   hydrate() {
     if (hydration) return hydration;
-    if (!isTauriRuntime()) {
-      libraryStore.setState({ hydrated: true });
-      hydration = Promise.resolve();
-      return hydration;
-    }
-
     libraryStore.setState({ loading: true, error: null });
     hydration = (async () => {
-      const first = await backend.listLibrary({ view: "tracks", offset: 0, limit: 250 });
-      const collected = [...first.items];
-      for (let offset = first.items.length; offset < first.total; offset += 250) {
-        const page = await backend.listLibrary({ view: "tracks", offset, limit: 250 });
-        collected.push(...page.items);
-      }
-      const remotePlaylists = await backend.listPlaylists();
+      const [first, remotePlaylists, summary] = await Promise.all([
+        backend.libraryListTracks({ view: "recent", offset: 0, limit: 48 }),
+        backend.listPlaylists(),
+        backend.libraryGetSummary(),
+      ]);
       libraryStore.setState({
-        tracks: collected.length > 0 ? collected.map(toLibraryTrack) : mockTracks,
-        playlists:
-          remotePlaylists.length > 0
-            ? remotePlaylists.map((playlist) => ({
-                id: playlist.id,
-                name: playlist.name,
-                subtitle: playlist.description ?? `${playlist.trackCount} 首歌曲`,
-                hue: hueFrom(playlist.id),
-                count: playlist.trackCount,
-              }))
-            : mockPlaylists,
+        tracks: first.items.map(toLibraryTrack),
+        playlists: remotePlaylists.map((playlist) => ({
+          id: playlist.id,
+          name: playlist.name,
+          subtitle: playlist.description ?? `${playlist.trackCount} 首歌曲`,
+          hue: hueFrom(playlist.id),
+          count: playlist.trackCount,
+        })),
+        playlistSummaries: remotePlaylists,
+        summary,
         loading: false,
         hydrated: true,
       });
@@ -103,10 +112,56 @@ export const libraryActions = {
     });
     return hydration;
   },
+  refresh() {
+    hydration = null;
+    return this.hydrate();
+  },
+  async refreshPlaylists() {
+    const [remotePlaylists, summary] = await Promise.all([
+      backend.listPlaylists(),
+      backend.libraryGetSummary(),
+    ]);
+    libraryStore.setState({
+      playlistSummaries: remotePlaylists,
+      playlists: remotePlaylists.map((playlist) => ({
+        id: playlist.id,
+        name: playlist.name,
+        subtitle: playlist.description ?? `${playlist.trackCount} 首歌曲`,
+        hue: hueFrom(playlist.id),
+        count: playlist.trackCount,
+      })),
+      summary,
+    });
+  },
+  setFavorite(trackId: string, favorite: boolean, knownPrevious?: boolean) {
+    const state = libraryStore.getState();
+    const previous = state.favoriteOverrides[trackId]
+      ?? state.tracks.find((track) => track.id === trackId)?.liked
+      ?? knownPrevious;
+    libraryStore.setState({
+      tracks: state.tracks.map((track) => track.id === trackId ? { ...track, liked: favorite } : track),
+      favoriteOverrides: { ...state.favoriteOverrides, [trackId]: favorite },
+      summary: {
+        ...state.summary,
+        favoriteCount: Math.max(0, state.summary.favoriteCount + (previous === favorite ? 0 : favorite ? 1 : -1)),
+      },
+    });
+    return backend.librarySetFavorite({ trackId, favorite }).catch((error) => {
+      const currentOverrides = { ...libraryStore.getState().favoriteOverrides };
+      if (previous === undefined) delete currentOverrides[trackId];
+      else currentOverrides[trackId] = previous;
+      libraryStore.setState({ tracks: state.tracks, summary: state.summary, favoriteOverrides: currentOverrides });
+      throw error;
+    });
+  },
 };
+
+let albumCache: { source: Track[]; value: Album[] } | null = null;
+let artistCache: { source: Track[]; value: Artist[] } | null = null;
 
 export function deriveAlbums(tracks: Track[]): Album[] {
   if (tracks === mockTracks) return mockAlbums;
+  if (albumCache?.source === tracks) return albumCache.value;
   const grouped = new Map<string, Track[]>();
   for (const track of tracks) {
     const key = `${track.album}\0${track.artist}`;
@@ -114,28 +169,49 @@ export function deriveAlbums(tracks: Track[]): Album[] {
     if (group) group.push(track);
     else grouped.set(key, [track]);
   }
-  return [...grouped.entries()].map(([key, items]) => ({
-    id: key,
-    title: items[0].album,
-    artist: items[0].artist,
-    year: Math.max(...items.map((track) => track.year)),
-    hue: hueFrom(key),
-    trackCount: items.length,
-    description: `${items.length} 首歌曲`,
-  }));
+  const value = [...grouped.entries()].map(([key, items]) => {
+    items.sort((left, right) =>
+      (left.discNumber ?? 0) - (right.discNumber ?? 0) ||
+      (left.trackNumber ?? 0) - (right.trackNumber ?? 0) ||
+      left.title.localeCompare(right.title),
+    );
+    const artworkTrack = items.find((track) => track.artworkUrl) ?? items[0];
+    return {
+      id: key,
+      title: items[0].album,
+      artist: items[0].artist,
+      year: Math.max(...items.map((track) => track.year)),
+      hue: hueFrom(key),
+      trackCount: items.length,
+      description: `${items.length} 首歌曲`,
+      artworkTrackId: artworkTrack.id,
+      trackIds: items.map((track) => track.id),
+    };
+  });
+  albumCache = { source: tracks, value };
+  return value;
 }
 
 export function deriveArtists(tracks: Track[]): Artist[] {
   if (tracks === mockTracks) return mockArtists;
-  const counts = new Map<string, number>();
-  for (const track of tracks) counts.set(track.artist, (counts.get(track.artist) ?? 0) + 1);
-  return [...counts.entries()].map(([name, count]) => ({
+  if (artistCache?.source === tracks) return artistCache.value;
+  const grouped = new Map<string, Track[]>();
+  for (const track of tracks) {
+    const items = grouped.get(track.artist);
+    if (items) items.push(track);
+    else grouped.set(track.artist, [track]);
+  }
+  const value = [...grouped.entries()].map(([name, items]) => ({
     id: name,
     name,
     hue: hueFrom(name),
-    listeners: `${count} 首歌曲`,
+    listeners: `${items.length} 首歌曲`,
     caption: "本地媒体库艺人",
+    artworkTrackId: (items.find((track) => track.artworkUrl) ?? items[0]).id,
+    trackIds: items.map((track) => track.id),
   }));
+  artistCache = { source: tracks, value };
+  return value;
 }
 
 export function useLibraryStore<T>(selector: (state: LibraryState) => T): T {

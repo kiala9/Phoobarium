@@ -13,6 +13,7 @@ Implemented SDK surface:
   and bounded 250-row pages
 - `playlist.list/getItems`
 - `queue.get`
+- `audio.getSpectrum` through foobar's normalized visualisation FFT stream
 - playback and library callbacks
 - `initquit` lifecycle, main-thread marshaling, reconnect, handshake, and
   protocol errors

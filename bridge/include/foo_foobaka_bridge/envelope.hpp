@@ -15,6 +15,10 @@ struct HandshakeRequest {
   std::uint32_t protocol{};
   std::string token;
   std::string client;
+  std::string backend_instance_id;
+  std::string bridge_version;
+  std::string foobar_version;
+  std::string architecture;
   std::vector<std::string> capabilities;
 };
 
@@ -31,6 +35,8 @@ void validate_welcome(std::string_view json);
 
 [[nodiscard]] std::string make_hello(
     std::string_view token, std::string_view client,
+    std::string_view backend_instance_id, std::string_view bridge_version,
+    std::string_view foobar_version, std::string_view architecture,
     std::span<const std::string> capabilities);
 [[nodiscard]] std::string make_welcome(
     std::string_view session_id, std::span<const std::string> capabilities);

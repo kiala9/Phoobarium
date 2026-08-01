@@ -186,8 +186,11 @@ void BridgeRuntime::io_loop(std::stop_token stop) {
         last_error.clear();
       }
       static_cast<void>(send_json(
-          FrameKind::Hello, make_hello(discovered.token, options_.client_name,
-                                       options_.capabilities)));
+          FrameKind::Hello,
+          make_hello(discovered.token, options_.client_name,
+                     discovered.backend_instance_id, options_.bridge_version,
+                     options_.foobar_version, options_.architecture,
+                     options_.capabilities)));
       append_runtime_diagnostic(options_.session_file, "HELLO sent");
 
       bool welcomed = false;

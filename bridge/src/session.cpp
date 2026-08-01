@@ -1,5 +1,6 @@
 #include "foo_foobaka_bridge/session.hpp"
 
+#include "foo_foobaka_bridge/envelope.hpp"
 #include "foo_foobaka_bridge/protocol.hpp"
 #include "foo_foobaka_bridge/transport.hpp"
 
@@ -221,6 +222,48 @@ inline constexpr std::string_view kPipePrefix =
   return result;
 }
 
+[[nodiscard]] std::string required_backend_instance_environment() {
+#ifdef _WIN32
+  const auto needed = GetEnvironmentVariableW(
+      L"FOOBAKA_BACKEND_INSTANCE_ID", nullptr, 0);
+  if (needed <= 1) {
+    throw ProtocolError(
+        ErrorCode::AuthenticationFailed,
+        "FOOBAKA_BACKEND_INSTANCE_ID is not available");
+  }
+  std::wstring wide(needed, L'\0');
+  const auto written = GetEnvironmentVariableW(
+      L"FOOBAKA_BACKEND_INSTANCE_ID", wide.data(), needed);
+  if (written == 0 || written >= needed) {
+    throw ProtocolError(
+        ErrorCode::AuthenticationFailed,
+        "failed to read FOOBAKA_BACKEND_INSTANCE_ID");
+  }
+  wide.resize(written);
+  const auto utf8_size = WideCharToMultiByte(
+      CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
+      static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+  if (utf8_size <= 0) {
+    throw ProtocolError(
+        ErrorCode::AuthenticationFailed,
+        "backend instance identity is not valid Unicode");
+  }
+  std::string utf8(static_cast<std::size_t>(utf8_size), '\0');
+  WideCharToMultiByte(
+      CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
+      static_cast<int>(wide.size()), utf8.data(), utf8_size, nullptr, nullptr);
+  return utf8;
+#else
+  const char* value = std::getenv("FOOBAKA_BACKEND_INSTANCE_ID");
+  if (value == nullptr || *value == '\0') {
+    throw ProtocolError(
+        ErrorCode::AuthenticationFailed,
+        "FOOBAKA_BACKEND_INSTANCE_ID is not available");
+  }
+  return value;
+#endif
+}
+
 }  // namespace
 
 std::filesystem::path default_run_directory() {
@@ -249,6 +292,24 @@ std::filesystem::path default_run_directory() {
 }
 
 std::filesystem::path default_session_file() {
+#ifdef _WIN32
+  const auto needed =
+      GetEnvironmentVariableW(L"FOOBAKA_SESSION_FILE", nullptr, 0);
+  if (needed > 1) {
+    std::wstring value(needed, L'\0');
+    const auto written = GetEnvironmentVariableW(
+        L"FOOBAKA_SESSION_FILE", value.data(), needed);
+    if (written > 0 && written < needed) {
+      value.resize(written);
+      return std::filesystem::path(value);
+    }
+  }
+#else
+  if (const char* value = std::getenv("FOOBAKA_SESSION_FILE");
+      value != nullptr && *value != '\0') {
+    return std::filesystem::path(value);
+  }
+#endif
   return default_run_directory() / "session.json";
 }
 
@@ -281,6 +342,9 @@ SessionInfo discover_session(const std::filesystem::path& session_file) {
   session.session_id = session.endpoint;
   session.token = required_string(json, "token", 512);
   session.app_version = required_string(json, "appVersion", 128);
+  session.backend_instance_id =
+      required_string(json, "backendInstanceId", 128);
+  session.mode = required_string(json, "mode", 32);
   session.created_at_utc = required_string(json, "createdAt", 128);
   session.expires_at_utc = required_string(json, "expiresAt", 128);
 
@@ -297,6 +361,18 @@ SessionInfo discover_session(const std::filesystem::path& session_file) {
   if (session.token.size() < 32) {
     throw ProtocolError(
         ErrorCode::InvalidEnvelope, "session token is too short");
+  }
+  if (session.mode != "managed" && session.mode != "legacy_migration") {
+    throw ProtocolError(
+        ErrorCode::InvalidEnvelope, "session mode is not supported");
+  }
+  const auto environment_instance =
+      required_backend_instance_environment();
+  if (!constant_time_equal(
+          environment_instance, session.backend_instance_id)) {
+    throw ProtocolError(
+        ErrorCode::AuthenticationFailed,
+        "backend instance environment does not match session.json");
   }
   return session;
 }

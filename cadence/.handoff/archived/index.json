@@ -1,0 +1,12 @@
+[
+  {
+    "handoff_id": "20260801T231336+0800",
+    "resumed_at": "2026-08-02T01:19:50+08:00",
+    "original_index_entry": {
+      "handoff_id": "20260801T231336+0800",
+      "created_at": "2026-08-01T23:13:36+08:00",
+      "topic": "Foobaka Next 图标资源链与当前续接游标",
+      "path": "cadence/.handoff/20260801T231336+0800.md"
+    }
+  }
+]

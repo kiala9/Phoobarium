@@ -1,6 +1,7 @@
 param(
     [string]$FoobarRoot = "E:\foobaka",
     [string]$TauriExe = "",
+    [string]$BridgeDll = "",
     [int]$TimeoutSeconds = 25,
     [switch]$KeepArtifacts
 )
@@ -11,16 +12,18 @@ $repositoryRoot = Split-Path -Parent $PSScriptRoot
 if (-not $TauriExe) {
     $TauriExe = Join-Path $repositoryRoot "src-tauri\target\debug\foobaka-next.exe"
 }
-$bridgeDll = Join-Path $repositoryRoot "src-tauri\resources\bridge\foo_foobaka_bridge.dll"
+if (-not $BridgeDll) {
+    $BridgeDll = Join-Path $repositoryRoot "src-tauri\resources\bridge\foo_foobaka_bridge.dll"
+}
 $cacheRoot = Join-Path $repositoryRoot ".cache"
-$testRoot = Join-Path $cacheRoot "live-foobar"
 $testLocalAppData = Join-Path $cacheRoot "live-localappdata"
+$testRoot = Join-Path $testLocalAppData "Foobaka\backend\foobar2000"
 
 foreach ($required in @(
     (Join-Path $FoobarRoot "foobar2000.exe"),
     (Join-Path $FoobarRoot "shared.dll"),
     $TauriExe,
-    $bridgeDll
+    $BridgeDll
 )) {
     if (-not (Test-Path -LiteralPath $required)) {
         throw "Required live-test file is missing: $required"
@@ -28,16 +31,14 @@ foreach ($required in @(
 }
 
 $resolvedCache = [System.IO.Path]::GetFullPath($cacheRoot).TrimEnd('\')
-foreach ($target in @($testRoot, $testLocalAppData)) {
-    $resolvedTarget = [System.IO.Path]::GetFullPath($target)
-    if (-not $resolvedTarget.StartsWith("$resolvedCache\", [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Refusing to reset a live-test path outside $resolvedCache`: $resolvedTarget"
-    }
-    if (Test-Path -LiteralPath $resolvedTarget) {
-        Remove-Item -LiteralPath $resolvedTarget -Recurse -Force
-    }
-    New-Item -ItemType Directory -Force -Path $resolvedTarget | Out-Null
+$resolvedTarget = [System.IO.Path]::GetFullPath($testLocalAppData)
+if (-not $resolvedTarget.StartsWith("$resolvedCache\", [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to reset a live-test path outside $resolvedCache`: $resolvedTarget"
 }
+if (Test-Path -LiteralPath $resolvedTarget) {
+    Remove-Item -LiteralPath $resolvedTarget -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
 
 # Clone the configured portable instance so startup reaches SDK init callbacks
 # without modifying the source installation or requiring first-run UI input.
@@ -58,12 +59,60 @@ if (Test-Path -LiteralPath (Join-Path $modernProfile "config.sqlite")) {
 
 $componentRoot = Join-Path $profileRoot "user-components-x64\foo_foobaka_bridge"
 New-Item -ItemType Directory -Force -Path $componentRoot | Out-Null
-Copy-Item -LiteralPath $bridgeDll -Destination (Join-Path $componentRoot "foo_foobaka_bridge.dll")
+Copy-Item -LiteralPath $BridgeDll -Destination (Join-Path $componentRoot "foo_foobaka_bridge.dll")
 
 $previousLocalAppData = $env:LOCALAPPDATA
-$previousFoobarPath = $env:FOOBAR2000_PATH
+$previousIsolatedTest = $env:FOOBAKA_TEST_ISOLATED
 $desktopProcess = $null
 $passed = $false
+$desktopStdout = Join-Path $testLocalAppData "Foobaka\logs\live-desktop.stdout.log"
+$desktopStderr = Join-Path $testLocalAppData "Foobaka\logs\live-desktop.stderr.log"
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $desktopStdout) | Out-Null
+
+if (-not ("FoobakaLiveWindowProbe" -as [type])) {
+    Add-Type @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class FoobakaLiveWindowProbe {
+    public sealed class WindowInfo {
+        public uint ProcessId { get; set; }
+        public string Title { get; set; }
+    }
+
+    private delegate bool EnumWindowsProc(IntPtr window, IntPtr state);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr state);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr window, StringBuilder title, int maximum);
+
+    public static WindowInfo[] VisibleForProcess(uint targetProcessId) {
+        var result = new List<WindowInfo>();
+        EnumWindows((window, state) => {
+            uint processId;
+            GetWindowThreadProcessId(window, out processId);
+            if (processId == targetProcessId && IsWindowVisible(window)) {
+                var title = new StringBuilder(512);
+                GetWindowText(window, title, title.Capacity);
+                result.Add(new WindowInfo { ProcessId = processId, Title = title.ToString() });
+            }
+            return true;
+        }, IntPtr.Zero);
+        return result.ToArray();
+    }
+}
+"@
+}
 
 function Read-SharedTextFile([string]$Path) {
     $stream = [System.IO.File]::Open(
@@ -82,25 +131,29 @@ function Read-SharedTextFile([string]$Path) {
 
 try {
     $env:LOCALAPPDATA = $testLocalAppData
-    $env:FOOBAR2000_PATH = Join-Path $testRoot "foobar2000.exe"
-    $desktopProcess = Start-Process -FilePath $TauriExe -WindowStyle Hidden -PassThru
+    $env:FOOBAKA_TEST_ISOLATED = "1"
+    $desktopProcess = Start-Process -FilePath $TauriExe -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $desktopStdout -RedirectStandardError $desktopStderr
 
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $accepted = $false
-    $snapshot = $false
+    $playerState = $false
     $bridgeLog = Join-Path $testLocalAppData "Foobaka\run\bridge.log"
-    $snapshotMarker = Join-Path $testLocalAppData "Foobaka\run\library-snapshot.ready.json"
+    $operationalLog = Join-Path $testLocalAppData "Foobaka\logs\operational.log"
     do {
         Start-Sleep -Milliseconds 250
         if (Test-Path -LiteralPath $bridgeLog) {
             $content = Read-SharedTextFile $bridgeLog
             if ($content.Contains("WELCOME accepted")) { $accepted = $true }
         }
-        $snapshot = Test-Path -LiteralPath $snapshotMarker
-    } while ([DateTime]::UtcNow -lt $deadline -and (-not $accepted -or -not $snapshot))
+        if (Test-Path -LiteralPath $operationalLog) {
+            $content = Read-SharedTextFile $operationalLog
+            if ($content.Contains("bridge response resolved:")) { $playerState = $true }
+        }
+    } while ([DateTime]::UtcNow -lt $deadline -and (-not $accepted -or -not $playerState))
 
     if (-not $accepted) { throw "Timed out waiting for the SDK Bridge handshake." }
-    if (-not $snapshot) { throw "Bridge connected, but the library snapshot did not commit." }
+    if (-not $playerState) { throw "Bridge connected, but player.getState did not complete." }
     $foobarInstances = @(
         Get-CimInstance Win32_Process -Filter "Name = 'foobar2000.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($testRoot, [System.StringComparison]::OrdinalIgnoreCase) }
@@ -108,8 +161,28 @@ try {
     if ($foobarInstances.Count -ne 1) {
         throw "Expected one hidden portable foobar host, found $($foobarInstances.Count)."
     }
+    $managedProcessId = [uint32]$foobarInstances[0].ProcessId
+    $stabilityDeadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        if ($desktopProcess.HasExited) {
+            throw "Foobaka desktop host exited during live acceptance (exit code $($desktopProcess.ExitCode)); inspect $desktopStderr."
+        }
+        if (-not (Get-Process -Id $managedProcessId -ErrorAction SilentlyContinue)) {
+            throw "Managed foobar exited or restarted during the hidden-window stability check while the desktop host remained alive."
+        }
+        $visibleBackendWindows = @(
+            [FoobakaLiveWindowProbe]::VisibleForProcess($managedProcessId)
+        )
+        if ($visibleBackendWindows.Count -ne 0) {
+            $windowTitles = ($visibleBackendWindows | ForEach-Object {
+                if ($_.Title) { $_.Title } else { "<untitled>" }
+            }) -join ", "
+            throw "Managed foobar created visible top-level windows after handshake: $windowTitles"
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $stabilityDeadline)
     $passed = $true
-    Write-Host "Live Bridge acceptance passed: handshake + library snapshot."
+    Write-Host "Live Bridge acceptance passed: managed private process + handshake + player state + no visible top-level windows."
 }
 finally {
     if ($desktopProcess -and -not $desktopProcess.HasExited) {
@@ -130,10 +203,10 @@ finally {
         } catch {}
     }
     $env:LOCALAPPDATA = $previousLocalAppData
-    $env:FOOBAR2000_PATH = $previousFoobarPath
+    $env:FOOBAKA_TEST_ISOLATED = $previousIsolatedTest
 
     if ($passed -and -not $KeepArtifacts) {
-        foreach ($target in @($testRoot, $testLocalAppData)) {
+        foreach ($target in @($testLocalAppData)) {
             for ($attempt = 0; $attempt -lt 10 -and (Test-Path -LiteralPath $target); $attempt++) {
                 try {
                     Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop

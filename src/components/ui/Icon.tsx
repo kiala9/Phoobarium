@@ -26,7 +26,9 @@ export type IconName =
   | "maximize"
   | "headphones"
   | "x"
-  | "menu";
+  | "menu"
+  | "grip"
+  | "locate";
 
 type IconProps = SVGProps<SVGSVGElement> & {
   name: IconName;
@@ -60,6 +62,8 @@ const paths: Record<IconName, React.ReactNode> = {
   headphones: <><path d="M4 14v-3a8 8 0 0 1 16 0v3" /><path d="M4 14h3v6H5a2 2 0 0 1-2-2v-2a2 2 0 0 1 1-2ZM20 14h-3v6h2a2 2 0 0 0 2-2v-2a2 2 0 0 0-1-2Z" /></>,
   x: <path d="m6 6 12 12M18 6 6 18" />,
   menu: <path d="M4 7h16M4 12h16M4 17h16" />,
+  grip: <><circle cx="9" cy="7" r="1" fill="currentColor" stroke="none" /><circle cx="15" cy="7" r="1" fill="currentColor" stroke="none" /><circle cx="9" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="15" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="9" cy="17" r="1" fill="currentColor" stroke="none" /><circle cx="15" cy="17" r="1" fill="currentColor" stroke="none" /></>,
+  locate: <><circle cx="12" cy="12" r="6" /><circle cx="12" cy="12" r="2" /><path d="M12 2v4M12 18v4M2 12h4M18 12h4" /></>,
 };
 
 export function Icon({ name, size = 20, ...props }: IconProps) {

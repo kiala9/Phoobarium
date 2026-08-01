@@ -12,6 +12,8 @@ pub struct Track {
     pub duration_ms: u64,
     #[serde(skip_serializing)]
     pub path: String,
+    #[serde(default, skip_serializing)]
+    pub subsong: u32,
     pub artwork_url: Option<String>,
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
@@ -41,6 +43,22 @@ pub struct PlayerState {
     pub shuffle: bool,
     pub repeat_mode: String,
     pub mock: bool,
+    pub queue_revision: u64,
+    pub queue_total: u64,
+    pub current_index: Option<u64>,
+    pub source: Option<PlaybackSource>,
+    pub active: bool,
+    pub active_playback_order: Option<PlaybackOrder>,
+    pub available_playback_orders: Vec<PlaybackOrder>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSpectrum {
+    pub available: bool,
+    pub bands: Vec<f32>,
+    pub sample_rate: u32,
+    pub fft_size: u32,
 }
 
 impl Default for PlayerState {
@@ -55,6 +73,13 @@ impl Default for PlayerState {
             shuffle: false,
             repeat_mode: "off".into(),
             mock: true,
+            queue_revision: 0,
+            queue_total: 0,
+            current_index: None,
+            source: None,
+            active: false,
+            active_playback_order: None,
+            available_playback_orders: Vec::new(),
         }
     }
 }
@@ -79,8 +104,57 @@ pub struct BridgeStatus {
     pub pipe_name: Option<String>,
     pub protocol_version: u32,
     pub connected_client: Option<String>,
+    pub backend_instance_id: Option<String>,
+    pub bridge_version: Option<String>,
+    pub foobar_version: Option<String>,
+    pub architecture: Option<String>,
     pub last_error: Option<String>,
     pub since: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendLifecycle {
+    Uninstalled,
+    Installing,
+    Stopped,
+    Starting,
+    Ready,
+    Degraded,
+    Updating,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendStatus {
+    pub state: BackendLifecycle,
+    pub version: Option<String>,
+    pub process_id: Option<u32>,
+    pub owned_process: bool,
+    pub bridge_connected: bool,
+    pub retry_attempt: u8,
+    pub last_error: Option<String>,
+    pub since: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendInstallResult {
+    pub state: BackendLifecycle,
+    pub installer_version: String,
+    pub installer_verified: bool,
+    pub installer_path: String,
+    pub requires_user_action: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendRepairResult {
+    pub repaired: bool,
+    pub bridge_installed: bool,
+    pub restarted: bool,
+    pub status: BackendStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +176,9 @@ pub struct LibrarySummary {
     pub artist_count: u64,
     pub playlist_count: u64,
     pub total_duration_ms: u64,
+    pub favorite_count: u64,
+    pub playlist_item_count: u64,
+    pub playlist_duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,10 +204,95 @@ pub struct BootstrapPayload {
     pub app: AppInfo,
     pub player: PlayerState,
     pub bridge: BridgeStatus,
+    pub backend: BackendStatus,
     pub library: LibrarySummary,
+    pub library_roots: Vec<LibraryRoot>,
     pub home_sections: Vec<HomeSection>,
     pub palettes: Vec<Palette>,
     pub configured_foobar_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRoot {
+    pub id: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub state: String,
+    pub track_count: u64,
+    pub last_scan_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryScanResult {
+    pub generation_id: String,
+    pub root_id: String,
+    pub state: String,
+    pub discovered_files: u64,
+    pub imported_tracks: u64,
+    pub rejected_files: u64,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationInspection {
+    pub available: bool,
+    pub source_path: Option<String>,
+    pub bridge_connected: bool,
+    pub requires_temporary_bridge: bool,
+    pub estimated_track_count: Option<u64>,
+    pub playlist_count: Option<u64>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationLifecycle {
+    Idle,
+    Inspecting,
+    Staging,
+    Verifying,
+    Committing,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationStatus {
+    pub id: Option<String>,
+    pub state: MigrationLifecycle,
+    pub phase: String,
+    pub discovered_tracks: u64,
+    pub imported_tracks: u64,
+    pub imported_playlists: u64,
+    pub missing_items: u64,
+    pub cancellable: bool,
+    pub error: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+impl Default for MigrationStatus {
+    fn default() -> Self {
+        Self {
+            id: None,
+            state: MigrationLifecycle::Idle,
+            phase: "idle".into(),
+            discovered_tracks: 0,
+            imported_tracks: 0,
+            imported_playlists: 0,
+            missing_items: 0,
+            cancellable: false,
+            error: None,
+            started_at: None,
+            completed_at: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,6 +331,58 @@ pub struct LibraryPage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AlbumSummary {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub year: Option<i32>,
+    pub track_count: u64,
+    pub duration_ms: u64,
+    pub artwork_url: Option<String>,
+    pub artwork_track_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumPage {
+    pub items: Vec<AlbumSummary>,
+    pub total: u64,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistSummary {
+    pub id: String,
+    pub name: String,
+    pub album_count: u64,
+    pub track_count: u64,
+    pub duration_ms: u64,
+    pub artwork_url: Option<String>,
+    pub artwork_track_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistPage {
+    pub items: Vec<ArtistSummary>,
+    pub total: u64,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryTrackLocation {
+    pub track: Track,
+    pub track_index: u64,
+    pub album_id: String,
+    pub artist_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlaylistSummary {
     pub id: String,
     pub name: String,
@@ -181,8 +395,24 @@ pub struct PlaylistSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PlaylistItem {
+    pub position: u64,
+    pub track: Track,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistItemsPage {
+    pub items: Vec<PlaylistItem>,
+    pub total: u64,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QueueItem {
-    pub position: u32,
+    pub position: u64,
     pub track: Track,
 }
 
@@ -191,6 +421,259 @@ pub struct QueueItem {
 pub struct QueuePayload {
     pub items: Vec<QueueItem>,
     pub total: u64,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuePage {
+    pub items: Vec<QueueItem>,
+    pub total: u64,
+    pub offset: u32,
+    pub limit: u32,
+    pub revision: u64,
+    pub current_index: Option<u64>,
+    pub autoplay_similar: bool,
+    /// Number of queue entries changed by the command returning this page.
+    /// Ordinary page reads and unchanged automatic extension checks return 0.
+    pub changed_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSettings {
+    pub autoplay_similar: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum PlaybackSource {
+    Library {
+        #[serde(default)]
+        view: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        sort: Option<Value>,
+    },
+    Album {
+        album_id: String,
+    },
+    Artist {
+        artist_id: String,
+    },
+    Playlist {
+        playlist_id: String,
+    },
+    Search {
+        query: String,
+    },
+    Explicit {
+        track_ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackContext {
+    pub source: PlaybackSource,
+    #[serde(default)]
+    pub start_track_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackOrder {
+    pub id: String,
+    pub name: String,
+}
+
+/// Snapshot of foobar2000's user-facing audio engine settings. The revision is
+/// owned by the Bridge and must be echoed as `revision` when applying changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSettings {
+    pub revision: u64,
+    pub capabilities: Vec<String>,
+    pub output: AudioOutputSettings,
+    pub dsp: AudioDspSettings,
+    pub replay_gain: AudioReplayGainSettings,
+    pub playback: AudioPlaybackSettings,
+    pub native_only_options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioNativePreferencesResult {
+    pub opened: bool,
+    pub fallback: bool,
+    pub message: Option<String>,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            capabilities: Vec::new(),
+            output: AudioOutputSettings::default(),
+            dsp: AudioDspSettings::default(),
+            replay_gain: AudioReplayGainSettings::default(),
+            playback: AudioPlaybackSettings::default(),
+            native_only_options: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOutputSettings {
+    pub devices: Vec<AudioOutputDevice>,
+    pub current: AudioOutputCurrent,
+    pub supports: AudioOutputSupports,
+}
+
+impl Default for AudioOutputSettings {
+    fn default() -> Self {
+        Self {
+            devices: Vec::new(),
+            current: AudioOutputCurrent::default(),
+            supports: AudioOutputSupports::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOutputDevice {
+    pub output_id: String,
+    pub device_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOutputCurrent {
+    pub output_id: Option<String>,
+    pub device_id: Option<String>,
+    pub buffer_ms: f64,
+    pub bit_depth: Value,
+    pub dither: Value,
+    pub fades: Value,
+    pub mode: Option<String>,
+}
+
+impl Default for AudioOutputCurrent {
+    fn default() -> Self {
+        Self {
+            output_id: None,
+            device_id: None,
+            buffer_ms: 0.0,
+            bit_depth: Value::from(0),
+            dither: Value::Bool(false),
+            fades: Value::Bool(false),
+            mode: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOutputSupports {
+    pub buffer: Value,
+    pub bit_depth: Value,
+    pub dither: Value,
+    pub fades: Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDspSettings {
+    pub chain: Vec<AudioDspEntry>,
+    pub available: Vec<AudioDspAvailableEntry>,
+    pub presets: Vec<AudioDspPreset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDspAvailableEntry {
+    pub owner_id: String,
+    pub name: String,
+    pub configurable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDspEntry {
+    pub instance_id: String,
+    pub owner_id: String,
+    pub name: String,
+    pub configurable: bool,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    /// Internal marker injected by the frontend when round-tripping an
+    /// existing opaque DSP preset through the Rust command boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDspPreset {
+    pub index: u32,
+    pub name: String,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioReplayGainSettings {
+    pub source_mode: String,
+    pub processing_mode: String,
+    pub preamp_without_rg_db: f64,
+    pub preamp_with_rg_db: f64,
+}
+
+impl Default for AudioReplayGainSettings {
+    fn default() -> Self {
+        Self {
+            source_mode: "none".into(),
+            processing_mode: "none".into(),
+            preamp_without_rg_db: 0.0,
+            preamp_with_rg_db: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioPlaybackSettings {
+    pub orders: Vec<AudioPlaybackOrder>,
+    pub active_order_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioPlaybackOrder {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -200,4 +683,50 @@ pub struct LyricsPayload {
     pub text: Option<String>,
     pub source: Option<String>,
     pub synced: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn old_bridge_player_state_defaults_new_queue_fields() {
+        let state: PlayerState = serde_json::from_value(json!({
+            "status": "stopped",
+            "track": null,
+            "positionMs": 0,
+            "durationMs": 0,
+            "volume": 0.5,
+            "muted": false,
+            "shuffle": false,
+            "repeatMode": "off",
+            "mock": false
+        }))
+        .unwrap();
+
+        assert_eq!(state.queue_revision, 0);
+        assert_eq!(state.queue_total, 0);
+        assert_eq!(state.current_index, None);
+        assert_eq!(state.source, None);
+        assert!(state.available_playback_orders.is_empty());
+    }
+
+    #[test]
+    fn playback_source_uses_tagged_camel_case_wire_shape() {
+        assert_eq!(
+            serde_json::to_value(PlaybackSource::Explicit {
+                track_ids: vec!["a".into(), "b".into()]
+            })
+            .unwrap(),
+            json!({ "type": "explicit", "trackIds": ["a", "b"] })
+        );
+        assert_eq!(
+            serde_json::to_value(PlaybackSource::Playlist {
+                playlist_id: "p".into()
+            })
+            .unwrap(),
+            json!({ "type": "playlist", "playlistId": "p" })
+        );
+    }
 }

@@ -1,21 +1,29 @@
 # Foobaka Next
 
-Foobaka Next is a Windows-first Tauri 2 interface for foobar2000. It keeps
-foobar2000 as the playback engine and moves the daily media-library experience
-into an independent, upgrade-tolerant desktop shell.
+Foobaka Next is a Windows x64 media player built with Tauri 2 and React.
+Foobaka owns the media library, playlists, queue, search index, artwork cache,
+and lyrics. A private portable foobar2000 process is managed as a hidden
+playback/DSP/output backend; it is not the product UI or the library source of
+truth.
 
-The checked-in application runs with a realistic local demo backend in a normal
-browser. When built with Tauri it uses the Rust command layer and can connect to
-the versioned `foo_foobaka_bridge` named-pipe protocol.
+The private backend lives at:
+
+```text
+%LOCALAPPDATA%\Foobaka\backend\foobar2000
+```
+
+Foobaka does not bundle foobar2000. With explicit confirmation it downloads the
+official, pinned x64 stable installer, verifies its origin, SHA-256,
+Authenticode signature, version, and architecture, then runs it silently into
+the managed directory and enables Portable mode automatically.
 
 ## Development
 
 Prerequisites:
 
 - Node.js 22 and pnpm 11
-- Rust stable with the `x86_64-pc-windows-msvc` target
-- Visual Studio C++ workload and WebView2 Runtime
-- CMake for standalone Bridge tests
+- Rust stable with `x86_64-pc-windows-msvc`
+- Visual Studio C++ workload, Windows SDK, CMake, and WebView2 Runtime
 
 ```powershell
 pnpm install
@@ -23,49 +31,49 @@ pnpm dev
 pnpm tauri dev
 ```
 
+The browser build uses deterministic fixtures. Production Tauri builds never
+seed demo tracks, playlists, queue entries, or a current track.
+
 Useful verification commands:
 
 ```powershell
-pnpm typecheck
-pnpm test:unit
-pnpm build
-pnpm check:rust
+pnpm check
 pnpm check:bridge
+pnpm build:bridge-sdk
 pnpm test:e2e
-```
-
-## Local foobar2000
-
-The default development target is the existing portable installation at
-`E:\foobaka\foobar2000.exe`. Foobaka Next never modifies or redistributes that
-binary. Foobar starts once with the official `/hide` switch and remains a
-background playback host. Bridge installation is a separate, explicit action;
-the native foobar2000 UI is exposed only through the `/show` recovery action.
-
-For upgraded portable installs, the installer detects whether the active
-profile is the legacy executable root or the modern `profile` directory before
-placing the x64 Bridge under `user-components-x64`. It does not create an empty
-profile over an existing root-level `config.sqlite`.
-
-## Repository layout
-
-- `src/` — React application and the Glass Reservoir renderer
-- `src-tauri/` — Tauri commands, cache, process/session supervision
-- `bridge/` — C++ protocol transport and optional foobar2000 SDK adapter
-- `tests/` — unit, browser, visual and integration scenarios
-- `docs/` — protocol, architecture, test and asset notes
-
-## Current delivery boundary
-
-The standalone UI, Rust backend, cache model, IPC framing and a real x64 SDK
-Bridge DLL are implemented in this repository. The checked-in runtime resource
-can be rebuilt with `pnpm build:bridge-sdk`; that script downloads the official
-SDK into the ignored `.cache` directory when needed. Neither the SDK source nor
-foobar2000 binaries are vendored or redistributed.
-
-The live integration harness clones the configured portable install into the
-ignored cache, leaving `E:\foobaka` untouched:
-
-```powershell
+pnpm test:visual
 pnpm test:bridge-live
+pnpm package:nsis
 ```
+
+`test:bridge-live` copies the existing `E:\foobaka` portable installation into
+an ignored temporary managed-backend directory, installs the just-built Bridge,
+and verifies an isolated v2 handshake plus canonical player state. It does not
+modify the source installation.
+
+## Runtime model
+
+- `src/` — React UI, Glass Reservoir visuals, virtualized library, lyrics,
+  queue, and backend/library/migration controls.
+- `src-tauri/` — managed backend lifecycle, authenticated IPC, SQLite/FTS5,
+  scanning and monitoring, migration staging, artwork and lyrics cache.
+- `bridge/` — C++20 foobar2000 SDK component and standalone protocol tests.
+- `docs/` — architecture, protocol, test matrix, legacy baseline, and asset
+  notes.
+
+Foobaka closes to the tray. An explicit Quit first requests `/exit`, waits up to
+five seconds, and may terminate only the private process it started. The native
+foobar window is hidden in normal use and opened only for backend preferences
+or repair.
+
+## Legacy migration
+
+The first-run migration imports media roots, path/subsong identities, and
+playlist order from an existing foobar2000 installation. Import is staged and
+committed atomically; cancellation or failure leaves both databases unchanged.
+The source foobar installation is restored after a temporary Bridge session and
+is never kept in sync afterward.
+
+foobar2000 itself is governed by its
+[official license](https://www.foobar2000.org/license). Public releases must
+also replace or clear the private-use status of `BG.png`.

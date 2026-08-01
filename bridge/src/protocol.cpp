@@ -51,6 +51,8 @@ const char* error_code_name(ErrorCode code) noexcept {
       return "INVALID_ARGUMENT";
     case ErrorCode::Busy:
       return "NOT_READY";
+    case ErrorCode::StateConflict:
+      return "STATE_CONFLICT";
     case ErrorCode::InternalError:
       return "INTERNAL";
     case ErrorCode::ShuttingDown:

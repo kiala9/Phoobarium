@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   albums,
   getTracksForAlbum,
@@ -6,11 +6,14 @@ import {
   type Track,
 } from "../../src/data/library";
 import {
+  playerActions,
+  playerStore,
   type PlayerState,
   selectCurrentTrack,
   selectIsPlaying,
   selectQueue,
 } from "../../src/store/playerStore";
+import { backend, type PlayerSnapshot } from "../../src/services/backend";
 
 const sampleTrack: Track = {
   id: "test-track",
@@ -37,7 +40,38 @@ const makeSnapshot = (patch: Partial<PlayerState> = {}): PlayerState => ({
   lyricsOpen: false,
   searchQuery: "",
   queue: [sampleTrack],
+  queueRevision: 1,
+  queueTotal: 1,
+  currentIndex: 0,
+  autoplaySimilar: false,
+  source: { type: "explicit", trackIds: [sampleTrack.id] },
+  activePlaybackOrder: "default",
+  availablePlaybackOrders: [{ id: "default", name: "Default" }],
+  activePlaylistId: null,
+  libraryTab: "roots",
+  activeAlbum: null,
+  activeArtist: null,
+  commandError: null,
+  pendingLocateTrackId: null,
   ...patch,
+});
+
+const playbackSnapshot = (orderId: string): PlayerSnapshot => ({
+  status: "playing",
+  track: null,
+  positionMs: 0,
+  durationMs: 0,
+  volume: 0.5,
+  muted: false,
+  shuffle: orderId === "shuffle",
+  repeatMode: "off",
+  mock: false,
+  activePlaybackOrder: { id: orderId, name: orderId },
+  availablePlaybackOrders: [
+    { id: "default", name: "Default" },
+    { id: "shuffle", name: "Shuffle" },
+    { id: "custom", name: "Custom" },
+  ],
 });
 
 describe("player store selectors", () => {
@@ -56,6 +90,113 @@ describe("player store selectors", () => {
   it("selects the playing flag", () => {
     expect(selectIsPlaying(makeSnapshot({ playing: true }))).toBe(true);
     expect(selectIsPlaying(makeSnapshot({ playing: false }))).toBe(false);
+  });
+
+  it("distinguishes an omitted track correction from an explicit stopped snapshot", () => {
+    const original = playerStore.getState();
+    try {
+      playerStore.setState(makeSnapshot({ progress: 0.42 }), true);
+
+      playerActions.applySnapshot({
+        playing: true,
+        progress: 0,
+        volume: 0.5,
+        shuffle: false,
+        repeat: "off",
+      });
+
+      expect(playerStore.getState().currentTrack).toBe(sampleTrack);
+      expect(playerStore.getState().progress).toBe(0.42);
+
+      playerActions.applySnapshot({
+        track: null,
+        playing: false,
+        progress: 0,
+        volume: 0.5,
+        shuffle: false,
+        repeat: "off",
+        currentIndex: null,
+        source: null,
+      });
+      expect(playerStore.getState().currentTrack.id).toBe("foobaka:empty");
+      expect(playerStore.getState().currentIndex).toBeNull();
+      expect(playerStore.getState().source).toBeNull();
+    } finally {
+      playerStore.setState(original, true);
+    }
+  });
+
+  it("accepts optional queue and playback context metadata", () => {
+    const original = playerStore.getState();
+    try {
+      playerStore.setState(makeSnapshot(), true);
+      playerActions.applySnapshot({
+        track: sampleTrack,
+        playing: true,
+        progress: 0.25,
+        volume: 0.8,
+        shuffle: true,
+        repeat: "all",
+        queueRevision: 7,
+        queueTotal: 32,
+        currentIndex: 9,
+        source: { type: "playlist", playlistId: "night" },
+        activePlaybackOrder: "shuffle",
+        availablePlaybackOrders: [{ id: "shuffle", name: "Shuffle" }],
+        autoplaySimilar: true,
+      });
+      expect(playerStore.getState()).toMatchObject({
+        queueRevision: 7,
+        queueTotal: 32,
+        currentIndex: 9,
+        source: { type: "playlist", playlistId: "night" },
+        activePlaybackOrder: "shuffle",
+        autoplaySimilar: true,
+      });
+    } finally {
+      playerStore.setState(original, true);
+    }
+  });
+
+  it("serializes playback-order writes and rolls the latest failure back to the last confirmed order", async () => {
+    const original = playerStore.getState();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let resolveFirst!: (snapshot: PlayerSnapshot) => void;
+    let rejectSecond!: (error: Error) => void;
+    const first = new Promise<PlayerSnapshot>((resolve) => { resolveFirst = resolve; });
+    const second = new Promise<PlayerSnapshot>((_resolve, reject) => { rejectSecond = reject; });
+    const write = vi.spyOn(backend, "playerSetPlaybackOrder")
+      .mockImplementationOnce(() => first)
+      .mockImplementationOnce(() => second);
+    try {
+      playerStore.setState(makeSnapshot(), true);
+      playerActions.applySnapshot({
+        playing: false,
+        progress: 0,
+        volume: 0.5,
+        shuffle: false,
+        repeat: "off",
+        activePlaybackOrder: "default",
+        availablePlaybackOrders: playbackSnapshot("default").availablePlaybackOrders,
+      });
+
+      playerActions.setPlaybackOrder("shuffle");
+      playerActions.setPlaybackOrder("custom");
+      await Promise.resolve();
+      expect(write).toHaveBeenCalledTimes(1);
+
+      resolveFirst(playbackSnapshot("shuffle"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(write).toHaveBeenCalledTimes(2);
+
+      rejectSecond(new Error("write failed"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(playerStore.getState().activePlaybackOrder).toBe("shuffle");
+    } finally {
+      consoleError.mockRestore();
+      write.mockRestore();
+      playerStore.setState(original, true);
+    }
   });
 });
 

@@ -2,8 +2,9 @@
 
 The automated baseline is intentionally split from live foobar2000 acceptance.
 Pull requests must be testable on a clean Windows runner without signing
-credentials, the foobar SDK, or a foobar2000 installation. A release candidate
-must also pass the live manual matrix below.
+credentials or a foobar2000 installation. Standalone Bridge tests do not need
+the foobar SDK; the SDK component build downloads the official SDK into the
+ignored cache. A release candidate must also pass the live matrix below.
 
 ## Toolchain
 
@@ -32,7 +33,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 
 `pnpm test:unit` covers:
 
-- protocol-v1 byte layout, semantic kind values, UTF-8 payloads, split reads,
+- protocol-v2 byte layout, semantic kind values, UTF-8 payloads, split reads,
   sticky reads, and the 8 MiB guard;
 - LRC metadata, offsets, multiple timestamps, fractional precision, stable
   ordering, and blank input;
@@ -61,18 +62,19 @@ That target must not resolve or link `FOOBAR_SDK_DIR`. Building the actual
 ## Live SDK Bridge smoke
 
 On the development machine, this command makes a disposable copy of the
-configured portable installation under `.cache`, builds no state into the
-source `E:\foobaka`, and verifies the real SDK component:
+configured portable installation under an isolated LocalAppData tree, installs
+the rebuilt SDK component as a managed private backend, and leaves the source
+`E:\foobaka` unchanged:
 
 ```powershell
 pnpm build:bridge-sdk
 pnpm test:bridge-live
 ```
 
-The smoke requires HELLO/WELCOME authentication and an atomically committed
-initial library snapshot, including the valid zero-track case. It also guards
-against starting more than one portable foobar process. Test processes are
-force-stopped and awaited before the disposable copy is removed.
+The smoke requires a v2 HELLO/WELCOME exchange with the matching
+`backendInstanceId`, then requests and validates canonical player state. It also
+guards against starting more than one portable foobar process. Test processes
+are stopped and awaited before the disposable copy is removed.
 
 ## Playwright against Vite
 
@@ -144,34 +146,39 @@ Record the app commit, bridge commit, foobar2000 version/bitness, component
 build, Windows version, WebView2 version, display scale, media fixture, and
 result for every release-candidate run.
 
-### Installation and discovery
+### Managed installation and isolation
 
-1. Start Foobaka with foobar2000 stopped. The shell must render, show a
-   disconnected/listening state, and must not hang or repeatedly launch
-   foobar2000.
-2. Verify `%LOCALAPPDATA%\Foobaka\run\session.json` exists, points to a pipe
-   beginning `\\.\pipe\foobaka-next-`, names the running desktop PID, and does
-   not remain after an orderly desktop exit.
-3. Start foobar2000 with the matching bridge component. It must connect as a
-   client, complete `HELLO`/`WELCOME`, and deliver an initial player snapshot.
-4. Repeat in reverse launch order. The bridge must reread discovery and connect
-   when the desktop starts.
-5. Configure an installed and a portable `foobar2000.exe` path in turn. Invalid
-   paths must produce a recoverable, actionable error and leave the desktop
-   usable.
+1. Start Foobaka without a managed backend. The shell must remain usable and
+   show `uninstalled`; it must not attach to or launch an unrelated foobar.
+2. Exercise offline, interrupted, wrong-hash, wrong-signature, wrong-architecture,
+   cancelled, wrong-directory, and repeated installation. Only the pinned
+   official x64 stable installer may run, and it must run silently into the
+   fixed managed directory.
+3. Install to `%LOCALAPPDATA%\Foobaka\backend\foobar2000` and verify the
+   portable marker, version, architecture, and Bridge. Launch must use `/hide`.
+4. Verify `%LOCALAPPDATA%\Foobaka\run\session.json` and the named pipe are
+   current-user-only and include the running desktop PID, expiry, and random
+   `backendInstanceId`.
+5. Keep another foobar instance running. A Bridge with the wrong identity/token
+   must be rejected and must not alter Foobaka's player state.
+6. Close the Foobaka window and restore it from the tray. Explicit Quit must
+   request `/exit`, wait up to five seconds, and terminate only its owned child
+   if graceful exit fails.
+7. Kill the managed backend and verify retries at 1, 2, and 5 seconds, followed
+   by a diagnostic degraded state without a Tauri crash.
 
 ### Playback and state convergence
 
 1. Exercise play, pause, previous, next, seek, volume, mute if exposed, shuffle,
    and every repeat mode from Foobaka.
-2. Repeat each action in native foobar UI or with a media key. The Foobaka state
-   must converge without requiring focus or a page reload.
+2. Repeat supported actions with a media key. Foobaka state must converge
+   without requiring focus or a page reload.
 3. Issue rapid next/previous and seek changes for 30 seconds. Request/response
    IDs must not cross, stale responses must not overwrite newer events, and
    frames must not interleave.
-4. Verify empty queue, one item, duplicate items, and at least 1,000 queued or
-   library rows. Selection, now-playing identity, and durations must remain
-   correct.
+4. Verify empty queue, one item, duplicates, complete queue replacement, playing
+   reorder, previous/next, and queue-revision disagreement. The Bridge's hidden
+   playback playlist must converge to the SQLite queue.
 5. Test Unicode, emoji, combining marks, CJK, very long title/artist/album
    fields, missing fields, unknown duration, and a file that disappears during
    playback.
@@ -186,18 +193,36 @@ result for every release-candidate run.
    unsorted lines, instrumental/blank lyrics, and no lyrics file.
 3. Confirm LRC offsets are applied once: returned `timeMs` values are already
    normalized, while `offsetMs` remains available for diagnostics.
-4. Add, remove, rename, and retag files while both processes are running.
-   Library invalidation and the SQLite cache must converge after restart without
-   duplicate tracks.
+4. Scan 5,000 and 20,000 tracks including CUE subsongs, Unicode/long paths,
+   corrupt files, and temporarily disconnected network roots.
+5. Add, remove, rename, and retag files while both processes are running.
+   Debounced monitoring and startup reconciliation must converge without
+   duplicate tracks or partial generations.
+6. Verify artwork is available only through 128/256/512 cache URLs and that
+   synchronized embedded lyrics outrank LRC, embedded plain lyrics, and TXT in
+   that order.
+
+### Legacy migration
+
+1. Test empty libraries, duplicate playlist names, external existing tracks,
+   missing files, Unicode paths, and subsongs.
+2. Cancel during inspection and staging. No source setting or committed Foobaka
+   row may change.
+3. Test a source with no Bridge. After explicit confirmation, the temporary
+   component must be backed up, installed, used, removed, and the exact previous
+   component state restored.
+4. Verify staging commit is atomic and duplicate names become ` (2)`, ` (3)`.
+5. Restart both products after migration. Foobaka must use its SQLite/scanned
+   data only; changes in the old foobar must not synchronize.
 
 ### Failure recovery and security
 
-1. Kill foobar2000 during playback. Foobaka must mark the snapshot stale, fail
-   in-flight commands cleanly, remain responsive, and return to listening.
-2. Restart foobar2000. The bridge must reconnect with bounded backoff and
-   deliver a fresh full snapshot before incremental events are trusted.
-3. Exit and restart Foobaka while foobar2000 remains running. The old pipe/token
-   must be abandoned and the bridge must connect to the new descriptor.
+1. Kill the managed foobar during playback. Foobaka must fail in-flight commands
+   cleanly, remain responsive, supervise retries, and keep the durable queue.
+2. Repair or restart after degraded state. The Bridge must reconnect and Foobaka
+   must request a canonical player snapshot before trusting partial events.
+3. Crash Foobaka and relaunch. A stale private instance may be retired only by
+   its private executable path; the new process must use a new token/identity.
 4. Suspend/resume Windows, switch users, and sleep beyond the heartbeat timeout.
    Recovery must not require deleting settings or cache files.
 5. Attempt a wrong token, wrong protocol version, malformed JSON, unknown kind,
@@ -218,7 +243,7 @@ not claims about the current implementation.
 | --- | ---: |
 | Cold desktop launch to usable shell | p95 ≤ 1.5 s |
 | Warm launch to usable shell | p95 ≤ 750 ms |
-| Bridge connection to initial player snapshot | p95 ≤ 500 ms |
+| Bridge connection to canonical player snapshot | p95 ≤ 500 ms |
 | Pointer/keyboard action to local visual feedback | p95 ≤ 100 ms |
 | Command to canonical reflected state on local pipe | p95 ≤ 250 ms |
 | Open/search a warm 5,000-track library view | p95 ≤ 200 ms |
@@ -226,7 +251,7 @@ not claims about the current implementation.
 | Idle CPU, connected and not interacting | median < 1% of one logical core |
 | Desktop working set after 30 minutes | ≤ 250 MiB |
 | Two-hour working-set growth after warm state | ≤ 20% |
-| Reconnect backoff while peer is absent | no busy loop; first retry ≥ 250 ms |
+| Backend crash recovery | retries at 1/2/5 s; no busy loop |
 
 Also require zero long tasks over 200 ms during normal navigation, no clipped
 controls at the three Playwright viewports, no main-thread foobar SDK calls from
