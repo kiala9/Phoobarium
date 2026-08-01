@@ -632,16 +632,21 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(178, 158, 25
 .home-now-playing__controls { display: flex; align-items: center; gap: 4px; margin-top: 17px; }
 .home-now-playing__controls .transport__play { width: 31px; height: 31px; margin-right: 5px; }
 .home-now-playing__spectrum { display: block; width: 100%; height: 94px; min-width: 0; pointer-events: none; }
-.home-now-playing__meter { width: 100%; max-width: none; min-width: 0; grid-column: 1 / -1; padding-top: 17px; }
+.home-now-playing__meter { position: relative; width: 100%; max-width: none; min-width: 0; grid-column: 1 / -1; padding-top: 17px; }
 .home-now-playing__timing { position: relative; height: 12px; margin-bottom: 6px; color: var(--shell-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
 /*
  * USER-LOCKED HOME HERO PROGRESS CONTRACT:
  * Keep the pre-restyle Hero range exactly: full-width 3px rail and the original
  * 9px hover/focus-only thumb (hidden at rest). Keep the 17px top spacing. Do not
  * restyle this control or borrow the bottom-player range style without explicit
- * user approval. The duration label stays at the full rail's 50% midpoint.
+ * user approval. The separate progress marker above it must not be implemented
+ * by changing these range/track/thumb rules. Its 16px by 8px rendering box is
+ * intentionally tiny; close-up reference crops are magnified and must not be
+ * copied at image-pixel size. The duration label stays at the full rail's 50%
+ * midpoint.
  */
 .home-now-playing__duration { position: absolute; left: 50%; transform: translateX(-50%); white-space: nowrap; }
+.home-now-playing__progress-marker { position: absolute; z-index: 1; top: 33px; width: 16px; height: 8px; pointer-events: none; background: linear-gradient(90deg, rgb(246 243 255 / 0%) 0%, rgb(246 243 255 / 10%) 28%, rgb(246 243 255 / 10%) 72%, rgb(246 243 255 / 0%) 100%) center / 10px 1px no-repeat, radial-gradient(ellipse at center, rgb(246 243 255 / 34%) 0%, rgb(246 243 255 / 25%) 22%, rgb(246 243 255 / 10%) 48%, rgb(246 243 255 / 3%) 65%, rgb(246 243 255 / 0%) 78%); transform: translateX(-50%); }
 .home-now-playing__meter .range { width: 100%; height: 3px; margin: 0; appearance: none; border-radius: 3px; outline: 0; background: linear-gradient(90deg, #c1b1ff var(--range-progress), rgb(255 255 255 / 13%) var(--range-progress)); }
 .home-now-playing__meter .range::-webkit-slider-runnable-track { height: 3px; border-radius: 3px; background: linear-gradient(90deg, #c1b1ff var(--range-progress), rgb(255 255 255 / 13%) var(--range-progress)); }
 .home-now-playing__meter .range::-webkit-slider-thumb { width: 9px; height: 9px; margin-top: -3px; appearance: none; border: 0; border-radius: 50%; opacity: 0; background: #f6f3ff; box-shadow: 0 1px 4px rgb(0 0 0 / 30%); transition: opacity .15s; }

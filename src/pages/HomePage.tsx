@@ -87,6 +87,12 @@ export function HomePage() {
                     <span>播放进度</span>
                     <span className="home-now-playing__duration" data-testid="home-hero-duration">{formatDuration(currentSeconds)} / {currentTrack.duration}</span>
                   </div>
+                  <span
+                    aria-hidden="true"
+                    className="home-now-playing__progress-marker"
+                    data-testid="home-hero-progress-marker"
+                    style={{ left: `${progress * 100}%` }}
+                  />
                   <input
                     aria-label="播放进度"
                     className="range"
