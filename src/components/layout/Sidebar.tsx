@@ -24,7 +24,7 @@ export function Sidebar() {
     albums: summary.albumCount,
     artists: summary.artistCount,
     songs: summary.trackCount,
-    playlists: summary.playlistCount,
+    playlists: playlists.length,
   };
 
   const createPlaylist = async () => {
@@ -78,7 +78,7 @@ export function Sidebar() {
             className="sidebar-playlist"
             data-context-id={playlist.id}
             data-context-title={playlist.name}
-            data-context-type="playlist"
+            data-context-type={playlist.systemView ? "system-playlist" : "playlist"}
             key={playlist.id}
             onClick={() => playerActions.openPlaylist(playlist.id)}
           >

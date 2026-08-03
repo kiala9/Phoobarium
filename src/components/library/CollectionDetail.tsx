@@ -46,6 +46,7 @@ export function CollectionDetail(props: CollectionDetailProps) {
     ? `${props.item.artist} · ${props.item.year || "年份未知"}`
     : `${props.item.caption} · ${props.item.listeners}`;
   const artworkTrackId = item.artworkTrackId;
+  const albumArtworkTrackIds = props.kind === "album" ? props.item.artworkTrackIds ?? props.item.trackIds : undefined;
   const menuItems = props.kind === "album" ? albumMenuItems(props.item) : artistMenuItems(props.item);
   const close = () => isAlbum ? playerActions.openAlbum(null) : playerActions.openArtist(null);
   const visibleTotal = tracks.loading && tracks.total === 0 && "trackCount" in item
@@ -53,10 +54,10 @@ export function CollectionDetail(props: CollectionDetailProps) {
     : tracks.total;
 
   return (
-    <div className="page page-playlist-detail page-collection-detail" data-testid={`page-${props.kind}-detail`} ref={pageRef}>
+    <div className="page page-playlist-detail page-collection-detail page-library-browser" data-testid={`page-${props.kind}-detail`} ref={pageRef}>
       <header className="playlist-detail__header collection-detail__header">
         <button aria-label={`返回${isAlbum ? "专辑" : "艺人"}`} className="icon-button icon-button--quiet" onClick={close}><Icon name="chevron-left" size={18} /></button>
-        <CoverArt circle={!isAlbum} hue={item.hue} size="medium" title={title} trackId={artworkTrackId} />
+        <CoverArt albumId={isAlbum ? item.id : undefined} artworkTrackIds={albumArtworkTrackIds} circle={!isAlbum} hue={item.hue} size="medium" title={title} trackId={artworkTrackId} />
         <div>
           <span className="eyebrow">{isAlbum ? "专辑" : "艺人"}</span>
           <h1>{title}</h1>
@@ -77,7 +78,7 @@ export function CollectionDetail(props: CollectionDetailProps) {
             return (
               <div aria-current={selected ? "true" : undefined} className={`song-row ${selected ? "is-selected" : ""}`} data-context-id={track.id} data-context-title={track.title} data-context-type="track" data-track-id={track.id} key={track.id} onDoubleClick={() => playerActions.playSource(source, track)} role="row" style={{ position: "absolute", transform: `translateY(${row.start}px)` }}>
                 <span className="song-row__index">{row.index + 1}</span>
-                <button className="song-row__title" onClick={() => playerActions.playSource(source, track)}><CoverArt artworkUrl={track.artworkUrl} hue={track.hue} size="tiny" title={track.title} trackId={track.id} /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button>
+                <button className="song-row__title" onClick={() => playerActions.playSource(source, track)}><CoverArt albumId={isAlbum ? item.id : track.albumId} artworkTrackIds={isAlbum ? albumArtworkTrackIds : track.albumArtworkTrackIds} artworkUrl={track.artworkUrl} hue={track.hue} size="tiny" title={track.title} trackId={track.id} /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button>
                 <span>{track.album}</span><span>{track.year || "—"}</span><span>{track.genre}</span>
                 <span className="song-row__duration">{track.duration}<TrackMoreButton source={source} track={track} /></span>
               </div>

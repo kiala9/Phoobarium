@@ -17,6 +17,7 @@ import { AudioEnginePage } from "./pages/AudioEnginePage";
 import { EMPTY_TRACK_ID, playerActions, playerStore, usePlayerStore } from "./store/playerStore";
 import { isTauriRuntime, libraryActions, toLibraryTrack } from "./store/libraryStore";
 import { backend } from "./services/backend";
+import { memoryGovernor } from "./services/memoryGovernor";
 import { AppContextMenu } from "./components/ui/ItemActions";
 import { DialogHost } from "./components/ui/DialogSurface";
 
@@ -34,11 +35,21 @@ const pages = {
 export default function App() {
   const activePage = usePlayerStore((state) => state.activePage);
   const playing = usePlayerStore((state) => state.playing);
-  const duration = usePlayerStore((state) => state.currentTrack.seconds);
+  const currentTrack = usePlayerStore((state) => state.currentTrack);
+  const duration = currentTrack.seconds;
   const queueOpen = usePlayerStore((state) => state.queueOpen);
   const lyricsOpen = usePlayerStore((state) => state.lyricsOpen);
   const ActivePage = pages[activePage];
   const autoplayExtensionKey = useRef<string | null>(null);
+  const resumeSuppressedTrackId = useRef<string | null>(null);
+  const playbackHistoryRef = useRef({
+    trackId: "",
+    durationMs: 0,
+    lastPositionMs: 0,
+    lastTickMs: 0,
+    listenedMs: 0,
+    lastResumeBucket: "",
+  });
 
   useEffect(() => {
     void libraryActions.hydrate().then(async () => {
@@ -52,6 +63,81 @@ export default function App() {
       });
     });
   }, []);
+
+  useEffect(() => {
+    memoryGovernor.start();
+    return () => memoryGovernor.stop();
+  }, []);
+
+  // #region agent log
+  useEffect(() => {
+    const dbgSend = (hypothesisId: string, location: string, message: string, data: Record<string, unknown>) => {
+      fetch('http://127.0.0.1:7793/ingest/d3d805fd-083f-4898-8085-6220888b2b38', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': '7f74a6' }, body: JSON.stringify({ sessionId: '7f74a6', runId: 'post-fix', hypothesisId, location, message, data, timestamp: Date.now() }) }).catch(() => {});
+    };
+    let longTaskObserver: PerformanceObserver | undefined;
+    try {
+      longTaskObserver = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          if (entry.duration >= 200) {
+            dbgSend("H-D", "App.tsx:longtask", "main-thread long task", { durationMs: Math.round(entry.duration) });
+          }
+        }
+      });
+      longTaskObserver.observe({ entryTypes: ["longtask"] });
+    } catch {
+      longTaskObserver = undefined;
+    }
+    const eventCounts: Record<string, number> = {};
+    const unlisteners: Array<() => void> = [];
+    let disposed = false;
+    if (isTauriRuntime()) {
+      void import("@tauri-apps/api/event").then(({ listen }) => {
+        for (const name of ["player-state", "queue-changed", "library-changed", "playlist-changed", "memory-usage"]) {
+          void listen(name, () => { eventCounts[name] = (eventCounts[name] ?? 0) + 1; }).then((stop) => {
+            if (disposed) stop();
+            else unlisteners.push(stop);
+          });
+        }
+      });
+    }
+    const eventInterval = globalThis.setInterval(() => {
+      const total = Object.values(eventCounts).reduce((sum, count) => sum + count, 0);
+      if (total >= 10) dbgSend("H-E", "App.tsx:events", "tauri event burst (2s)", { ...eventCounts, total });
+      for (const key of Object.keys(eventCounts)) delete eventCounts[key];
+    }, 2_000);
+    // Heartbeat: a frozen renderer cannot tick, so the gap logged at recovery
+    // measures the freeze; the 10s alive ping separates "nothing happened"
+    // from "renderer dead / app closed" when the file goes silent.
+    let lastBeat = performance.now();
+    let lastAlive = 0;
+    const heartbeat = globalThis.setInterval(() => {
+      const now = performance.now();
+      const gap = now - lastBeat;
+      lastBeat = now;
+      if (gap >= 1_500) {
+        dbgSend("H-D", "App.tsx:heartbeat", "renderer freeze gap detected", {
+          gapMs: Math.round(gap),
+          hasFocus: document.hasFocus(),
+          visibility: document.visibilityState,
+        });
+      }
+      if (now - lastAlive >= 10_000) {
+        lastAlive = now;
+        dbgSend("F-ALIVE", "App.tsx:heartbeat", "renderer alive", {
+          hasFocus: document.hasFocus(),
+          visibility: document.visibilityState,
+        });
+      }
+    }, 1_000);
+    return () => {
+      disposed = true;
+      longTaskObserver?.disconnect();
+      globalThis.clearInterval(eventInterval);
+      globalThis.clearInterval(heartbeat);
+      unlisteners.forEach((stop) => stop());
+    };
+  }, []);
+  // #endregion
 
   useEffect(() => {
     const openBackend = () => playerActions.openLibraryTab("backend");
@@ -71,10 +157,41 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!queueOpen && !lyricsOpen) return;
+    const activeDrawerSelector = queueOpen ? "#queue-drawer" : "#lyrics-drawer";
+    const activeToggleSelector = queueOpen ? "[data-testid='queue-toggle']" : "[data-testid='lyrics-toggle']";
+    const focusToggle = () => {
+      const toggle = document.querySelector<HTMLButtonElement>(activeToggleSelector);
+      window.requestAnimationFrame(() => toggle?.focus());
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      const drawer = document.querySelector(activeDrawerSelector);
+      const toggle = document.querySelector(activeToggleSelector);
+      if (drawer?.contains(target) || toggle?.contains(target)) return;
+      playerActions.closeDrawers();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      playerActions.closeDrawers();
+      focusToggle();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [lyricsOpen, queueOpen]);
+
+  useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
     let disposed = false;
-    let receivedLiveSnapshot = false;
+    let liveSnapshotRevision = 0;
+    let refreshInFlight: Promise<void> | null = null;
     const apply = (snapshot: Awaited<ReturnType<typeof backend.getAppBootstrap>>["player"]) => {
       playerActions.applySnapshot({
         // A connected Bridge can briefly report a playing/paused state before
@@ -119,9 +236,28 @@ export default function App() {
         });
       }
     };
+    const refreshCanonicalPlayer = () => {
+      if (refreshInFlight) return refreshInFlight;
+      const revisionAtRequest = liveSnapshotRevision;
+      refreshInFlight = backend.playerGetState()
+        .then((snapshot) => {
+          // A newer Bridge event always wins over a pull that was already in
+          // flight. Otherwise this is the authoritative mount/resume snapshot.
+          if (!disposed && revisionAtRequest === liveSnapshotRevision) apply(snapshot);
+        })
+        .catch(async (error) => {
+          console.warn("Foobaka canonical player refresh failed; using cached bootstrap", error);
+          const payload = await backend.getAppBootstrap();
+          if (!disposed && revisionAtRequest === liveSnapshotRevision) apply(payload.player);
+        })
+        .finally(() => {
+          refreshInFlight = null;
+        });
+      return refreshInFlight;
+    };
     void (async () => {
       const stop = await backend.onPlayerState((snapshot) => {
-        receivedLiveSnapshot = true;
+        liveSnapshotRevision += 1;
         apply(snapshot);
       });
       if (disposed) {
@@ -129,12 +265,41 @@ export default function App() {
         return;
       }
       unlisten = stop;
-      const payload = await backend.getAppBootstrap();
-      // Do not let a bootstrap request that started earlier arrive after and
-      // overwrite a newer event from the Bridge.
-      if (!disposed && !receivedLiveSnapshot) apply(payload.player);
+      await refreshCanonicalPlayer();
     })().catch((error) => {
       console.error("Foobaka player bootstrap failed", error);
+    });
+    const onPageVisible = () => {
+      if (document.visibilityState === "visible") void refreshCanonicalPlayer();
+    };
+    window.addEventListener("pageshow", refreshCanonicalPlayer);
+    document.addEventListener("visibilitychange", onPageVisible);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.removeEventListener("pageshow", refreshCanonicalPlayer);
+      document.removeEventListener("visibilitychange", onPageVisible);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void backend.onQueueChanged((page) => {
+      playerStore.setState({
+        queueRevision: page.revision,
+        queueTotal: page.total,
+        currentIndex: page.currentIndex,
+        autoplaySimilar: page.autoplaySimilar,
+      });
+      window.dispatchEvent(new Event("foobaka:queue-changed"));
+    }).then((stop) => {
+      if (disposed) {
+        stop();
+        return;
+      }
+      unlisten = stop;
     });
     return () => {
       disposed = true;
@@ -145,26 +310,43 @@ export default function App() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
-    void backend.onQueueChanged((page) => {
-      playerStore.setState({
-        queueRevision: page.revision,
-        queueTotal: page.total,
-        currentIndex: page.currentIndex,
-        autoplaySimilar: page.autoplaySimilar,
-      });
-      window.dispatchEvent(new Event("foobaka:queue-changed"));
+    let disposed = false;
+    void backend.onLibraryChanged((summary) => {
+      libraryActions.applySummary(summary);
     }).then((stop) => {
+      if (disposed) {
+        stop();
+        return;
+      }
       unlisten = stop;
+    }).catch((error) => {
+      console.error("Foobaka library summary listener failed", error);
     });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const suppressCurrentResume = () => {
+      const trackId = playerStore.getState().currentTrack.id;
+      resumeSuppressedTrackId.current = trackId === EMPTY_TRACK_ID ? null : trackId;
+      playbackHistoryRef.current.lastResumeBucket = "";
+    };
+    window.addEventListener("foobaka:playback-resume-cleared", suppressCurrentResume);
+    return () => window.removeEventListener("foobaka:playback-resume-cleared", suppressCurrentResume);
   }, []);
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).has("e2e")) return;
     if (!playing || duration <= 0) return;
-    let frame = 0;
+    let timer = 0;
+    let disposed = false;
     let previous = performance.now();
-    const animate = (now: number) => {
+    const tick = () => {
+      if (disposed) return;
+      const now = performance.now();
       const elapsed = (now - previous) / 1_000;
       previous = now;
       const current = playerStore.getState();
@@ -173,14 +355,106 @@ export default function App() {
         const snapshot = current.progress + elapsed / Math.max(1, current.currentTrack.seconds);
         playerActions.interpolateProgress(snapshot);
       }
-      // Keep the clock alive at 100%. Repeat-one can reset the same track to
-      // zero without changing either dependency of this effect; stopping the
-      // RAF at the end would then leave the restarted progress frozen.
-      frame = requestAnimationFrame(animate);
+      // A covered WebView has no visible animation to serve. Ten UI updates per
+      // second remain smooth in front; one per second in the background keeps
+      // the elapsed clock accurate without re-rendering the whole app at 60 Hz.
+      timer = window.setTimeout(tick, document.hasFocus() ? 100 : 1_000);
     };
-    frame = requestAnimationFrame(animate);
-    return () => cancelAnimationFrame(frame);
+    timer = window.setTimeout(tick, document.hasFocus() ? 100 : 1_000);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
   }, [duration, playing]);
+
+  useEffect(() => {
+    if (currentTrack.id === EMPTY_TRACK_ID || duration <= 0) return;
+    if (resumeSuppressedTrackId.current && resumeSuppressedTrackId.current !== currentTrack.id) {
+      resumeSuppressedTrackId.current = null;
+    }
+    if (resumeSuppressedTrackId.current === currentTrack.id) return;
+    // Poll on a slow interval instead of subscribing to `progress`: subscribing
+    // re-rendered the whole App tree at the 10 Hz playback tick.
+    const record = () => {
+      const state = playerStore.getState();
+      if (state.currentTrack.id !== currentTrack.id) return;
+      const positionMs = Math.round(duration * state.progress * 1_000);
+      const durationMs = Math.round(duration * 1_000);
+      const bucket = `${currentTrack.id}:${Math.floor(positionMs / 5_000)}`;
+      if (playbackHistoryRef.current.lastResumeBucket === bucket) return;
+      playbackHistoryRef.current.lastResumeBucket = bucket;
+      void backend.playbackRecordProgress({ trackId: currentTrack.id, positionMs, durationMs })
+        .then(() => window.dispatchEvent(new Event("foobaka:playback-history-changed")))
+        .catch((error) => {
+          console.error("Foobaka playback resume snapshot failed", error);
+        });
+    };
+    record();
+    const timer = window.setInterval(record, 2_000);
+    return () => window.clearInterval(timer);
+  }, [currentTrack.id, duration]);
+
+  useEffect(() => {
+    if (currentTrack.id === EMPTY_TRACK_ID || duration <= 0) return;
+    playbackHistoryRef.current = {
+      trackId: currentTrack.id,
+      durationMs: Math.round(duration * 1_000),
+      lastPositionMs: Math.round(duration * playerStore.getState().progress * 1_000),
+      lastTickMs: performance.now(),
+      listenedMs: 0,
+      lastResumeBucket: playbackHistoryRef.current.lastResumeBucket,
+    };
+    const flush = () => {
+      const ref = playbackHistoryRef.current;
+      if (!ref.trackId || ref.trackId === EMPTY_TRACK_ID) return;
+      if (resumeSuppressedTrackId.current === ref.trackId) return;
+      const durationMs = ref.durationMs;
+      const positionMs = Math.min(ref.lastPositionMs, durationMs);
+      const listenedMs = Math.round(ref.listenedMs);
+      ref.listenedMs = 0;
+      void backend.playbackRecordProgress({
+        trackId: ref.trackId,
+        positionMs,
+        durationMs,
+        listenedMs,
+      }).then(() => window.dispatchEvent(new Event("foobaka:playback-history-changed")))
+        .catch((error) => {
+          console.error("Foobaka playback history flush failed", error);
+        });
+    };
+    const timer = window.setInterval(() => {
+      const state = playerStore.getState();
+      const ref = playbackHistoryRef.current;
+      if (state.currentTrack.id !== ref.trackId) {
+        flush();
+        if (resumeSuppressedTrackId.current && resumeSuppressedTrackId.current !== state.currentTrack.id) {
+          resumeSuppressedTrackId.current = null;
+        }
+        ref.trackId = state.currentTrack.id;
+        ref.durationMs = Math.round(state.currentTrack.seconds * 1_000);
+        ref.lastPositionMs = Math.round(state.currentTrack.seconds * state.progress * 1_000);
+        ref.lastTickMs = performance.now();
+        return;
+      }
+      const now = performance.now();
+      const positionMs = Math.round(state.currentTrack.seconds * state.progress * 1_000);
+      ref.durationMs = Math.round(state.currentTrack.seconds * 1_000);
+      const elapsedMs = now - ref.lastTickMs;
+      const advancedMs = positionMs - ref.lastPositionMs;
+      if (state.playing && advancedMs > 0 && advancedMs <= elapsedMs + 1_500) {
+        ref.listenedMs += advancedMs;
+      }
+      ref.lastPositionMs = positionMs;
+      ref.lastTickMs = now;
+      if (ref.listenedMs >= 5_000) flush();
+    }, 1_000);
+    window.addEventListener("beforeunload", flush);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("beforeunload", flush);
+      flush();
+    };
+  }, [currentTrack.id, duration]);
 
   return (
     <div

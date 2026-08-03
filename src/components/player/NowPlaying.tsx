@@ -80,7 +80,7 @@ export function NowPlaying() {
       {heartbeatNotice && <div className={`page-notice ${heartbeatNotice.error ? "is-error" : ""}`} role={heartbeatNotice.error ? "alert" : "status"}>{heartbeatNotice.message}</div>}
       {!heartbeatNotice && commandError && <div className="page-notice is-error" role="alert">{commandError}</div>}
       <div className="now-playing__track" key={track.id}>
-        <CoverArt artworkUrl={track.artworkUrl} hue={track.hue} size="small" title={track.title} trackId={track.id} />
+        <CoverArt albumId={track.albumId} artworkTrackIds={track.albumArtworkTrackIds} artworkUrl={track.artworkUrl} hue={track.hue} size="small" title={track.title} trackId={track.id} />
         <div className="now-playing__meta">
           <strong>{track.title}</strong>
           <span>{track.artist}</span>
@@ -145,7 +145,15 @@ export function NowPlaying() {
         </div>
       </div>
       <div className="now-playing__tools">
-        <label className="volume-control">
+        <label
+          className="volume-control"
+          onWheel={(event) => {
+            if (event.deltaY === 0) return;
+            event.preventDefault();
+            playerActions.adjustVolume(event.deltaY < 0 ? 0.02 : -0.02);
+          }}
+          title="悬停后滚轮调节音量"
+        >
           <Icon className="volume-icon" name="volume" size={17} />
           <input
             aria-label="音量"
@@ -193,6 +201,8 @@ export function NowPlaying() {
         </div>
         <button
           aria-label="待播清单"
+          aria-controls="queue-drawer"
+          aria-expanded={queueOpen}
           className={`tool-button tool-button--label ${queueOpen ? "is-active" : ""}`}
           data-testid="queue-toggle"
           onClick={playerActions.toggleQueue}
@@ -201,6 +211,8 @@ export function NowPlaying() {
         </button>
         <button
           aria-label="歌词"
+          aria-controls="lyrics-drawer"
+          aria-expanded={lyricsOpen}
           className={`tool-button tool-button--label ${lyricsOpen ? "is-active" : ""}`}
           data-testid="lyrics-toggle"
           onClick={playerActions.toggleLyrics}

@@ -1,6 +1,21 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { lyrics, playlists, tracks } from "../data/library";
+import {
+  albumArtistLabel,
+  albumContributorFingerprint,
+  parseArtistCredit,
+  type ArtistCredit,
+} from "../lib/artistCredit";
+import {
+  isCompletedPlayback,
+  isResumeEligible,
+  localDayKey,
+  qualifyingPlayThresholdMs,
+  rankArtistsByListening,
+  type ListeningDailyRecord,
+  type PlaybackResumeRecord,
+} from "../lib/playbackHistory";
 
 export type BridgeStatus = {
   state:
@@ -99,7 +114,10 @@ export type BackendTrack = {
   id: string;
   title: string;
   artist: string;
+  artistCredit?: ArtistCredit;
   album: string;
+  albumId?: string;
+  albumArtworkTrackIds?: string[];
   durationMs: number;
   artworkUrl: string | null;
   trackNumber: number | null;
@@ -419,6 +437,7 @@ export type BackendAlbum = {
   durationMs: number;
   artworkUrl: string | null;
   artworkTrackId: string | null;
+  artworkTrackIds?: string[];
 };
 
 export type BackendArtist = {
@@ -458,6 +477,29 @@ export type QueuePage = Page<QueueItem> & {
 };
 
 export type PlaylistItem = QueueItem & { playlistItemId?: string | null };
+
+export type PlaybackResumeItem = PlaybackResumeRecord & {
+  track: BackendTrack;
+};
+
+export type PlaybackProgressRecord = {
+  trackId: string;
+  positionMs: number;
+  durationMs: number;
+  listenedMs?: number;
+  playedAt?: string;
+  completed?: boolean;
+};
+
+export type TopArtistItem = {
+  artistId: string;
+  name: string;
+  listenedMs: number;
+  lastPlayedAt: string;
+  trackCount: number;
+  albumCount: number;
+  artworkTrackId: string | null;
+};
 
 const browserBridge: BridgeStatus = {
   state: "connected",
@@ -840,12 +882,62 @@ export function describeBackendError(error: unknown): string {
   return String(error);
 }
 
+// #region agent log
+const dbgInvokeWindow = new Map<string, { count: number; maxMs: number; totalMs: number }>();
+const dbgInFlight = new Map<number, { cmd: string; startedAt: number }>();
+let dbgInFlightSeq = 0;
+let dbgWatchdogTimer: ReturnType<typeof setInterval> | undefined;
+const dbgEnsureWatchdog = () => {
+  if (dbgWatchdogTimer !== undefined) return;
+  dbgWatchdogTimer = globalThis.setInterval(() => {
+    const now = performance.now();
+    const stuck = [...dbgInFlight.values()]
+      .filter((entry) => now - entry.startedAt >= 1_500)
+      .map((entry) => ({ cmd: entry.cmd, pendingMs: Math.round(now - entry.startedAt) }));
+    if (stuck.length === 0) return;
+    fetch('http://127.0.0.1:7793/ingest/d3d805fd-083f-4898-8085-6220888b2b38', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': '7f74a6' }, body: JSON.stringify({ sessionId: '7f74a6', runId: 'post-fix', hypothesisId: 'H-A/H-C', location: 'backend.ts:watchdog', message: 'invokes stuck in flight', data: { stuckCount: stuck.length, stuck: stuck.slice(0, 10) }, timestamp: Date.now() }) }).catch(() => {});
+  }, 2_000);
+};
+let dbgFlushTimer: ReturnType<typeof setTimeout> | undefined;
+const dbgFlushInvokeWindow = () => {
+  dbgFlushTimer = undefined;
+  const slow = [...dbgInvokeWindow.entries()]
+    .filter(([, stats]) => stats.maxMs >= 250)
+    .map(([cmd, stats]) => ({ cmd, count: stats.count, maxMs: Math.round(stats.maxMs), avgMs: Math.round(stats.totalMs / stats.count) }));
+  const totalResolved = [...dbgInvokeWindow.values()].reduce((sum, stats) => sum + stats.count, 0);
+  dbgInvokeWindow.clear();
+  if (slow.length === 0 && totalResolved < 40) return;
+  fetch('http://127.0.0.1:7793/ingest/d3d805fd-083f-4898-8085-6220888b2b38', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': '7f74a6' }, body: JSON.stringify({ sessionId: '7f74a6', runId: 'post-fix', hypothesisId: 'H-A/H-C/H-D', location: 'backend.ts:call', message: 'invoke latency window (1s)', data: { totalResolved, slow }, timestamp: Date.now() }) }).catch(() => {});
+};
+const dbgRecordInvoke = (command: string, elapsedMs: number) => {
+  const entry = dbgInvokeWindow.get(command) ?? { count: 0, maxMs: 0, totalMs: 0 };
+  entry.count += 1;
+  entry.maxMs = Math.max(entry.maxMs, elapsedMs);
+  entry.totalMs += elapsedMs;
+  dbgInvokeWindow.set(command, entry);
+  if (dbgFlushTimer === undefined) dbgFlushTimer = globalThis.setTimeout(dbgFlushInvokeWindow, 1_000);
+};
+// #endregion
+
 async function call<T>(
   command: string,
   args?: Record<string, unknown>,
   fallback?: () => T | Promise<T>,
 ) {
-  if (isTauri()) return invoke<T>(command, args);
+  // #region agent log
+  if (isTauri()) {
+    dbgEnsureWatchdog();
+    const dbgStarted = performance.now();
+    const dbgId = ++dbgInFlightSeq;
+    dbgInFlight.set(dbgId, { cmd: command, startedAt: dbgStarted });
+    try {
+      return await invoke<T>(command, args);
+    } finally {
+      dbgInFlight.delete(dbgId);
+      dbgRecordInvoke(command, performance.now() - dbgStarted);
+    }
+  }
+  // #endregion
   if (!fallback) throw new Error(`${command} 在浏览器预览中不可用`);
   await new Promise((resolve) => globalThis.setTimeout(resolve, 40));
   return fallback();
@@ -879,19 +971,61 @@ function isUnknownTauriCommand(error: unknown, command: string): boolean {
     || /command\s+[`'\"]?[^\s`'\"]+[`'\"]?\s+not found/.test(message);
 }
 
-const toBackendTrack = (track: (typeof tracks)[number]): BackendTrack => ({
-  id: track.id,
-  title: track.title,
-  artist: track.artist,
-  album: track.album,
-  durationMs: track.seconds * 1_000,
-  artworkUrl: null,
-  trackNumber: null,
-  discNumber: null,
-  year: track.year,
-  genre: track.genre,
-  favorite: track.liked,
-});
+type BrowserTrack = (typeof tracks)[number];
+
+const browserTrackCredits = new Map<string, ArtistCredit>(
+  tracks.map((track) => [track.id, parseArtistCredit(track.artist)]),
+);
+
+const browserAlbumGroups = (() => {
+  const byAlbum = new Map<string, BrowserTrack[]>();
+  for (const track of tracks) {
+    const key = track.album.normalize("NFKC").trim().toLocaleLowerCase();
+    byAlbum.set(key, [...(byAlbum.get(key) ?? []), track]);
+  }
+  return [...byAlbum.entries()].map(([albumKey, items]) => {
+    const ordered = [...items].sort((left, right) =>
+      left.album.localeCompare(right.album, undefined, { sensitivity: "base" }) ||
+      left.id.localeCompare(right.id),
+    );
+    const credits = ordered.map((track) => browserTrackCredits.get(track.id) ?? parseArtistCredit(track.artist));
+    const fingerprint = albumContributorFingerprint(credits);
+    const id = `album:${albumKey}:${fingerprint}`;
+    return {
+      id,
+      title: ordered[0].album,
+      artist: albumArtistLabel(credits),
+      items: ordered,
+      artworkTrackIds: ordered.map((track) => track.id),
+    };
+  });
+})();
+
+const browserAlbumById = new Map(browserAlbumGroups.map((album) => [album.id, album]));
+const browserAlbumByTrackId = new Map<string, (typeof browserAlbumGroups)[number]>();
+for (const album of browserAlbumGroups) {
+  for (const track of album.items) browserAlbumByTrackId.set(track.id, album);
+}
+
+const toBackendTrack = (track: BrowserTrack): BackendTrack => {
+  const album = browserAlbumByTrackId.get(track.id);
+  return {
+    id: track.id,
+    title: track.title,
+    artist: track.artist,
+    artistCredit: browserTrackCredits.get(track.id) ?? parseArtistCredit(track.artist),
+    album: track.album,
+    albumId: album?.id,
+    albumArtworkTrackIds: album?.artworkTrackIds,
+    durationMs: track.seconds * 1_000,
+    artworkUrl: null,
+    trackNumber: track.trackNumber ?? null,
+    discNumber: track.discNumber ?? null,
+    year: track.year,
+    genre: track.genre,
+    favorite: track.liked,
+  };
+};
 
 const makeBrowserSpectrum = (bandCount: number, fftSize: number): AudioSpectrumSnapshot => {
   const time = (globalThis.performance?.now() ?? Date.now()) / 1_000;
@@ -909,41 +1043,45 @@ const makeBrowserSpectrum = (bandCount: number, fftSize: number): AudioSpectrumS
   return { available: true, bands, sampleRate: 48_000, fftSize };
 };
 
-const browserAlbums = (() => {
-  const groups = new Map<string, Array<(typeof tracks)[number]>>();
-  for (const track of tracks) {
-    const id = `${track.album}\u0000${track.artist}`;
-    groups.set(id, [...(groups.get(id) ?? []), track]);
-  }
-  return [...groups.entries()].map(([id, items]): BackendAlbum => ({
-    id,
-    title: items[0].album,
-    artist: items[0].artist,
-    year: Math.max(...items.map((track) => track.year)),
-    trackCount: items.length,
-    durationMs: items.reduce((sum, track) => sum + track.seconds * 1_000, 0),
-    artworkUrl: null,
-    artworkTrackId: items[0].id,
-  }));
-})();
+const browserAlbums = browserAlbumGroups.map((album): BackendAlbum => ({
+  id: album.id,
+  title: album.title,
+  artist: album.artist,
+  year: Math.max(...album.items.map((track) => track.year)),
+  trackCount: album.items.length,
+  durationMs: album.items.reduce((sum, track) => sum + track.seconds * 1_000, 0),
+  artworkUrl: null,
+  artworkTrackId: album.artworkTrackIds[0] ?? null,
+  artworkTrackIds: album.artworkTrackIds,
+}));
 
 const browserArtists = (() => {
-  const groups = new Map<string, Array<(typeof tracks)[number]>>();
-  for (const track of tracks) groups.set(track.artist, [...(groups.get(track.artist) ?? []), track]);
-  return [...groups.entries()].map(([name, items]): BackendArtist => ({
-    id: name,
-    name,
-    trackCount: items.length,
-    albumCount: new Set(items.map((track) => track.album)).size,
-    durationMs: items.reduce((sum, track) => sum + track.seconds * 1_000, 0),
+  const groups = new Map<string, { name: string; items: BrowserTrack[] }>();
+  for (const track of tracks) {
+    const credit = browserTrackCredits.get(track.id) ?? parseArtistCredit(track.artist);
+    for (const contributor of credit.contributors) {
+      const group = groups.get(contributor.artistId) ?? { name: contributor.displayName, items: [] };
+      group.items.push(track);
+      groups.set(contributor.artistId, group);
+    }
+  }
+  return [...groups.entries()].map(([artistId, group]): BackendArtist => ({
+    id: artistId,
+    name: group.name,
+    trackCount: group.items.length,
+    albumCount: new Set(group.items.map((track) => browserAlbumByTrackId.get(track.id)?.id ?? track.album)).size,
+    durationMs: group.items.reduce((sum, track) => sum + track.seconds * 1_000, 0),
     artworkUrl: null,
-    artworkTrackId: items[0].id,
+    artworkTrackId: group.items[0]?.id ?? null,
   }));
 })();
 
 let browserQueue = tracks.slice(0, 8).map(toBackendTrack);
 let browserQueueRevision = 1;
 let browserAutoplaySimilar = true;
+const browserTrackById = new Map(tracks.map((track) => [track.id, track]));
+const browserPlaybackResume = new Map<string, PlaybackResumeRecord>();
+const browserListeningDaily = new Map<string, ListeningDailyRecord>();
 const browserPlaylistItems = new Map<string, BackendTrack[]>(
   playlists.map((playlist, index) => [playlist.id, tracks.slice(index * 8, index * 8 + Math.min(playlist.count, 40)).map(toBackendTrack)]),
 );
@@ -957,6 +1095,39 @@ let browserPlaylists: PlaylistSummary[] = playlists.map((playlist) => ({
   updatedAt: new Date(0).toISOString(),
 }));
 
+const browserRecordPlaybackProgress = (record: PlaybackProgressRecord) => {
+  const track = browserTrackById.get(record.trackId);
+  if (!track) throw new Error("Track not found");
+  const playedAt = record.playedAt ?? new Date().toISOString();
+  const durationMs = Math.max(0, record.durationMs || track.seconds * 1_000);
+  const positionMs = Math.max(0, Math.min(record.positionMs, durationMs));
+  const completed = record.completed ?? isCompletedPlayback(positionMs, durationMs);
+  const resumeRecord: PlaybackResumeRecord = {
+    trackId: record.trackId,
+    positionMs,
+    durationMs,
+    updatedAt: playedAt,
+    completed,
+  };
+  if (completed) browserPlaybackResume.delete(record.trackId);
+  else browserPlaybackResume.set(record.trackId, resumeRecord);
+
+  const listenedMs = Math.max(0, Math.round(record.listenedMs ?? 0));
+  if (listenedMs > 0) {
+    const localDay = localDayKey(new Date(playedAt));
+    const key = `${record.trackId}:${localDay}`;
+    const current = browserListeningDaily.get(key);
+    browserListeningDaily.set(key, {
+      trackId: record.trackId,
+      localDay,
+      listenedMs: (current?.listenedMs ?? 0) + listenedMs,
+      qualifyingPlays: (current?.qualifyingPlays ?? 0) + (listenedMs >= qualifyingPlayThresholdMs(durationMs) ? 1 : 0),
+      lastPlayedAt: current && current.lastPlayedAt > playedAt ? current.lastPlayedAt : playedAt,
+    });
+  }
+  return resumeRecord;
+};
+
 const browserTracksForSource = (source: PlaybackSource): BackendTrack[] => {
   if (source.type === "playlist") return [...(browserPlaylistItems.get(source.playlistId) ?? [])];
   if (source.type === "explicit") {
@@ -965,23 +1136,32 @@ const browserTracksForSource = (source: PlaybackSource): BackendTrack[] => {
   }
   let items = tracks;
   if (source.type === "album") {
-    const [album, artist] = source.albumId.split("\u0000");
-    items = items.filter((track) => track.album === album && (!artist || track.artist === artist));
+    items = browserAlbumById.get(source.albumId)?.items ?? [];
   } else if (source.type === "artist") {
-    items = items.filter((track) => track.artist === source.artistId);
+    items = items.filter((track) =>
+      (browserTrackCredits.get(track.id) ?? parseArtistCredit(track.artist)).contributors.some((contributor) =>
+        contributor.artistId === source.artistId,
+      ),
+    );
   } else if (source.type === "search" || source.type === "library") {
     const query = (source.type === "search" ? source.query : source.query)?.trim().toLocaleLowerCase();
-    if (query) items = items.filter((track) => `${track.title} ${track.artist} ${track.album} ${track.genre}`.toLocaleLowerCase().includes(query));
+    if (query) items = items.filter((track) => browserTrackHaystack(track).includes(query));
     if (source.type === "library" && source.view === "favorites") items = items.filter((track) => track.liked);
   }
   return items.map(toBackendTrack);
+};
+
+const browserTrackHaystack = (track: BrowserTrack) => {
+  const credit = browserTrackCredits.get(track.id) ?? parseArtistCredit(track.artist);
+  return `${track.title} ${track.artist} ${credit.contributors.map((item) => item.displayName).join(" ")} ${track.album} ${track.genre}`
+    .toLocaleLowerCase();
 };
 
 const browserLibraryTracks = (query: { view?: string; query?: string; sort?: LibrarySort }) => {
   const normalized = query.query?.trim().toLocaleLowerCase();
   let items = tracks.filter((track) => query.view !== "favorites" || track.liked);
   if (normalized) {
-    items = items.filter((track) => `${track.title} ${track.artist} ${track.album} ${track.genre}`.toLocaleLowerCase().includes(normalized));
+    items = items.filter((track) => browserTrackHaystack(track).includes(normalized));
   }
   const sort = typeof query.sort === "string" ? query.sort : undefined;
   if (sort === "recent:desc" || (!sort && (query.view === "recent" || query.view === "recently_added"))) {
@@ -1040,8 +1220,8 @@ export const backend = {
       backend: browserBackend,
       library: {
         trackCount: tracks.length,
-        albumCount: 12,
-        artistCount: 16,
+        albumCount: browserAlbums.length,
+        artistCount: browserArtists.length,
         playlistCount: playlists.length,
         totalDurationMs: tracks.reduce((total, track) => total + track.seconds * 1_000, 0),
       },
@@ -1190,9 +1370,18 @@ export const backend = {
     return listen<PlayerSnapshot>("player-state", (event) => callback(event.payload));
   },
 
+  /** Pull canonical Bridge state after a renderer mount or resume. */
+  playerGetState: () =>
+    call<PlayerSnapshot>("player_get_state", undefined, async () => (await backend.getAppBootstrap()).player),
+
   onQueueChanged: (callback: (snapshot: QueuePage) => void) => {
     if (!isTauri()) return Promise.resolve(() => undefined);
     return listen<QueuePage>("queue-changed", (event) => callback(event.payload));
+  },
+
+  onLibraryChanged: (callback: (summary: LibrarySummary) => void) => {
+    if (!isTauri()) return Promise.resolve(() => undefined);
+    return listen<LibrarySummary>("library-changed", (event) => callback(normalizeSummary(event.payload)));
   },
 
   discoverFoobar: () =>
@@ -1301,7 +1490,16 @@ export const backend = {
         const items = normalized
           ? browserAlbums.filter((album) => `${album.title} ${album.artist}`.toLocaleLowerCase().includes(normalized))
           : browserAlbums;
-        return pageOf(items, query.offset, query.limit);
+        const sort = typeof query.sort === "string" ? query.sort : undefined;
+        const compareText = (left: string, right: string) => left.localeCompare(right, undefined, { sensitivity: "base" });
+        const sorted = [...items].sort((left, right) => {
+          if (sort === "title:asc") return compareText(left.title, right.title) || left.id.localeCompare(right.id);
+          if (sort === "artist:asc") return compareText(left.artist, right.artist) || compareText(left.title, right.title) || left.id.localeCompare(right.id);
+          if (sort === "year:desc") return (right.year ?? 0) - (left.year ?? 0) || compareText(left.title, right.title) || left.id.localeCompare(right.id);
+          if (sort === "trackCount:desc") return right.trackCount - left.trackCount || compareText(left.title, right.title) || left.id.localeCompare(right.id);
+          return left.id.localeCompare(right.id);
+        });
+        return pageOf(sorted, query.offset, query.limit);
       },
     ),
 
@@ -1312,7 +1510,14 @@ export const backend = {
       () => {
         const normalized = query.query?.trim().toLocaleLowerCase();
         const items = normalized ? browserArtists.filter((artist) => artist.name.toLocaleLowerCase().includes(normalized)) : browserArtists;
-        return pageOf(items, query.offset, query.limit);
+        const sort = typeof query.sort === "string" ? query.sort : undefined;
+        const compareText = (left: string, right: string) => left.localeCompare(right, undefined, { sensitivity: "base" });
+        const sorted = [...items].sort((left, right) => {
+          if (sort === "trackCount:desc") return right.trackCount - left.trackCount || compareText(left.name, right.name) || left.id.localeCompare(right.id);
+          if (sort === "albumCount:desc") return right.albumCount - left.albumCount || compareText(left.name, right.name) || left.id.localeCompare(right.id);
+          return compareText(left.name, right.name) || left.id.localeCompare(right.id);
+        });
+        return pageOf(sorted, query.offset, query.limit);
       },
     ),
 
@@ -1336,7 +1541,82 @@ export const backend = {
     callCompat<BackendTrack | { trackId: string; favorite: boolean }>(
       "library_set_favorite",
       request,
-      () => ({ ...request }),
+      () => {
+        const track = browserTrackById.get(request.trackId);
+        if (!track) throw new Error(`Track not found: ${request.trackId}`);
+        track.liked = request.favorite;
+        return toBackendTrack(track);
+      },
+    ),
+
+  playbackRecordProgress: (request: PlaybackProgressRecord) =>
+    callCompat<PlaybackResumeRecord>(
+      "playback_record_progress",
+      request,
+      () => browserRecordPlaybackProgress(request),
+    ),
+
+  playbackListResume: (limit = 5) =>
+    callCompat<PlaybackResumeItem[]>(
+      "playback_list_resume",
+      { limit },
+      () => [...browserPlaybackResume.values()]
+        .filter(isResumeEligible)
+        .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+        .slice(0, Math.max(0, limit))
+        .flatMap((record) => {
+          const track = browserTrackById.get(record.trackId);
+          return track ? [{ ...record, track: toBackendTrack(track) }] : [];
+        }),
+    ),
+
+  playbackClearResume: () =>
+    callCompat<void>(
+      "playback_clear_resume",
+      undefined,
+      () => {
+        browserPlaybackResume.clear();
+      },
+    ),
+
+  playbackListTopArtists: (limit = 4) =>
+    callCompat<TopArtistItem[]>(
+      "playback_list_top_artists",
+      { limit },
+      () => {
+        const byTrack = new Map<string, { listenedMs: number; lastPlayedAt: string }>();
+        for (const record of browserListeningDaily.values()) {
+          const current = byTrack.get(record.trackId);
+          byTrack.set(record.trackId, {
+            listenedMs: (current?.listenedMs ?? 0) + record.listenedMs,
+            lastPlayedAt: current && current.lastPlayedAt > record.lastPlayedAt ? current.lastPlayedAt : record.lastPlayedAt,
+          });
+        }
+        return rankArtistsByListening([...byTrack.entries()].map(([trackId, value]) => {
+          const track = browserTrackById.get(trackId);
+          return {
+            trackId,
+            artistCredit: browserTrackCredits.get(trackId) ?? parseArtistCredit(track?.artist ?? ""),
+            listenedMs: value.listenedMs,
+            lastPlayedAt: value.lastPlayedAt,
+          };
+        })).slice(0, Math.max(0, limit)).map((artist) => {
+          const artistTracks = tracks.filter((track) =>
+            (browserTrackCredits.get(track.id) ?? parseArtistCredit(track.artist)).contributors.some((contributor) =>
+              contributor.artistId === artist.artistId,
+            ),
+          );
+          return {
+            artistId: artist.artistId,
+            name: artist.displayName,
+            listenedMs: artist.listenedMs,
+            lastPlayedAt: artist.lastPlayedAt,
+            trackCount: artistTracks.length,
+            albumCount: new Set(artistTracks.map((track) => browserAlbumByTrackId.get(track.id)?.id ?? track.album)).size,
+            artworkTrackId: artistTracks[0]?.id ?? null,
+          };
+        });
+      },
     ),
 
   playerPlayContext: (request: { source: PlaybackSource; startTrackId?: string }) =>

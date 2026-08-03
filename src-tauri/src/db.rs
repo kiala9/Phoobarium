@@ -3,14 +3,15 @@ use crate::{
     models::{
         AlbumPage, AlbumSummary, ArtistPage, ArtistSummary, LibraryPage, LibraryRoot,
         LibrarySummary, LibraryTrackLocation, LyricsPayload, MigrationLifecycle, MigrationStatus,
-        PlaybackSource, PlaylistItem, PlaylistItemsPage, PlaylistSummary, QueueItem, QueuePage,
-        QueuePayload, Track,
+        PlaybackProgressRecord, PlaybackResumeItem, PlaybackResumeRecord, PlaybackSource,
+        PlaylistItem, PlaylistItemsPage, PlaylistSummary, QueueItem, QueuePage, QueuePayload,
+        TopArtistItem, Track,
     },
 };
 use rusqlite::{params, Connection, OptionalExtension, Params, Row};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -225,6 +226,23 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
           value TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS playback_resume (
+          track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+          position_ms INTEGER NOT NULL,
+          duration_ms INTEGER NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS listening_daily (
+          track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+          local_day TEXT NOT NULL,
+          listened_ms INTEGER NOT NULL DEFAULT 0,
+          qualifying_plays INTEGER NOT NULL DEFAULT 0,
+          last_played_at TEXT NOT NULL,
+          PRIMARY KEY(track_id, local_day)
+        );
+
         CREATE TABLE IF NOT EXISTS snapshot_tracks (
           id TEXT PRIMARY KEY,
           title TEXT NOT NULL,
@@ -256,8 +274,16 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
           ON queue_generations(active) WHERE active = 1;
         CREATE INDEX IF NOT EXISTS idx_queue_generation_track
           ON queue_generation_items(generation_id, track_id);
+        CREATE INDEX IF NOT EXISTS idx_playback_resume_updated
+          ON playback_resume(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_listening_daily_day
+          ON listening_daily(local_day, last_played_at DESC);
         "#,
     )?;
+    let user_version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if user_version < 2 {
+        connection.pragma_update(None, "user_version", 2)?;
+    }
     ensure_track_schema_v2(connection)?;
     ensure_fts_schema_v2(connection)?;
     ensure_queue_schema_v2(connection)?;
@@ -887,13 +913,13 @@ fn nonempty_or(value: &str, fallback: &str) -> String {
 }
 
 pub fn summary(connection: &Connection) -> ApiResult<LibrarySummary> {
+    let artist_count = derived_artist_count(connection)?;
     connection
         .query_row(
             r#"
             SELECT
               COUNT(*),
               COUNT(DISTINCT lower(album)),
-              COUNT(DISTINCT lower(artist)),
               (SELECT COUNT(*) FROM playlists),
               COALESCE(SUM(duration_ms), 0),
               COALESCE(SUM(CASE WHEN favorite=1 THEN 1 ELSE 0 END), 0),
@@ -907,12 +933,12 @@ pub fn summary(connection: &Connection) -> ApiResult<LibrarySummary> {
                 Ok(LibrarySummary {
                     track_count: row.get(0)?,
                     album_count: row.get(1)?,
-                    artist_count: row.get(2)?,
-                    playlist_count: row.get(3)?,
-                    total_duration_ms: row.get(4)?,
-                    favorite_count: row.get(5)?,
-                    playlist_item_count: row.get(6)?,
-                    playlist_duration_ms: row.get(7)?,
+                    artist_count,
+                    playlist_count: row.get(2)?,
+                    total_duration_ms: row.get(3)?,
+                    favorite_count: row.get(4)?,
+                    playlist_item_count: row.get(5)?,
+                    playlist_duration_ms: row.get(6)?,
                 })
             },
         )
@@ -1131,6 +1157,49 @@ pub fn list_artists(
     list_artists_sorted(connection, query, None, offset, limit)
 }
 
+fn unique_artist_tokens(tokens: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tokens
+        .into_iter()
+        .filter(|token| seen.insert(token.to_lowercase()))
+        .collect()
+}
+
+fn contributor_names(raw: &str) -> Vec<String> {
+    let normalized = raw.trim();
+    if normalized.eq_ignore_ascii_case("AC/DC") || normalized.is_empty() {
+        return vec![normalized.to_string()];
+    }
+    let tokens = normalized
+        .split(|character| matches!(character, '/' | '／' | '、' | ';' | '；'))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if tokens.len() > 1 {
+        return unique_artist_tokens(tokens);
+    }
+    vec![normalized.to_string()]
+}
+
+fn derived_artist_count(connection: &Connection) -> ApiResult<u64> {
+    let mut statement = connection.prepare("SELECT artist FROM tracks")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut identities = HashSet::new();
+    for row in rows {
+        for name in contributor_names(&row?) {
+            identities.insert(stable_collection_id("artist", &name));
+        }
+    }
+    Ok(identities.len() as u64)
+}
+
+fn artist_credit_contains_id(raw: &str, artist_id: &str) -> bool {
+    contributor_names(raw)
+        .into_iter()
+        .any(|name| stable_collection_id("artist", &name) == artist_id)
+}
+
 pub fn list_artists_sorted(
     connection: &Connection,
     query: Option<&str>,
@@ -1139,59 +1208,84 @@ pub fn list_artists_sorted(
     limit: u32,
 ) -> ApiResult<ArtistPage> {
     let query = query.map(str::trim).filter(|value| !value.is_empty());
-    let where_clause = if query.is_some() {
-        "WHERE artist LIKE '%' || ?1 || '%'"
-    } else {
-        ""
-    };
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM (SELECT 1 FROM tracks {where_clause} GROUP BY lower(artist))"
-    );
-    let total: u64 = if let Some(query) = query {
-        connection.query_row(&count_sql, params![query], |row| row.get(0))?
-    } else {
-        connection.query_row(&count_sql, [], |row| row.get(0))?
-    };
-    let order = match sort {
-        Some("trackCount:desc") => "COUNT(*) DESC, MIN(artist) COLLATE NOCASE",
-        Some("albumCount:desc") => "COUNT(DISTINCT lower(album)) DESC, MIN(artist) COLLATE NOCASE",
-        _ => "MIN(artist) COLLATE NOCASE",
-    };
-    let item_sql = format!(
-        r#"
-        SELECT MIN(artist), COUNT(DISTINCT lower(album)), COUNT(*),
-               COALESCE(SUM(duration_ms), 0), MAX(artwork_url), MIN(id)
-        FROM tracks {where_clause}
-        GROUP BY lower(artist)
-        ORDER BY {order}
-        LIMIT ?{limit_parameter} OFFSET ?{offset_parameter}
-        "#,
-        limit_parameter = if query.is_some() { 2 } else { 1 },
-        offset_parameter = if query.is_some() { 3 } else { 2 },
-        order = order,
-    );
-    let mut statement = connection.prepare(&item_sql)?;
-    let mapper = |row: &Row<'_>| {
-        let name: String = row.get(0)?;
-        Ok(ArtistSummary {
-            id: stable_collection_id("artist", &name),
-            name,
-            album_count: row.get(1)?,
-            track_count: row.get(2)?,
-            duration_ms: row.get(3)?,
-            artwork_url: row.get(4)?,
-            artwork_track_id: row.get(5)?,
+    #[derive(Default)]
+    struct Builder {
+        name: String,
+        albums: HashSet<String>,
+        tracks: HashSet<String>,
+        duration_ms: u64,
+        artwork_url: Option<String>,
+        artwork_track_id: Option<String>,
+    }
+
+    let mut statement = connection.prepare(
+        "SELECT id, artist, album, duration_ms, artwork_url FROM tracks ORDER BY artist COLLATE NOCASE, id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, u64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    let query_lower = query.map(|value| value.to_lowercase());
+    let mut summaries: HashMap<String, Builder> = HashMap::new();
+    for row in rows {
+        let (track_id, raw_artist, album, duration_ms, artwork_url) = row?;
+        for name in contributor_names(&raw_artist) {
+            if let Some(query) = &query_lower {
+                if !name.to_lowercase().contains(query)
+                    && !raw_artist.to_lowercase().contains(query)
+                {
+                    continue;
+                }
+            }
+            let artist_id = stable_collection_id("artist", &name);
+            let entry = summaries.entry(artist_id).or_insert_with(|| Builder {
+                name: name.clone(),
+                ..Default::default()
+            });
+            entry.albums.insert(album.to_lowercase());
+            if entry.tracks.insert(track_id.clone()) {
+                entry.duration_ms += duration_ms;
+            }
+            if entry.artwork_url.is_none() {
+                entry.artwork_url = artwork_url.clone();
+                entry.artwork_track_id = Some(track_id.clone());
+            }
+        }
+    }
+    let mut items = summaries
+        .into_iter()
+        .map(|(id, summary)| ArtistSummary {
+            id,
+            name: summary.name,
+            album_count: summary.albums.len() as u64,
+            track_count: summary.tracks.len() as u64,
+            duration_ms: summary.duration_ms,
+            artwork_url: summary.artwork_url,
+            artwork_track_id: summary.artwork_track_id,
         })
-    };
-    let items = if let Some(query) = query {
-        statement
-            .query_map(params![query, limit as i64, offset as i64], mapper)?
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        statement
-            .query_map(params![limit as i64, offset as i64], mapper)?
-            .collect::<Result<Vec<_>, _>>()?
-    };
+        .collect::<Vec<_>>();
+    items.sort_by(|left, right| match sort {
+        Some("trackCount:desc") => right
+            .track_count
+            .cmp(&left.track_count)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase())),
+        Some("albumCount:desc") => right
+            .album_count
+            .cmp(&left.album_count)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase())),
+        _ => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+    });
+    let total = items.len() as u64;
+    let items = items
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .collect();
     Ok(ArtistPage {
         items,
         total,
@@ -1233,7 +1327,9 @@ pub fn locate_track_sorted(
                 "#
             );
             return connection
-                .query_row(&sql, params![fts_query, track_id], track_location_from_row)
+                .query_row(&sql, params![fts_query, track_id], |row| {
+                    track_location_from_row(row)
+                })
                 .optional()
                 .map_err(Into::into);
         }
@@ -1257,17 +1353,21 @@ pub fn locate_track_sorted(
         "#
     );
     connection
-        .query_row(&sql, params![track_id], track_location_from_row)
+        .query_row(&sql, params![track_id], |row| track_location_from_row(row))
         .optional()
         .map_err(Into::into)
 }
 
 fn track_location_from_row(row: &Row<'_>) -> rusqlite::Result<LibraryTrackLocation> {
     let track = track_from_row_offset(row, 1)?;
+    let artist_name = contributor_names(&track.artist)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| track.artist.clone());
     Ok(LibraryTrackLocation {
         track_index: row.get(0)?,
         album_id: stable_collection_id("album", &track.album),
-        artist_id: stable_collection_id("artist", &track.artist),
+        artist_id: stable_collection_id("artist", &artist_name),
         track,
     })
 }
@@ -1467,18 +1567,11 @@ pub fn resolve_playback_source(
             )
         }
         PlaybackSource::Artist { artist_id } => {
-            let Some(artist) = find_artist_identity(connection, artist_id)? else {
+            let ids = track_ids_for_artist_identity(connection, artist_id)?;
+            if ids.is_empty() {
                 return Err(ApiError::not_found(format!("unknown artist: {artist_id}")));
             };
-            collect_string_column(
-                connection,
-                r#"
-                SELECT id FROM tracks WHERE lower(artist)=lower(?1)
-                ORDER BY album COLLATE NOCASE, COALESCE(disc_number,0),
-                         COALESCE(track_number,0), title COLLATE NOCASE, id
-                "#,
-                params![artist],
-            )
+            Ok(ids)
         }
     }
 }
@@ -1518,25 +1611,20 @@ pub fn list_collection_tracks(
             })
         }
         PlaybackSource::Artist { artist_id } => {
-            let Some(artist) = find_artist_identity(connection, artist_id)? else {
+            let ids = track_ids_for_artist_identity(connection, artist_id)?;
+            if ids.is_empty() {
                 return Err(ApiError::not_found(format!("unknown artist: {artist_id}")));
             };
-            let total = connection.query_row(
-                "SELECT COUNT(*) FROM tracks WHERE lower(artist)=lower(?1)",
-                params![artist],
-                |row| row.get(0),
-            )?;
-            let sql = format!(
-                "SELECT {TRACK_COLUMNS} FROM tracks
-                 WHERE lower(artist)=lower(?1)
-                 ORDER BY album COLLATE NOCASE, COALESCE(disc_number,0),
-                          COALESCE(track_number,0), title COLLATE NOCASE, id
-                 LIMIT ?2 OFFSET ?3"
-            );
-            let mut statement = connection.prepare(&sql)?;
-            let items = statement
-                .query_map(params![artist, limit as i64, offset as i64], track_from_row)?
-                .collect::<Result<Vec<_>, _>>()?;
+            let total = ids.len() as u64;
+            let items = ids
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .map(|id| {
+                    get_track(connection, &id)?
+                        .ok_or_else(|| ApiError::not_found(format!("unknown track: {id}")))
+                })
+                .collect::<ApiResult<Vec<_>>>()?;
             Ok(LibraryPage {
                 view: "artist".into(),
                 items,
@@ -2387,7 +2475,8 @@ pub fn commit_root_scan(
     connection: &mut Connection,
     generation_id: &str,
     root_id: &str,
-    tracks: &[IncomingTrack],
+    changed_tracks: &[IncomingTrack],
+    unchanged_tracks: &[IncomingTrack],
     rejections: &[ScanRejection],
     discovered_files: u64,
     rejected_files: u64,
@@ -2397,7 +2486,22 @@ pub fn commit_root_scan(
         "DELETE FROM scan_track_members WHERE generation_id=?1",
         params![generation_id],
     )?;
-    for incoming in tracks {
+    // Unchanged tracks (same size + mtime) already have identical rows in
+    // tracks/tracks_fts/lyrics. They only need generation membership so the
+    // deletion sweep below keeps them. Rewriting all of them held the single
+    // DB connection lock for 12+ seconds per scan on a ~6k-track library,
+    // which starved every UI command while files were being copied in.
+    for incoming in unchanged_tracks {
+        if incoming.path.trim().is_empty() {
+            continue;
+        }
+        let id = stable_track_id_for_subsong(&incoming.path, incoming.subsong);
+        transaction.execute(
+            "INSERT OR IGNORE INTO scan_track_members(generation_id, track_id) VALUES (?1, ?2)",
+            params![generation_id, id],
+        )?;
+    }
+    for incoming in changed_tracks {
         if incoming.path.trim().is_empty() {
             continue;
         }
@@ -3137,17 +3241,256 @@ fn find_album_identity(connection: &Connection, album_id: &str) -> ApiResult<Opt
     Ok(None)
 }
 
-fn find_artist_identity(connection: &Connection, artist_id: &str) -> ApiResult<Option<String>> {
-    let mut statement =
-        connection.prepare("SELECT MIN(artist) FROM tracks GROUP BY lower(artist)")?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+fn track_ids_for_artist_identity(
+    connection: &Connection,
+    artist_id: &str,
+) -> ApiResult<Vec<String>> {
+    let mut statement = connection.prepare(
+        r#"
+        SELECT id, artist FROM tracks
+        ORDER BY album COLLATE NOCASE, COALESCE(disc_number,0),
+                 COALESCE(track_number,0), title COLLATE NOCASE, id
+        "#,
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.filter_map(|row| match row {
+        Ok((id, artist)) if artist_credit_contains_id(&artist, artist_id) => Some(Ok(id)),
+        Ok(_) => None,
+        Err(error) => Some(Err(error)),
+    })
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(Into::into)
+}
+
+fn qualifying_play_threshold_ms(duration_ms: u64) -> u64 {
+    duration_ms.min(10_000.max(30_000.min(duration_ms / 2)))
+}
+
+fn playback_completed(position_ms: u64, duration_ms: u64) -> bool {
+    duration_ms > 0
+        && (position_ms >= duration_ms.saturating_mul(9) / 10
+            || duration_ms.saturating_sub(position_ms) <= 15_000)
+}
+
+fn resume_eligible(position_ms: u64, duration_ms: u64, completed: bool) -> bool {
+    duration_ms > 0
+        && !completed
+        && position_ms >= 10_000
+        && duration_ms.saturating_sub(position_ms) >= 15_000
+}
+
+fn local_day_from_timestamp(value: &str) -> String {
+    value.chars().take(10).collect()
+}
+
+pub fn record_playback_progress(
+    connection: &Connection,
+    record: &PlaybackProgressRecord,
+) -> ApiResult<PlaybackResumeRecord> {
+    if get_track(connection, &record.track_id)?.is_none() {
+        return Err(ApiError::not_found(format!(
+            "unknown track: {}",
+            record.track_id
+        )));
+    }
+    let now = record
+        .played_at
+        .clone()
+        .unwrap_or_else(|| chrono::Local::now().to_rfc3339());
+    let duration_ms = record.duration_ms.max(0);
+    let position_ms = record.position_ms.min(duration_ms);
+    let completed = record
+        .completed
+        .unwrap_or_else(|| playback_completed(position_ms, duration_ms));
+    let resume = PlaybackResumeRecord {
+        track_id: record.track_id.clone(),
+        position_ms,
+        duration_ms,
+        updated_at: now.clone(),
+        completed,
+    };
+    if completed {
+        connection.execute(
+            "DELETE FROM playback_resume WHERE track_id = ?1",
+            params![record.track_id],
+        )?;
+    } else {
+        connection.execute(
+            r#"
+            INSERT INTO playback_resume(track_id, position_ms, duration_ms, updated_at, completed)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(track_id) DO UPDATE SET
+              position_ms=excluded.position_ms,
+              duration_ms=excluded.duration_ms,
+              updated_at=excluded.updated_at,
+              completed=excluded.completed
+            "#,
+            params![
+                record.track_id,
+                position_ms as i64,
+                duration_ms as i64,
+                now,
+                completed
+            ],
+        )?;
+    }
+    let listened_ms = record.listened_ms.unwrap_or(0);
+    if listened_ms > 0 {
+        let local_day = local_day_from_timestamp(&resume.updated_at);
+        let qualifying = listened_ms >= qualifying_play_threshold_ms(duration_ms);
+        connection.execute(
+            r#"
+            INSERT INTO listening_daily(
+              track_id, local_day, listened_ms, qualifying_plays, last_played_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(track_id, local_day) DO UPDATE SET
+              listened_ms=listening_daily.listened_ms + excluded.listened_ms,
+              qualifying_plays=listening_daily.qualifying_plays + excluded.qualifying_plays,
+              last_played_at=CASE
+                WHEN listening_daily.last_played_at > excluded.last_played_at
+                THEN listening_daily.last_played_at ELSE excluded.last_played_at END
+            "#,
+            params![
+                record.track_id,
+                local_day,
+                listened_ms as i64,
+                if qualifying { 1_i64 } else { 0_i64 },
+                resume.updated_at
+            ],
+        )?;
+    }
+    Ok(resume)
+}
+
+pub fn list_playback_resume(
+    connection: &Connection,
+    limit: u32,
+) -> ApiResult<Vec<PlaybackResumeItem>> {
+    let sql = format!(
+        r#"
+        SELECT r.track_id, r.position_ms, r.duration_ms, r.updated_at, r.completed,
+               {TRACK_COLUMNS_PREFIXED}
+        FROM playback_resume r
+        JOIN tracks t ON t.id = r.track_id
+        WHERE r.completed = 0
+        ORDER BY r.updated_at DESC
+        LIMIT ?1
+        "#
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(params![limit as i64], |row| {
+        let position_ms: u64 = row.get(1)?;
+        let duration_ms: u64 = row.get(2)?;
+        let completed: bool = row.get(4)?;
+        Ok((
+            PlaybackResumeItem {
+                track_id: row.get(0)?,
+                position_ms,
+                duration_ms,
+                updated_at: row.get(3)?,
+                completed,
+                track: track_from_row_offset(row, 5)?,
+            },
+            resume_eligible(position_ms, duration_ms, completed),
+        ))
+    })?;
+    Ok(rows
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter_map(|(item, eligible)| eligible.then_some(item))
+        .collect())
+}
+
+pub fn clear_playback_resume(connection: &Connection) -> ApiResult<()> {
+    connection.execute("DELETE FROM playback_resume", [])?;
+    Ok(())
+}
+
+pub fn top_listening_artists(connection: &Connection, limit: u32) -> ApiResult<Vec<TopArtistItem>> {
+    let mut statement = connection.prepare(
+        r#"
+        SELECT
+          t.id,
+          t.artist,
+          COALESCE(SUM(d.listened_ms), 0) AS listened_ms,
+          MAX(d.last_played_at) AS last_played_at,
+          t.album
+        FROM listening_daily d
+        JOIN tracks t ON t.id = d.track_id
+        WHERE d.local_day >= date('now', '-90 days')
+        GROUP BY t.id, t.artist, t.album
+        HAVING listened_ms > 0
+        ORDER BY listened_ms DESC, last_played_at DESC, lower(t.artist) ASC
+        "#,
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, u64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    #[derive(Default)]
+    struct Builder {
+        name: String,
+        listened_ms: u64,
+        last_played_at: String,
+        tracks: HashSet<String>,
+        albums: HashSet<String>,
+        artwork_track_id: Option<String>,
+    }
+    let mut ranked: HashMap<String, Builder> = HashMap::new();
     for row in rows {
-        let artist = row?;
-        if stable_collection_id("artist", &artist) == artist_id {
-            return Ok(Some(artist));
+        let (track_id, raw_artist, listened_ms, last_played_at, album) = row?;
+        let contributors = contributor_names(&raw_artist);
+        let contributor_count = contributors.len().max(1) as u64;
+        let share = listened_ms / contributor_count;
+        for name in contributors {
+            let artist_id = stable_collection_id("artist", &name);
+            let entry = ranked.entry(artist_id).or_insert_with(|| Builder {
+                name: name.clone(),
+                ..Default::default()
+            });
+            entry.listened_ms += share;
+            if entry.last_played_at < last_played_at {
+                entry.last_played_at = last_played_at.clone();
+            }
+            entry.tracks.insert(track_id.clone());
+            entry.albums.insert(album.to_lowercase());
+            if entry.artwork_track_id.is_none() {
+                entry.artwork_track_id = Some(track_id.clone());
+            }
         }
     }
-    Ok(None)
+    let mut items = ranked
+        .into_iter()
+        .map(|(artist_id, entry)| TopArtistItem {
+            artist_id,
+            name: entry.name,
+            listened_ms: entry.listened_ms,
+            last_played_at: if entry.last_played_at.is_empty() {
+                chrono::Utc::now().to_rfc3339()
+            } else {
+                entry.last_played_at
+            },
+            track_count: entry.tracks.len() as u64,
+            album_count: entry.albums.len() as u64,
+            artwork_track_id: entry.artwork_track_id,
+        })
+        .collect::<Vec<_>>();
+    items.sort_by(|left, right| {
+        right
+            .listened_ms
+            .cmp(&left.listened_ms)
+            .then_with(|| right.last_played_at.cmp(&left.last_played_at))
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+    });
+    items.truncate(limit as usize);
+    Ok(items)
 }
 
 fn collect_string_column<P: Params>(
@@ -3347,6 +3690,38 @@ mod tests {
     }
 
     #[test]
+    fn playback_resume_and_listening_artists_are_persisted_separately() {
+        let connection = database();
+        let track = list_tracks(&connection, "tracks", None, 0, 1)
+            .unwrap()
+            .items
+            .remove(0);
+        record_playback_progress(
+            &connection,
+            &PlaybackProgressRecord {
+                track_id: track.id.clone(),
+                position_ms: 20_000,
+                duration_ms: track.duration_ms.max(80_000),
+                listened_ms: Some(35_000),
+                played_at: Some("2026-08-02T10:00:00+08:00".into()),
+                completed: None,
+            },
+        )
+        .unwrap();
+
+        let resume = list_playback_resume(&connection, 5).unwrap();
+        assert_eq!(resume.len(), 1);
+        assert_eq!(resume[0].track_id, track.id);
+
+        clear_playback_resume(&connection).unwrap();
+        assert!(list_playback_resume(&connection, 5).unwrap().is_empty());
+        assert_eq!(
+            top_listening_artists(&connection, 4).unwrap()[0].name,
+            track.artist
+        );
+    }
+
+    #[test]
     fn compilation_tracks_with_different_artists_share_one_album_detail() {
         let connection = database();
         for (index, artist) in ["Vocalist A", "Vocalist B"].into_iter().enumerate() {
@@ -3384,6 +3759,107 @@ mod tests {
         .unwrap();
         assert_eq!(detail.total, 2);
         assert_eq!(detail.items.len(), 2);
+    }
+
+    #[test]
+    fn slash_credit_artists_are_indexed_as_contributors() {
+        let connection = database();
+        let raw = "*菜乃/ろん/こばと/F9/nayuta/のぞむ/nameless";
+        let path = r"D:\Compilation\slash-credit.flac";
+        connection
+            .execute(
+                r#"
+                INSERT INTO tracks(
+                  id, title, artist, album, duration_ms, path, subsong, added_at
+                ) VALUES (?1, 'Slash Credit', ?2, 'Contributor Album', 120000, ?3, 0, ?4)
+                "#,
+                params![
+                    stable_track_id(path),
+                    raw,
+                    path,
+                    chrono::Utc::now().to_rfc3339()
+                ],
+            )
+            .unwrap();
+
+        let artists = list_artists(&connection, Some("ろん"), 0, 10).unwrap();
+        assert!(artists.items.iter().any(|artist| artist.name == "ろん"));
+        assert!(!artists.items.iter().any(|artist| artist.name == raw));
+        let contributor = artists
+            .items
+            .iter()
+            .find(|artist| artist.name == "ろん")
+            .unwrap();
+        let detail = list_collection_tracks(
+            &connection,
+            &PlaybackSource::Artist {
+                artist_id: contributor.id.clone(),
+            },
+            0,
+            10,
+        )
+        .unwrap();
+        assert!(detail.items.iter().any(|track| track.artist == raw));
+    }
+
+    #[test]
+    fn two_token_slash_credits_do_not_require_standalone_artist_evidence() {
+        let connection = database();
+        for (index, artist) in ["40mP/GUMI", "Gəyxe/HJLL"].into_iter().enumerate() {
+            let path = format!(r"D:\Vocaloid\leading-credit-{index}.flac");
+            connection
+                .execute(
+                    r#"
+                    INSERT INTO tracks(
+                      id, title, artist, album, duration_ms, path, subsong, added_at
+                    ) VALUES (?1, ?2, ?3, 'Leading Credit Album', 120000, ?4, 0, ?5)
+                    "#,
+                    params![
+                        stable_track_id(&path),
+                        format!("Leading Credit {index}"),
+                        artist,
+                        path,
+                        chrono::Utc::now().to_rfc3339()
+                    ],
+                )
+                .unwrap();
+        }
+
+        let artists = list_artists(&connection, None, 0, 50).unwrap();
+        assert!(artists.items.iter().any(|artist| artist.name == "40mP"));
+        assert!(artists.items.iter().any(|artist| artist.name == "GUMI"));
+        assert!(artists.items.iter().any(|artist| artist.name == "Gəyxe"));
+        assert!(artists.items.iter().any(|artist| artist.name == "HJLL"));
+        assert!(!artists
+            .items
+            .iter()
+            .any(|artist| artist.name == "40mP/GUMI"));
+        assert!(!artists
+            .items
+            .iter()
+            .any(|artist| artist.name == "Gəyxe/HJLL"));
+        assert_eq!(summary(&connection).unwrap().artist_count, artists.total);
+
+        let gumi = artists
+            .items
+            .iter()
+            .find(|artist| artist.name == "GUMI")
+            .unwrap();
+        let detail = list_collection_tracks(
+            &connection,
+            &PlaybackSource::Artist {
+                artist_id: gumi.id.clone(),
+            },
+            0,
+            10,
+        )
+        .unwrap();
+        assert!(detail.items.iter().any(|track| track.artist == "40mP/GUMI"));
+    }
+
+    #[test]
+    fn protected_slash_artist_names_stay_whole() {
+        assert_eq!(contributor_names("AC/DC"), vec!["AC/DC".to_string()]);
     }
 
     #[test]
@@ -3767,7 +4243,8 @@ mod tests {
         let tracks = [make_track(0, "Part One"), make_track(1, "Part Two")];
 
         let imported =
-            commit_root_scan(&mut connection, &generation, &root.id, &tracks, &[], 1, 0).unwrap();
+            commit_root_scan(&mut connection, &generation, &root.id, &tracks, &[], &[], 1, 0)
+                .unwrap();
 
         assert_eq!(imported, 2);
         assert_eq!(list_library_roots(&connection).unwrap()[0].track_count, 2);
@@ -3795,6 +4272,7 @@ mod tests {
             &mut connection,
             &generation,
             &root.id,
+            &[],
             &[],
             std::slice::from_ref(&rejection),
             1,

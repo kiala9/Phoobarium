@@ -84,7 +84,15 @@ export function LiquidCanvas() {
       pointerPosition.y = 1 - (event.clientY - bounds.top) / bounds.height;
     };
 
+    // A covered or unfocused window has no visible animation to serve; only
+    // keep the WebGL loop alive while the canvas can actually be seen. The
+    // spectrum (RealtimeSpectrum) and the playback tick already follow the
+    // same rule.
+    const shouldAnimate = () =>
+      !reduceMotion && document.visibilityState === "visible" && document.hasFocus();
+
     const render = (now: number) => {
+      frame = 0;
       const width = Math.max(1, Math.round(canvas.clientWidth * Math.min(devicePixelRatio, 1.5)));
       const height = Math.max(1, Math.round(canvas.clientHeight * Math.min(devicePixelRatio, 1.5)));
       if (canvas.width !== width || canvas.height !== height) {
@@ -97,13 +105,29 @@ export function LiquidCanvas() {
       gl.uniform1f(time, reduceMotion ? 0 : now / 1000);
       gl.uniform2f(pointer, pointerPosition.x, pointerPosition.y);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      if (!reduceMotion) frame = requestAnimationFrame(render);
+      if (shouldAnimate()) frame = requestAnimationFrame(render);
+    };
+
+    const syncAnimation = () => {
+      if (shouldAnimate()) {
+        if (frame === 0) frame = requestAnimationFrame(render);
+        return;
+      }
+      if (frame !== 0) cancelAnimationFrame(frame);
+      frame = 0;
     };
 
     canvas.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("focus", syncAnimation);
+    window.addEventListener("blur", syncAnimation);
+    document.addEventListener("visibilitychange", syncAnimation);
     render(0);
+    syncAnimation();
     return () => {
       canvas.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("focus", syncAnimation);
+      window.removeEventListener("blur", syncAnimation);
+      document.removeEventListener("visibilitychange", syncAnimation);
       cancelAnimationFrame(frame);
       gl.deleteProgram(program);
       gl.deleteShader(vertex);

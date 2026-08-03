@@ -171,6 +171,7 @@ export const playerActions = {
     setState({
       activePage,
       queueOpen: false,
+      lyricsOpen: false,
       activeAlbum: activePage === "albums" ? null : playerStore.getState().activeAlbum,
       activeArtist: activePage === "artists" ? null : playerStore.getState().activeArtist,
       activePlaylistId: activePage === "playlists" ? null : playerStore.getState().activePlaylistId,
@@ -186,7 +187,7 @@ export const playerActions = {
     setState({ activePage: "library", libraryTab, queueOpen: false });
   },
   openPlaylist(activePlaylistId: string) {
-    setState({ activePage: "playlists", activePlaylistId, queueOpen: false });
+    setState({ activePage: "playlists", activePlaylistId, queueOpen: false, lyricsOpen: false });
   },
   handlePlaylistDeleted(playlistId: string) {
     const state = playerStore.getState();
@@ -199,10 +200,10 @@ export const playerActions = {
     });
   },
   openAlbum(activeAlbum: Album | null) {
-    setState({ activePage: "albums", activeAlbum, queueOpen: false });
+    setState({ activePage: "albums", activeAlbum, queueOpen: false, lyricsOpen: false });
   },
   openArtist(activeArtist: Artist | null) {
-    setState({ activePage: "artists", activeArtist, queueOpen: false });
+    setState({ activePage: "artists", activeArtist, queueOpen: false, lyricsOpen: false });
   },
   playTrack(currentTrack: Track, queue = playerStore.getState().queue, source?: PlaybackSource) {
     if (currentTrack.id === EMPTY_TRACK_ID) return;
@@ -244,7 +245,21 @@ export const playerActions = {
     });
   },
   replaceQueue(queue: Track[], metadata?: Partial<Pick<PlayerState, "queueRevision" | "queueTotal" | "currentIndex" | "autoplaySimilar">>) {
-    setState({ queue, queueTotal: queue.length, ...metadata });
+    const current = playerStore.getState();
+    const nextIndex = metadata?.currentIndex ?? current.currentIndex;
+    const canRecoverTrackFromQueue =
+      current.currentTrack.id === EMPTY_TRACK_ID &&
+      nextIndex !== null &&
+      nextIndex !== undefined &&
+      (current.playing || current.progress > 0 || current.source !== null);
+    setState({
+      queue,
+      queueTotal: queue.length,
+      ...(canRecoverTrackFromQueue && queue[nextIndex]
+        ? { currentTrack: queue[nextIndex] }
+        : {}),
+      ...metadata,
+    });
   },
   applySnapshot(snapshot: {
     track?: Track | null;
@@ -262,7 +277,20 @@ export const playerActions = {
     autoplaySimilar?: boolean;
   }) {
     const current = playerStore.getState();
-    const retainCurrentTrack = snapshot.track === undefined && current.currentTrack.id !== EMPTY_TRACK_ID;
+    const inferredQueueTrack = snapshot.track === undefined && snapshot.currentIndex !== undefined && snapshot.currentIndex !== null
+      ? current.queue[snapshot.currentIndex]
+      : undefined;
+    const inferredTrackChanged = Boolean(inferredQueueTrack && inferredQueueTrack.id !== current.currentTrack.id);
+    const queueCursorChanged = snapshot.currentIndex !== undefined && snapshot.currentIndex !== current.currentIndex;
+    const retainCurrentTrack = snapshot.track === undefined && !inferredQueueTrack && current.currentTrack.id !== EMPTY_TRACK_ID;
+    const nextTrack = snapshot.track === undefined
+      ? inferredQueueTrack ?? current.currentTrack
+      : snapshot.track ?? emptyTrack;
+    const nextProgress = inferredTrackChanged || (retainCurrentTrack && queueCursorChanged)
+      ? 0
+      : retainCurrentTrack
+        ? current.progress
+        : snapshot.progress;
     const nextActivePlaybackOrder = snapshot.activePlaybackOrder === undefined ? current.activePlaybackOrder : snapshot.activePlaybackOrder;
     const nextAvailablePlaybackOrders = snapshot.availablePlaybackOrders?.length ? snapshot.availablePlaybackOrders : current.availablePlaybackOrders;
     confirmedVolume = snapshot.volume;
@@ -275,9 +303,9 @@ export const playerActions = {
       };
     }
     setState({
-      currentTrack: snapshot.track === undefined ? current.currentTrack : snapshot.track ?? emptyTrack,
+      currentTrack: nextTrack,
       playing: snapshot.playing,
-      progress: retainCurrentTrack ? current.progress : snapshot.progress,
+      progress: nextProgress,
       volume: volumeWriteActive() ? current.volume : snapshot.volume,
       shuffle: snapshot.shuffle,
       repeat: snapshot.repeat,
@@ -370,6 +398,13 @@ export const playerActions = {
     queuedVolume = normalized;
     scheduleVolumeCommand();
   },
+  adjustVolume(delta: number) {
+    const currentVolume = playerStore.getState().volume;
+    const normalized = Math.min(1, Math.max(0, currentVolume + delta));
+    setState({ volume: normalized });
+    queuedVolume = normalized;
+    scheduleVolumeCommand();
+  },
   commitVolume() {
     if (volumeFlushTimer !== null) {
       clearTimeout(volumeFlushTimer);
@@ -382,6 +417,16 @@ export const playerActions = {
   },
   toggleLyrics() {
     setState({ lyricsOpen: !playerStore.getState().lyricsOpen, queueOpen: false });
+  },
+  closeQueue() {
+    if (playerStore.getState().queueOpen) setState({ queueOpen: false });
+  },
+  closeLyrics() {
+    if (playerStore.getState().lyricsOpen) setState({ lyricsOpen: false });
+  },
+  closeDrawers() {
+    const state = playerStore.getState();
+    if (state.queueOpen || state.lyricsOpen) setState({ queueOpen: false, lyricsOpen: false });
   },
   setSearchQuery(searchQuery: string) {
     setState({ searchQuery, activePage: "search" });

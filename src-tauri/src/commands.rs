@@ -7,8 +7,9 @@ use crate::{
         BackendInstallResult, BackendRepairResult, BackendStatus, BootstrapPayload, BridgeStatus,
         FoobarDiscovery, HomeSection, LibraryPage, LibraryRoot, LibraryScanResult, LibrarySummary,
         LibraryTrackLocation, LyricsPayload, MigrationInspection, MigrationStatus, Palette,
-        PlaybackContext, PlaybackSource, PlaybackStatus, PlayerCommand, PlayerState,
-        PlaylistItemsPage, PlaylistSummary, QueuePage, QueuePayload, QueueSettings, Track,
+        PlaybackContext, PlaybackProgressRecord, PlaybackResumeItem, PlaybackResumeRecord,
+        PlaybackSource, PlaybackStatus, PlayerCommand, PlayerState, PlaylistItemsPage,
+        PlaylistSummary, QueuePage, QueuePayload, QueueSettings, TopArtistItem, Track,
     },
     scanner,
     state::AppState,
@@ -381,6 +382,36 @@ pub async fn player_command(
     Ok(snapshot)
 }
 
+/// Pull the canonical player snapshot directly from the connected Bridge.
+///
+/// The event stream is edge-triggered, so a WebView reload can happen after the
+/// most recent playback event and otherwise hydrate from an older in-memory
+/// snapshot. This read command gives each renderer mount an authoritative
+/// starting point without mutating playback.
+#[tauri::command]
+pub async fn player_get_state(state: State<'_, AppState>) -> ApiResult<PlayerState> {
+    let current = state.player.lock().clone();
+    if !state.rpc.is_connected() {
+        return Ok(current);
+    }
+
+    let payload = state.rpc.call("player.getState", json!({})).await?;
+    let mut snapshot = parse_player_snapshot(&payload).ok_or_else(|| {
+        ApiError::new(
+            "PROTOCOL_ERROR",
+            "player.getState returned an invalid player snapshot",
+        )
+    })?;
+    normalize_player_snapshot(&mut snapshot);
+    if snapshot.source.is_none() {
+        snapshot.source = current.source.clone();
+    }
+    retain_managed_queue_binding(&mut snapshot, &current);
+    snapshot.mock = false;
+    *state.player.lock() = snapshot.clone();
+    Ok(snapshot)
+}
+
 fn apply_local_player_command(
     command: &PlayerCommand,
     normalized: &str,
@@ -647,6 +678,35 @@ pub fn library_set_favorite(
     let track = db::set_favorite(&state.database.lock(), &track_id, favorite)?;
     let _ = app.emit("library-changed", db::summary(&state.database.lock())?);
     Ok(track)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn playback_record_progress(
+    record: PlaybackProgressRecord,
+    state: State<'_, AppState>,
+) -> ApiResult<PlaybackResumeRecord> {
+    db::record_playback_progress(&state.database.lock(), &record)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn playback_list_resume(
+    limit: Option<u32>,
+    state: State<'_, AppState>,
+) -> ApiResult<Vec<PlaybackResumeItem>> {
+    db::list_playback_resume(&state.database.lock(), validated_limit(limit)?)
+}
+
+#[tauri::command]
+pub fn playback_clear_resume(state: State<'_, AppState>) -> ApiResult<()> {
+    db::clear_playback_resume(&state.database.lock())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn playback_list_top_artists(
+    limit: Option<u32>,
+    state: State<'_, AppState>,
+) -> ApiResult<Vec<TopArtistItem>> {
+    db::top_listening_artists(&state.database.lock(), validated_limit(limit)?)
 }
 
 #[tauri::command(rename_all = "camelCase")]

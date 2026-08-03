@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ForwardedRef, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { clampScrollOffset, getViewMemory, saveViewMemory, type ViewMemorySnapshot } from "../../lib/viewMemory";
 
 type VirtualMediaGridProps<T> = {
   items: T[];
@@ -9,10 +10,18 @@ type VirtualMediaGridProps<T> = {
   hasMore?: boolean;
   loading?: boolean;
   onEndReached?: () => void;
+  viewKey?: string;
+  returnLocation?: ViewMemorySnapshot | null;
+};
+
+export type VirtualMediaGridHandle = {
+  saveSnapshot: (anchorItemId?: string | null) => ViewMemorySnapshot | null;
 };
 
 const COLUMN_GAP = 16;
 const ROW_GAP = 24;
+const ARTIST_COVER_MAX = 140;
+const LOADING_FOOTER_HEIGHT = 48;
 
 function getColumnCount(width: number, minimumCellWidth: number) {
   return Math.max(
@@ -21,7 +30,7 @@ function getColumnCount(width: number, minimumCellWidth: number) {
   );
 }
 
-export function VirtualMediaGrid<T>({
+function VirtualMediaGridInner<T>({
   items,
   itemKey,
   renderItem,
@@ -29,8 +38,11 @@ export function VirtualMediaGrid<T>({
   hasMore = false,
   loading = false,
   onEndReached,
-}: VirtualMediaGridProps<T>) {
+  viewKey,
+  returnLocation,
+}: VirtualMediaGridProps<T>, ref: ForwardedRef<VirtualMediaGridHandle>) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const restoredViewKey = useRef<string | null>(null);
   const minimumCellWidth = variant === "artist" ? 136 : 148;
   const metadataHeight = variant === "artist" ? 68 : 64;
   const [layout, setLayout] = useState({ columns: 1, width: 0 });
@@ -39,7 +51,8 @@ export function VirtualMediaGrid<T>({
     minimumCellWidth,
     (Math.max(layout.width, minimumCellWidth) - COLUMN_GAP * (columns - 1)) / columns,
   );
-  const rowHeight = Math.ceil(cellWidth + metadataHeight + ROW_GAP);
+  const visualHeight = variant === "artist" ? Math.min(cellWidth, ARTIST_COVER_MAX) : cellWidth;
+  const rowHeight = Math.ceil(visualHeight + metadataHeight + ROW_GAP);
   const rowCount = Math.ceil(items.length / columns);
   const rows = useMemo(
     () => Array.from({ length: rowCount }, (_, row) => items.slice(row * columns, (row + 1) * columns)),
@@ -49,7 +62,7 @@ export function VirtualMediaGrid<T>({
     count: rowCount,
     estimateSize: () => rowHeight,
     getScrollElement: () => scrollRef.current,
-    overscan: 2,
+    overscan: 1,
   });
 
   useLayoutEffect(() => {
@@ -90,6 +103,90 @@ export function VirtualMediaGrid<T>({
   }, [columns, rowHeight, virtualizer]);
 
   const visibleRows = virtualizer.getVirtualItems();
+  const virtualCanvasHeight = virtualizer.getTotalSize();
+  const snapshot = useCallback((anchorItemId?: string | null) => {
+    if (!viewKey || !scrollRef.current) return null;
+    const container = scrollRef.current;
+    const containerRect = container.getBoundingClientRect();
+    const active = document.activeElement instanceof HTMLElement
+      ? document.activeElement.closest<HTMLElement>("[data-view-item-id]")
+      : null;
+    const cells = [...container.querySelectorAll<HTMLElement>("[data-view-item-id]")];
+    const anchor = anchorItemId
+      ? cells.find((cell) => cell.dataset.viewItemId === anchorItemId) ?? null
+      : cells.find((cell) => {
+          const rect = cell.getBoundingClientRect();
+          return rect.bottom > containerRect.top && rect.top >= containerRect.top;
+        }) ?? cells[0] ?? null;
+    const anchorRect = anchor?.getBoundingClientRect();
+    return saveViewMemory({
+      viewKey,
+      anchorItemId: anchor?.dataset.viewItemId ?? anchorItemId ?? null,
+      anchorOffsetPx: anchorRect ? anchorRect.top - containerRect.top : 0,
+      scrollOffsetPx: container.scrollTop,
+      focusedItemId: active?.dataset.viewItemId ?? null,
+    });
+  }, [viewKey]);
+  useImperativeHandle(ref, () => ({ saveSnapshot: snapshot }), [snapshot]);
+
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container || !viewKey) return;
+    let saveFrame: number | undefined;
+    const saveAfterScroll = () => {
+      if (saveFrame !== undefined) return;
+      saveFrame = window.requestAnimationFrame(() => {
+        saveFrame = undefined;
+        snapshot();
+      });
+    };
+    container.addEventListener("scroll", saveAfterScroll, { passive: true });
+    return () => {
+      container.removeEventListener("scroll", saveAfterScroll);
+      if (saveFrame !== undefined) window.cancelAnimationFrame(saveFrame);
+      snapshot();
+    };
+  }, [snapshot, viewKey]);
+
+  useEffect(() => {
+    restoredViewKey.current = null;
+  }, [viewKey]);
+
+  useEffect(() => {
+    if (!viewKey || restoredViewKey.current === viewKey || items.length === 0) return;
+    const exactReturn = returnLocation?.viewKey === viewKey ? returnLocation : null;
+    const memory = exactReturn ?? getViewMemory(viewKey);
+    restoredViewKey.current = viewKey;
+    if (!memory) return;
+    let cancelled = false;
+    const container = scrollRef.current;
+    if (!container) return;
+    container.scrollTop = clampScrollOffset(memory.scrollOffsetPx, container.scrollHeight - container.clientHeight);
+    const restoreFrame = () => {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          if (cancelled) return;
+          const currentContainer = scrollRef.current;
+          if (!currentContainer) return;
+          currentContainer.scrollTop = clampScrollOffset(
+            memory.scrollOffsetPx,
+            currentContainer.scrollHeight - currentContainer.clientHeight,
+          );
+          const focusId = exactReturn?.focusedItemId ?? exactReturn?.anchorItemId ?? memory.focusedItemId;
+          if (focusId) {
+            currentContainer
+              .querySelector<HTMLElement>(`[data-view-item-id="${CSS.escape(focusId)}"] button`)
+              ?.focus({ preventScroll: true });
+          }
+        });
+      });
+    };
+    restoreFrame();
+    return () => {
+      cancelled = true;
+    };
+  }, [items, returnLocation, viewKey]);
+
   useEffect(() => {
     if (hasMore && !loading && visibleRows[visibleRows.length - 1]?.index === rowCount - 1) onEndReached?.();
   }, [hasMore, loading, onEndReached, rowCount, visibleRows]);
@@ -98,7 +195,7 @@ export function VirtualMediaGrid<T>({
     <div className="virtual-media-grid" data-variant={variant} ref={scrollRef}>
       <div
         className="virtual-media-grid__canvas"
-        style={{ height: virtualizer.getTotalSize(), width: "100%" }}
+        style={{ height: virtualCanvasHeight + (loading ? LOADING_FOOTER_HEIGHT : 0), width: "100%" }}
       >
         {visibleRows.map((virtualRow) => (
           <div
@@ -111,14 +208,27 @@ export function VirtualMediaGrid<T>({
             }}
           >
             {rows[virtualRow.index].map((item) => (
-              <div className="virtual-media-grid__cell" key={itemKey(item)}>
+              <div className="virtual-media-grid__cell" data-view-item-id={itemKey(item)} key={itemKey(item)}>
                 {renderItem(item)}
               </div>
             ))}
           </div>
         ))}
+        {loading && (
+          <div
+            aria-label="正在载入更多内容"
+            className="virtual-grid-loading"
+            role="status"
+            style={{ transform: `translate3d(0, ${virtualCanvasHeight}px, 0)` }}
+          >
+            <span aria-hidden="true" className="virtual-grid-loading__spinner" />
+          </div>
+        )}
       </div>
-      {loading && <div className="virtual-grid-loading" role="status">正在载入…</div>}
     </div>
   );
 }
+
+export const VirtualMediaGrid = forwardRef(VirtualMediaGridInner) as <T>(
+  props: VirtualMediaGridProps<T> & { ref?: ForwardedRef<VirtualMediaGridHandle> },
+) => ReturnType<typeof VirtualMediaGridInner>;

@@ -17,6 +17,11 @@ use uuid::Uuid;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(4);
 
+// #region agent log
+static DBG_LAST_SLOW_RPC_LOG_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+// #endregion
+
 #[derive(Clone)]
 pub struct BridgeRpc {
     inner: Arc<RpcInner>,
@@ -164,7 +169,42 @@ impl BridgeRpc {
             ));
         }
 
-        match tokio::time::timeout(timeout, receiver).await {
+        // #region agent log
+        let dbg_started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(timeout, receiver).await;
+        {
+            let elapsed_ms = dbg_started.elapsed().as_millis() as u64;
+            if elapsed_ms >= 250 && method != "media.inspectPaths" {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_millis() as u64)
+                    .unwrap_or(0);
+                let last = DBG_LAST_SLOW_RPC_LOG_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if now_ms.saturating_sub(last) >= 500
+                    && DBG_LAST_SLOW_RPC_LOG_MS
+                        .compare_exchange(
+                            last,
+                            now_ms,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    crate::debuglog::log(
+                        "H-C",
+                        "rpc.rs:call_with_timeout",
+                        "slow bridge call",
+                        serde_json::json!({
+                            "method": method,
+                            "elapsedMs": elapsed_ms,
+                            "timedOut": outcome.is_err(),
+                        }),
+                    );
+                }
+            }
+        }
+        match outcome {
+            // #endregion
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
                 self.inner.pending.lock().remove(&id);

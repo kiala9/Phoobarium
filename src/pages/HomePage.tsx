@@ -1,14 +1,16 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { useMotionIn } from "../hooks/useMotionIn";
 import { EMPTY_TRACK_ID, playerActions, usePlayerStore } from "../store/playerStore";
-import { useLibraryStore } from "../store/libraryStore";
-import { usePagedAlbums, usePagedArtists } from "../hooks/usePagedLibrary";
+import { toLibraryTrack, useLibraryStore } from "../store/libraryStore";
+import { toLibraryArtist, usePagedAlbums, usePagedArtists } from "../hooks/usePagedLibrary";
 import { CoverArt } from "../components/ui/CoverArt";
 import { Icon } from "../components/ui/Icon";
 import { AlbumCard, ArtistCard, SectionHeader } from "../components/ui/MediaCards";
 import { setTrackFavorite, TrackMoreButton } from "../components/ui/ItemActions";
 import { RealtimeSpectrum } from "../components/ui/RealtimeSpectrum";
+import { backend, type PlaybackResumeItem } from "../services/backend";
+import type { Artist, Track } from "../data/library";
 
 const formatDuration = (seconds: number) => {
   const total = Math.max(0, Math.floor(seconds));
@@ -16,7 +18,6 @@ const formatDuration = (seconds: number) => {
 };
 
 export function HomePage() {
-  const tracks = useLibraryStore((state) => state.tracks);
   const playlists = useLibraryStore((state) => state.playlists);
   const summary = useLibraryStore((state) => state.summary);
   const currentTrack = usePlayerStore((state) => state.currentTrack);
@@ -25,14 +26,75 @@ export function HomePage() {
   const source = usePlayerStore((state) => state.source);
   const albums = usePagedAlbums({ sort: "recent:desc" }, 6);
   const artists = usePagedArtists({ sort: "name:asc" }, 4);
-  const recentTracks = tracks.slice(0, 5);
   const recentAlbums = albums.items.slice(0, 6);
   const pageRef = useRef<HTMLDivElement>(null);
-  const [continueHidden, setContinueHidden] = useState(false);
+  const [resumeRows, setResumeRows] = useState<Array<PlaybackResumeItem & { viewTrack: Track }>>([]);
+  const [topArtists, setTopArtists] = useState<Artist[]>([]);
+  const [historyError, setHistoryError] = useState(false);
   useMotionIn(pageRef, "home-editorial");
 
   const currentSeconds = currentTrack.seconds * progress;
   const hasCurrentTrack = currentTrack.id !== EMPTY_TRACK_ID;
+  const loadHistory = useCallback(() => {
+    let active = true;
+    void Promise.all([
+      backend.playbackListResume(5),
+      backend.playbackListTopArtists(4),
+    ]).then(([resume, rankedArtists]) => {
+      if (!active) return;
+      setResumeRows(resume.map((item) => ({ ...item, viewTrack: toLibraryTrack(item.track) })));
+      setTopArtists(rankedArtists.map((artist) => toLibraryArtist({
+        id: artist.artistId,
+        name: artist.name,
+        trackCount: artist.trackCount,
+        albumCount: artist.albumCount,
+        durationMs: artist.listenedMs,
+        artworkUrl: null,
+        artworkTrackId: artist.artworkTrackId,
+      })));
+      setHistoryError(false);
+    }).catch((error) => {
+      console.error("Foobaka home history load failed", error);
+      if (active) {
+        setResumeRows([]);
+        setTopArtists([]);
+        setHistoryError(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const cancel = loadHistory();
+    const refresh = () => loadHistory();
+    window.addEventListener("foobaka:playback-history-changed", refresh);
+    return () => {
+      cancel();
+      window.removeEventListener("foobaka:playback-history-changed", refresh);
+    };
+  }, [loadHistory]);
+
+  const clearResume = async () => {
+    await backend.playbackClearResume();
+    setResumeRows([]);
+    window.dispatchEvent(new Event("foobaka:playback-resume-cleared"));
+    window.dispatchEvent(new Event("foobaka:playback-history-changed"));
+  };
+
+  const playResume = (item: PlaybackResumeItem & { viewTrack: Track }) => {
+    const queue = resumeRows.map((row) => row.viewTrack);
+    const selected = item.viewTrack.id === currentTrack.id;
+    if (!selected) playerActions.playTrack(item.viewTrack, queue);
+    else if (!playing) playerActions.togglePlaying();
+    const targetProgress = item.durationMs > 0 ? item.positionMs / item.durationMs : 0;
+    window.setTimeout(() => playerActions.setProgress(targetProgress), 0);
+  };
+
+  const fallbackArtists = artists.items.slice(0, 4);
+  const visibleArtists = topArtists.length > 0 ? topArtists : fallbackArtists;
+  const artistsPersonalized = topArtists.length > 0 && !historyError;
 
   return (
     <div className="page page-home editorial-home" data-testid="page-home" ref={pageRef}>
@@ -57,6 +119,8 @@ export function HomePage() {
             >
               <div className="home-now-playing__art">
                 <CoverArt
+                  albumId={currentTrack.albumId}
+                  artworkTrackIds={currentTrack.albumArtworkTrackIds}
                   artworkUrl={currentTrack.artworkUrl}
                   hue={currentTrack.hue}
                   size="hero"
@@ -143,15 +207,16 @@ export function HomePage() {
             action="清除"
             actionIcon="x"
             actionVariant="button"
-            onAction={() => setContinueHidden(true)}
+            onAction={resumeRows.length > 0 ? () => void clearResume() : undefined}
             title="继续播放"
-            subtitle="从上次停下的地方开始"
+            subtitle={resumeRows.length > 0 ? "从上次停下的地方开始" : "暂无未播完内容"}
           />
-          {continueHidden ? (
-            <div className="continue-listening__empty">本页的继续播放记录已清除</div>
+          {resumeRows.length === 0 ? (
+            <div className="continue-listening__empty">暂无未播完内容</div>
           ) : (
             <div className="continue-listening__rows">
-              {recentTracks.map((track) => {
+              {resumeRows.map((item) => {
+                const track = item.viewTrack;
                 const selected = track.id === currentTrack.id;
                 return (
                   <button
@@ -159,10 +224,10 @@ export function HomePage() {
                     className={`continue-row ${selected ? "is-selected" : ""}`}
                     data-selected={selected ? "true" : "false"}
                     key={track.id}
-                    onClick={() => selected ? playerActions.togglePlaying() : playerActions.playTrack(track, recentTracks)}
+                    onClick={() => playResume(item)}
                   >
                     <span className="continue-row__play">{selected && playing ? <Icon name="pause" size={13} /> : <Icon name="play" size={13} />}</span>
-                    <CoverArt artworkUrl={track.artworkUrl} hue={track.hue} size="tiny" title={track.title} trackId={track.id} />
+                    <CoverArt albumId={track.albumId} artworkTrackIds={track.albumArtworkTrackIds} artworkUrl={track.artworkUrl} hue={track.hue} size="tiny" title={track.title} trackId={track.id} />
                     <span className="continue-row__meta"><strong>{track.title}</strong><small>{track.artist} · {track.album}</small></span>
                     <span className="continue-row__duration">{track.duration}</span>
                   </button>
@@ -172,7 +237,7 @@ export function HomePage() {
           )}
         </div>
         <div className="curated-shelf">
-          <SectionHeader action="查看全部" onAction={() => playerActions.navigate("playlists")} title="为你整理" subtitle="不重复的私人精选" />
+          <SectionHeader action="查看全部" onAction={() => playerActions.navigate("playlists")} title="歌单速览" subtitle="你的本地歌单" />
           <div className="curated-shelf__grid">
             {playlists.slice(0, 4).map((playlist) => (
               <button className={`curated-item ${source?.type === "playlist" && source.playlistId === playlist.id ? "is-selected" : ""}`} data-context-id={playlist.id} data-context-title={playlist.name} data-context-type="playlist" key={playlist.id} onClick={() => playerActions.playSource({ type: "playlist", playlistId: playlist.id })}>
@@ -186,9 +251,9 @@ export function HomePage() {
       </section>
 
       <section className="editorial-artists">
-        <SectionHeader action="查看艺人" onAction={() => playerActions.navigate("artists")} title="常听艺人" subtitle="你最近反复回到的声音" />
+        <SectionHeader action="查看艺人" onAction={() => playerActions.navigate("artists")} title={artistsPersonalized ? "常听艺人" : "艺人速览"} subtitle={artistsPersonalized ? "你最近反复回到的声音" : "按名称浏览你的资料库"} />
         <div className="artist-row">
-          {artists.items.slice(0, 4).map((artist) => <ArtistCard artist={artist} key={artist.id} />)}
+          {visibleArtists.map((artist) => <ArtistCard artist={artist} key={artist.id} />)}
         </div>
       </section>
     </div>

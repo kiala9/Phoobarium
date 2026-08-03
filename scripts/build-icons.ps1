@@ -1,5 +1,6 @@
 param(
-    [string]$SourceSvg = ""
+    [string]$SourceSvg = "",
+    [string]$LightSourceSvg = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,10 +11,16 @@ $iconDir = Join-Path $repoRoot "src-tauri\icons"
 if ([string]::IsNullOrWhiteSpace($SourceSvg)) {
     $SourceSvg = Join-Path $iconDir "source\Fooboreal-icon-alt-vector-smooth.svg"
 }
+if ([string]::IsNullOrWhiteSpace($LightSourceSvg)) {
+    $LightSourceSvg = Join-Path $iconDir "source\Fooboreal-icon-alt-vector-smooth-light.svg"
+}
 
 $SourceSvg = [System.IO.Path]::GetFullPath($SourceSvg)
-if (-not (Test-Path -LiteralPath $SourceSvg -PathType Leaf)) {
-    throw "Icon SVG was not found: $SourceSvg"
+$LightSourceSvg = [System.IO.Path]::GetFullPath($LightSourceSvg)
+foreach ($svgPath in @($SourceSvg, $LightSourceSvg)) {
+    if (-not (Test-Path -LiteralPath $svgPath -PathType Leaf)) {
+        throw "Icon SVG was not found: $svgPath"
+    }
 }
 
 $pnpm = (Get-Command pnpm -ErrorAction Stop).Source
@@ -60,12 +67,13 @@ function Set-OpticalVariant {
     param(
         [ValidateSet("small", "medium", "large")]
         [string]$Variant,
-        [string]$OutputPath
+        [string]$OutputPath,
+        [string]$InputPath = $SourceSvg
     )
 
     $document = New-Object System.Xml.XmlDocument
     $document.PreserveWhitespace = $true
-    $document.Load($SourceSvg)
+    $document.Load($InputPath)
 
     $root = $document.DocumentElement
     $viewBoxParts = @($root.GetAttribute("viewBox") -split "[,\s]+" | Where-Object { $_ -ne "" })
@@ -237,7 +245,9 @@ function Write-PngIco {
 
 try {
     $largeSvg = Join-Path $variantDir "fooboreal-large.svg"
-    Set-OpticalVariant "large" $largeSvg
+    $lightLargeSvg = Join-Path $variantDir "fooboreal-light-large.svg"
+    Set-OpticalVariant "large" $largeSvg $SourceSvg
+    Set-OpticalVariant "large" $lightLargeSvg $LightSourceSvg
 
     # Tauri decodes entries()[0] from icon.ico for the runtime window icon.
     # Keep the high-resolution frame first; Windows Shell can still select any
@@ -254,6 +264,11 @@ try {
     # 256 px default window icon a second time.
     Render-SvgSize $largeSvg 28 (Join-Path $iconDir "tray-icon-28.png")
 
+    # Runtime light-theme alternatives. The executable and Explorer keep the
+    # dark ICO as a stable fallback; the running window and tray switch these.
+    Render-SvgSize $lightLargeSvg 256 (Join-Path $iconDir "window-icon-light-256.png")
+    Render-SvgSize $lightLargeSvg 28 (Join-Path $iconDir "tray-icon-light-28.png")
+
     Copy-Item -LiteralPath (Join-Path $renderDir "large-32.png") -Destination (Join-Path $iconDir "32x32.png") -Force
     Copy-Item -LiteralPath (Join-Path $renderDir "large-64.png") -Destination (Join-Path $iconDir "64x64.png") -Force
     Copy-Item -LiteralPath (Join-Path $renderDir "large-128.png") -Destination (Join-Path $iconDir "128x128.png") -Force
@@ -265,7 +280,7 @@ try {
     }
 
     Write-PngIco $icoFrames (Join-Path $iconDir "icon.ico")
-    Write-Host "Foobaka Windows optical-size icons rebuilt from $SourceSvg"
+    Write-Host "Foobaka Windows icons rebuilt from $SourceSvg with light alternative $LightSourceSvg"
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {

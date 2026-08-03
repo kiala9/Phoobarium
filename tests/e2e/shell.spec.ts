@@ -44,6 +44,37 @@ test.describe("desktop shell smoke", () => {
     await expect(currentQueueRow.locator(".queue-row__number svg")).toBeVisible();
   });
 
+  test("adjusts volume with the mouse wheel while the volume control is hovered", async ({ page }) => {
+    const control = page.locator(".volume-control");
+    const slider = page.getByRole("slider", { name: "音量" });
+    const before = Number(await slider.inputValue());
+
+    await control.hover();
+    await page.mouse.wheel(0, -100);
+
+    await expect.poll(async () => Number(await slider.inputValue())).toBeGreaterThan(before);
+  });
+
+  test("dismisses drawers from outside pointer and Escape without swallowing the target action", async ({ page }) => {
+    const queueToggle = page.getByTestId("queue-toggle");
+    await queueToggle.click();
+    await expect(queueToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(queueToggle).toHaveAttribute("aria-controls", "queue-drawer");
+
+    const albumButton = page.locator(".editorial-album-grid .media-card__open").first();
+    const albumTitle = await albumButton.innerText();
+    await albumButton.click();
+    await expect(page.getByTestId("queue-drawer")).toBeHidden();
+    await expect(page.getByTestId("page-album-detail")).toBeVisible();
+    await expect(page.locator(".collection-detail__header h1")).toHaveText(albumTitle);
+
+    await page.getByTestId("lyrics-toggle").click();
+    await expect(page.getByTestId("lyrics-drawer")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("lyrics-drawer")).toBeHidden();
+    await expect(page.getByTestId("lyrics-toggle")).toBeFocused();
+  });
+
   test("measures queue rows, locates the current item, and supports drag reordering", async ({ page }) => {
     await page.getByTestId("queue-toggle").click();
     const drawer = page.getByTestId("queue-drawer");
@@ -124,6 +155,167 @@ test.describe("desktop shell smoke", () => {
     await expect(page.getByTestId("page-artists")).toBeVisible();
   });
 
+  test("centers artist names independently from the adjacent action menu", async ({ page }) => {
+    await page.getByTestId("nav-artists").click();
+    const artistPage = page.getByTestId("page-artists");
+    await expect(artistPage).toBeVisible();
+    const card = artistPage.locator(".artist-card").first();
+    await expect(card).toBeVisible();
+    await expect(card.locator(".media-card__title-row .icon-button")).toHaveCSS("position", "absolute");
+
+    const geometry = await card.evaluate((element) => {
+      const cover = element.querySelector<HTMLElement>(".artist-card__cover")!.getBoundingClientRect();
+      const title = element.querySelector<HTMLElement>(".media-card__open")!.getBoundingClientRect();
+      return {
+        centerDelta: Math.abs((cover.left + cover.width / 2) - (title.left + title.width / 2)),
+      };
+    });
+
+    expect(geometry.centerDelta).toBeLessThanOrEqual(1);
+  });
+
+  test("keeps the library canvas flush to the player and sizes artist rows from the rendered cards", async ({ page }) => {
+    await page.getByTestId("nav-artists").click();
+    const artistPage = page.getByTestId("page-artists");
+    await expect(artistPage).toBeVisible();
+    await expect(artistPage.locator(".virtual-media-grid__row").nth(1)).toBeVisible();
+
+    const geometry = await artistPage.evaluate((element) => {
+      const stage = document.querySelector<HTMLElement>(".content-stage")!.getBoundingClientRect();
+      const pageRect = element.getBoundingClientRect();
+      const header = element.querySelector<HTMLElement>(".library-header")!;
+      const headerRect = header.getBoundingClientRect();
+      const gridElement = element.querySelector<HTMLElement>(".virtual-media-grid")!;
+      const grid = gridElement.getBoundingClientRect();
+      const rows = [...element.querySelectorAll<HTMLElement>(".virtual-media-grid__row")]
+        .map((row) => row.getBoundingClientRect())
+        .sort((left, right) => left.top - right.top);
+      const firstCard = element.querySelector<HTMLElement>(".artist-card")!.getBoundingClientRect();
+      const headerStyle = getComputedStyle(header);
+      const blurLayerStyle = getComputedStyle(header, "::before");
+      const scrollbarTrackStyle = getComputedStyle(gridElement, "::-webkit-scrollbar-track");
+      return {
+        canvasWidthRatio: pageRect.width / stage.width,
+        gridTopY: grid.top - pageRect.top,
+        scrollbarRightInset: stage.right - grid.right,
+        gridBottomGap: pageRect.bottom - grid.bottom,
+        headerBackdrop: blurLayerStyle.backdropFilter || blurLayerStyle.getPropertyValue("-webkit-backdrop-filter"),
+        headerBackground: headerStyle.backgroundColor,
+        headerBorder: headerStyle.borderTopWidth,
+        headerShadow: headerStyle.boxShadow,
+        blurCoversLeftEdge: Math.abs(headerRect.left - pageRect.left),
+        blurCoversTopEdge: Math.abs(headerRect.top - pageRect.top),
+        scrollbarTrackInset: Number.parseFloat(scrollbarTrackStyle.marginTop),
+        firstRowY: rows[0].top - pageRect.top,
+        contentOverlap: headerRect.bottom - rows[0].top,
+        rowContentGap: rows[1].top - firstCard.bottom,
+      };
+    });
+
+    expect.soft(geometry.canvasWidthRatio).toBeGreaterThan(0.95);
+    expect.soft(geometry.gridTopY).toBeLessThanOrEqual(24);
+    expect.soft(geometry.scrollbarRightInset).toBeGreaterThanOrEqual(20);
+    expect.soft(geometry.scrollbarRightInset).toBeLessThanOrEqual(28);
+    expect.soft(geometry.gridBottomGap).toBeLessThanOrEqual(1);
+    expect.soft(geometry.headerBackdrop).not.toBe("none");
+    expect.soft(geometry.headerBackground).toBe("rgba(0, 0, 0, 0)");
+    expect.soft(geometry.headerBorder).toBe("0px");
+    expect.soft(geometry.headerShadow).toBe("none");
+    expect.soft(geometry.blurCoversLeftEdge).toBeLessThanOrEqual(1);
+    expect.soft(geometry.blurCoversTopEdge).toBeLessThanOrEqual(1);
+    expect.soft(geometry.scrollbarTrackInset).toBeGreaterThanOrEqual(120);
+    expect.soft(geometry.firstRowY).toBeGreaterThanOrEqual(146);
+    expect.soft(geometry.contentOverlap).toBeLessThanOrEqual(-4);
+    expect.soft(geometry.contentOverlap).toBeGreaterThanOrEqual(-12);
+    expect.soft(geometry.rowContentGap).toBeLessThanOrEqual(40);
+  });
+
+  test("returns to the exact artist card independently from the short-lived page memory", async ({ page }) => {
+    await page.getByTestId("nav-artists").click();
+    const artistPage = page.getByTestId("page-artists");
+    const grid = artistPage.locator(".virtual-media-grid");
+    await expect(artistPage.locator(".virtual-media-grid__row").nth(2)).toBeVisible();
+    await grid.evaluate((element) => { element.scrollTop = Math.min(300, element.scrollHeight - element.clientHeight); });
+    await page.waitForTimeout(50);
+
+    const before = await grid.evaluate((element) => {
+      const container = element.getBoundingClientRect();
+      const headerBottom = document.querySelector<HTMLElement>("[data-testid='page-artists'] .library-header")!.getBoundingClientRect().bottom;
+      const cells = [...element.querySelectorAll<HTMLElement>("[data-view-item-id]")];
+      const target = cells.find((cell) => {
+        const rect = cell.getBoundingClientRect();
+        return rect.top >= Math.max(container.top, headerBottom) && rect.bottom <= container.bottom;
+      })!;
+      return {
+        id: target.dataset.viewItemId!,
+        offset: target.getBoundingClientRect().top - container.top,
+        scrollTop: element.scrollTop,
+      };
+    });
+
+    await grid.locator(`[data-view-item-id="${before.id}"] .media-card__open`).click();
+    await expect(page.getByTestId("page-artist-detail")).toBeVisible();
+    await page.evaluate(() => {
+      const expiredAt = Date.now() + 16_000;
+      Date.now = () => expiredAt;
+    });
+    await page.getByRole("button", { name: "返回艺人" }).click();
+    await expect(artistPage).toBeVisible();
+    await expect(grid.locator(`[data-view-item-id="${before.id}"]`)).toBeVisible();
+    await expect.poll(() => grid.evaluate((element) => element.scrollTop)).toBeCloseTo(before.scrollTop, 0);
+
+    const after = await grid.evaluate((element, targetId) => {
+      const container = element.getBoundingClientRect();
+      const target = element.querySelector<HTMLElement>(`[data-view-item-id="${CSS.escape(targetId)}"]`)!;
+      return {
+        offset: target.getBoundingClientRect().top - container.top,
+        scrollTop: element.scrollTop,
+      };
+    }, before.id);
+    expect(Math.abs(after.scrollTop - before.scrollTop)).toBeLessThanOrEqual(1);
+    expect(Math.abs(after.offset - before.offset)).toBeLessThanOrEqual(1);
+  });
+
+  test("keeps collection browsing positions for the renderer session", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-1440x900", "The compact fixture is the only viewport where a collection page overflows.");
+    await page.getByTestId("nav-artists").click();
+    const artistPage = page.getByTestId("page-artists");
+    const artistGrid = artistPage.locator(".virtual-media-grid");
+    await expect(artistPage.locator(".virtual-media-grid__row").nth(2)).toBeVisible();
+    await artistGrid.evaluate((element) => { element.scrollTop = Math.min(420, element.scrollHeight - element.clientHeight); });
+    const before = await artistGrid.evaluate((element) => element.scrollTop);
+    expect(before).toBeGreaterThan(0);
+
+    await page.getByTestId("nav-albums").click();
+    await expect(page.getByTestId("page-albums")).toBeVisible();
+    await page.evaluate(() => {
+      const later = Date.now() + 10 * 60_000;
+      Date.now = () => later;
+    });
+
+    await page.getByTestId("nav-artists").click();
+    await expect(artistPage).toBeVisible();
+    await expect.poll(() => artistGrid.evaluate((element) => element.scrollTop)).toBeCloseTo(before, 0);
+  });
+
+  test("returns to the exact playlist card after leaving the overview canvas", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-1440x900", "The demo playlist overview only overflows at the compact desktop viewport.");
+    await page.setViewportSize({ width: 1440, height: 480 });
+    await page.getByTestId("nav-playlists").click();
+    const playlistPage = page.getByTestId("page-playlists");
+    const scroller = page.locator(".content-scroll");
+    await expect(playlistPage.locator(".playlist-card").last()).toBeVisible();
+    await scroller.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+    const before = await scroller.evaluate((element) => element.scrollTop);
+    expect(before).toBeGreaterThan(0);
+
+    await playlistPage.locator(".playlist-card .media-card__open").last().click();
+    await expect(page.getByTestId("page-playlist-detail")).toBeVisible();
+    await page.getByRole("button", { name: "返回歌单" }).click();
+    await expect(playlistPage).toBeVisible();
+    await expect.poll(async () => Math.abs((await scroller.evaluate((element) => element.scrollTop)) - before)).toBeLessThanOrEqual(1);
+  });
+
   test("locates the current track in the visible sort and dismisses the notice", async ({ page }) => {
     await page.getByTestId("nav-songs").click();
     const target = page.locator(".song-row__title").nth(4);
@@ -149,7 +341,62 @@ test.describe("desktop shell smoke", () => {
     await expect(notice).toBeHidden({ timeout: 4_000 });
   });
 
-  test("keeps the home columns bounded and tracks the selected continue item", async ({ page }) => {
+  test("keeps song rows painted to the bottom edge without a permanent viewport gutter", async ({ page }) => {
+    await page.getByTestId("nav-songs").click();
+    const list = page.getByTestId("song-list");
+    await expect(page.locator(".song-row").nth(8)).toBeVisible();
+    await list.evaluate((element) => { element.scrollTop = 14 * 58 + 17; });
+    await page.waitForTimeout(50);
+
+    const geometry = await list.evaluate((element) => {
+      const listRect = element.getBoundingClientRect();
+      const pageElement = element.closest<HTMLElement>(".page-songs")!;
+      const pageRect = pageElement.getBoundingClientRect();
+      const visibleRows = [...element.querySelectorAll<HTMLElement>(".song-row")]
+        .map((row) => row.getBoundingClientRect())
+        .filter((row) => row.bottom > listRect.top && row.top < listRect.bottom);
+      const lowestPaintedEdge = Math.max(...visibleRows.map((row) => Math.min(row.bottom, listRect.bottom)));
+      const style = getComputedStyle(element);
+      return {
+        bottomPaintGap: listRect.bottom - lowestPaintedEdge,
+        pagePaddingBottom: getComputedStyle(pageElement).paddingBottom,
+        paddingBottom: style.paddingBottom,
+        scrollPaddingBottom: style.scrollPaddingBottom,
+        viewportBottomGap: pageRect.bottom - listRect.bottom,
+      };
+    });
+
+    expect(geometry.pagePaddingBottom).toBe("0px");
+    expect(geometry.paddingBottom).toBe("0px");
+    expect(geometry.scrollPaddingBottom).toBe("64px");
+    expect(geometry.bottomPaintGap).toBeLessThanOrEqual(1);
+    expect(geometry.viewportBottomGap).toBeLessThanOrEqual(1);
+  });
+
+  test("exposes hearted tracks through the system favorites playlist", async ({ page }) => {
+    await page.getByTestId("nav-songs").click();
+    const candidate = page.locator('.song-row:has(button[aria-label="收藏"])').first();
+    await expect(candidate).toBeVisible();
+    const trackId = await candidate.getAttribute("data-track-id");
+    expect(trackId).toBeTruthy();
+    await candidate.getByRole("button", { name: "收藏", exact: true }).click();
+    await expect(page.locator(`.song-row[data-track-id="${trackId}"]`).getByRole("button", { name: "取消收藏", exact: true })).toBeVisible();
+
+    await page.getByTestId("nav-playlists").click();
+    const favoritesCard = page.locator('[data-context-id="system:favorites"]');
+    await expect(favoritesCard).toContainText("我最喜欢的歌曲");
+    await expect(favoritesCard.getByLabel("歌单操作：我最喜欢的歌曲")).toHaveCount(0);
+    await favoritesCard.locator(".media-card__open").click();
+
+    const favoritesPage = page.getByTestId("page-playlist-detail");
+    await expect(favoritesPage.getByRole("heading", { name: "我最喜欢的歌曲" })).toBeVisible();
+    const favoriteRow = favoritesPage.locator(`.song-row[data-track-id="${trackId}"]`);
+    await expect(favoriteRow).toBeVisible();
+    await favoriteRow.getByRole("button", { name: "取消收藏", exact: true }).click();
+    await expect(favoriteRow).toHaveCount(0);
+  });
+
+  test("keeps the home columns bounded and uses honest home section data", async ({ page }) => {
     const homeFrame = page.locator(".home-now-playing-frame");
     const albumGrid = page.locator(".editorial-album-grid");
     const rows = page.locator(".continue-row");
@@ -157,6 +404,8 @@ test.describe("desktop shell smoke", () => {
     await expect(homeFrame).toBeVisible();
     await expect(albumGrid).toBeVisible();
     await expect(rows.first()).toHaveAttribute("data-selected", "true");
+    await expect(page.getByRole("heading", { name: "歌单速览" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "艺人速览" })).toBeVisible();
 
     const geometry = await page.evaluate(() => {
       const frame = document.querySelector<HTMLElement>(".home-now-playing-frame")!.getBoundingClientRect();
@@ -206,14 +455,11 @@ test.describe("desktop shell smoke", () => {
     expect(geometry.gridWidth).toBeLessThanOrEqual(1041);
     expect(geometry.cardsStayInside).toBe(true);
 
-    await rows.nth(1).click();
-    await expect(rows.first()).toHaveAttribute("data-selected", "false");
-    await expect(rows.nth(1)).toHaveAttribute("data-selected", "true");
-
     const clearButton = page.locator(".section-heading__action--button");
     await expect(clearButton).toBeVisible();
     await clearButton.click();
     await expect(page.locator(".continue-listening__empty")).toBeVisible();
+    await expect(rows).toHaveCount(0);
   });
 
   test("routes settings shortcuts and the legacy backend event to maintained pages", async ({ page }) => {

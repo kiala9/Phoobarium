@@ -35,6 +35,12 @@ pub struct LibraryScanner {
     database: Arc<Mutex<Connection>>,
     rpc: BridgeRpc,
     watcher: Mutex<Option<RecommendedWatcher>>,
+    /// Roots with a watcher-triggered scan in flight, mapped to whether
+    /// another pass was requested while it ran. Copying an album produces a
+    /// stream of filesystem bursts; without this, each burst spawned another
+    /// full reconciliation back-to-back and the commits monopolized the
+    /// database connection for the whole copy.
+    active_scans: Mutex<HashMap<String, bool>>,
 }
 
 pub fn schedule_reconcile(scanner: Arc<LibraryScanner>) {
@@ -59,7 +65,50 @@ impl LibraryScanner {
             database,
             rpc,
             watcher: Mutex::new(None),
+            active_scans: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Runs a watcher-triggered scan for `root_id`, coalescing repeat
+    /// requests: if a scan is already in flight, remember to run exactly one
+    /// more pass after it finishes instead of stacking another task.
+    fn spawn_coalesced_scan(self: &Arc<Self>, root_id: String) {
+        {
+            let mut active = self.active_scans.lock();
+            if let Some(rerun) = active.get_mut(&root_id) {
+                *rerun = true;
+                return;
+            }
+            active.insert(root_id.clone(), false);
+        }
+        let scanner = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                if let Err(error) = scanner.scan_root(&root_id).await {
+                    tracing::warn!(
+                        %error,
+                        root_id = %root_id,
+                        "filesystem reconciliation failed"
+                    );
+                }
+                let rerun = {
+                    let mut active = scanner.active_scans.lock();
+                    match active.get_mut(&root_id) {
+                        Some(rerun) if *rerun => {
+                            *rerun = false;
+                            true
+                        }
+                        _ => {
+                            active.remove(&root_id);
+                            false
+                        }
+                    }
+                };
+                if !rerun {
+                    break;
+                }
+            }
+        });
     }
 
     pub async fn scan_root(&self, root_id: &str) -> ApiResult<LibraryScanResult> {
@@ -73,6 +122,16 @@ impl LibraryScanner {
             let generation_id = db::begin_scan_generation(&database, root_id)?;
             (record, generation_id)
         };
+
+        // #region agent log
+        let dbg_scan_started = std::time::Instant::now();
+        crate::debuglog::log(
+            "H-B",
+            "scanner.rs:scan_root",
+            "scan_root begin",
+            serde_json::json!({ "rootId": root_id, "generationId": generation_id }),
+        );
+        // #endregion
 
         let root_path = record.path.clone();
         let candidates =
@@ -142,13 +201,14 @@ impl LibraryScanner {
             })
             .map(|candidate| normalized_path(&candidate.path))
             .collect::<HashSet<_>>();
-        let mut inspected = cached
+        let unchanged = cached
             .into_iter()
             .filter(|track| {
                 let path = normalized_path(Path::new(&track.path));
                 candidate_by_path.contains_key(&path) && !changed_paths.contains(&path)
             })
             .collect::<Vec<_>>();
+        let mut inspected: Vec<IncomingTrack> = Vec::new();
         let changed_candidates = candidates
             .iter()
             .filter(|candidate| changed_paths.contains(&normalized_path(&candidate.path)))
@@ -180,6 +240,18 @@ impl LibraryScanner {
                 cached_tracks = cached_track_count,
                 "managed-library reconciliation reused the persistent cache"
             );
+            // #region agent log
+            crate::debuglog::log(
+                "H-B",
+                "scanner.rs:scan_root",
+                "scan_root end (cache reused)",
+                serde_json::json!({
+                    "rootId": root_id,
+                    "generationId": generation_id,
+                    "totalMs": dbg_scan_started.elapsed().as_millis() as u64,
+                }),
+            );
+            // #endregion
             return Ok(LibraryScanResult {
                 generation_id,
                 root_id: root_id.into(),
@@ -201,6 +273,9 @@ impl LibraryScanner {
         }
 
         for batch in changed_candidates.chunks(INSPECTION_BATCH_SIZE) {
+            // #region agent log
+            let dbg_batch_started = std::time::Instant::now();
+            // #endregion
             let result = match self
                 .rpc
                 .call_with_timeout(
@@ -221,6 +296,18 @@ impl LibraryScanner {
                     return Err(error);
                 }
             };
+            // #region agent log
+            crate::debuglog::log(
+                "H-C",
+                "scanner.rs:inspectPaths",
+                "inspect batch finished",
+                serde_json::json!({
+                    "rootId": root_id,
+                    "batchSize": batch.len(),
+                    "rpcMs": dbg_batch_started.elapsed().as_millis() as u64,
+                }),
+            );
+            // #endregion
             let parsed = serde_json::from_value::<Vec<IncomingTrack>>(result.clone())
                 .or_else(|_| {
                     result
@@ -256,8 +343,9 @@ impl LibraryScanner {
             inspected.append(&mut tracks);
         }
 
-        let accepted_paths = inspected
+        let accepted_paths = unchanged
             .iter()
+            .chain(inspected.iter())
             .map(|track| normalized_path(Path::new(&track.path)))
             .collect::<HashSet<_>>();
         let rejections = candidates
@@ -272,15 +360,41 @@ impl LibraryScanner {
             })
             .collect::<Vec<_>>();
         let rejected_files = rejections.len() as u64;
-        let imported_tracks = db::commit_root_scan(
-            &mut self.database.lock(),
+        // #region agent log
+        let dbg_before_lock = std::time::Instant::now();
+        let mut dbg_database_guard = self.database.lock();
+        let dbg_lock_wait_ms = dbg_before_lock.elapsed().as_millis() as u64;
+        let dbg_commit_started = std::time::Instant::now();
+        let dbg_commit_result = db::commit_root_scan(
+            &mut dbg_database_guard,
             &generation_id,
             root_id,
             &inspected,
+            &unchanged,
             &rejections,
             discovered_files,
             rejected_files,
-        )?;
+        );
+        drop(dbg_database_guard);
+        crate::debuglog::log(
+            "H-A",
+            "scanner.rs:commit_root_scan",
+            "incremental commit finished",
+            serde_json::json!({
+                "rootId": root_id,
+                "generationId": generation_id,
+                "changedTracksWritten": inspected.len(),
+                "membershipOnlyTracks": unchanged.len(),
+                "changedFiles": changed_paths.len(),
+                "rejections": rejections.len(),
+                "lockWaitMs": dbg_lock_wait_ms,
+                "commitHeldLockMs": dbg_commit_started.elapsed().as_millis() as u64,
+                "scanTotalMs": dbg_scan_started.elapsed().as_millis() as u64,
+                "ok": dbg_commit_result.is_ok(),
+            }),
+        );
+        let imported_tracks = dbg_commit_result?;
+        // #endregion
         Ok(LibraryScanResult {
             generation_id,
             root_id: root_id.into(),
@@ -339,8 +453,49 @@ impl LibraryScanner {
         }
         *self.watcher.lock() = Some(watcher);
 
+        // #region agent log
+        crate::debuglog::log(
+            "H-B",
+            "scanner.rs:refresh_watchers",
+            "filesystem watcher installed",
+            serde_json::json!({
+                "watchedRoots": roots.iter().filter(|record| record.root.enabled).count(),
+                "paths": roots
+                    .iter()
+                    .filter(|record| record.root.enabled)
+                    .map(|record| record.path.display().to_string())
+                    .collect::<Vec<_>>(),
+            }),
+        );
+        let dbg_last_event_log = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // #endregion
+
         std::thread::spawn(move || {
             while let Ok(event) = receiver.recv() {
+                // #region agent log
+                {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_millis() as u64)
+                        .unwrap_or(0);
+                    let last = dbg_last_event_log.load(std::sync::atomic::Ordering::Relaxed);
+                    if now_ms.saturating_sub(last) >= 1_000 {
+                        dbg_last_event_log.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                        crate::debuglog::log(
+                            "H-B",
+                            "scanner.rs:watcher",
+                            "raw fs event received",
+                            serde_json::json!({
+                                "isErr": event.is_err(),
+                                "kind": event
+                                    .as_ref()
+                                    .map(|inner| format!("{:?}", inner.kind))
+                                    .unwrap_or_else(|error| format!("error: {error}")),
+                            }),
+                        );
+                    }
+                }
+                // #endregion
                 if event.is_err() {
                     continue;
                 }
@@ -355,17 +510,18 @@ impl LibraryScanner {
                         continue;
                     }
                 };
+                // #region agent log
+                crate::debuglog::log(
+                    "H-B",
+                    "scanner.rs:watcher",
+                    "fs event burst -> spawning scan_root for enabled roots",
+                    serde_json::json!({
+                        "enabledRoots": roots.iter().filter(|root| root.root.enabled).count(),
+                    }),
+                );
+                // #endregion
                 for root in roots.into_iter().filter(|root| root.root.enabled) {
-                    let scanner = Arc::clone(&scanner);
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(error) = scanner.scan_root(&root.root.id).await {
-                            tracing::warn!(
-                                %error,
-                                root_id = %root.root.id,
-                                "filesystem reconciliation failed"
-                            );
-                        }
-                    });
+                    scanner.spawn_coalesced_scan(root.root.id);
                 }
             }
         });

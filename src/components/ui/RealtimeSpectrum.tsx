@@ -3,8 +3,8 @@ import { backend } from "../../services/backend";
 
 const BAND_COUNT = 64;
 const FFT_SIZE = 1024;
-const ACTIVE_POLL_MS = 48;
-const IDLE_POLL_MS = 180;
+const ACTIVE_POLL_MS = 100;
+const IDLE_POLL_MS = 1_000;
 
 type RealtimeSpectrumProps = {
   active: boolean;
@@ -32,7 +32,10 @@ export function RealtimeSpectrum({ active }: RealtimeSpectrumProps) {
       if (cancelled) return;
 
       const startedAt = performance.now();
-      const shouldPoll = activeRef.current && document.visibilityState === "visible";
+      const shouldPoll =
+        activeRef.current &&
+        document.visibilityState === "visible" &&
+        document.hasFocus();
       if (shouldPoll) {
         try {
           const snapshot = await backend.audioGetSpectrum(BAND_COUNT, FFT_SIZE);
@@ -100,7 +103,10 @@ export function RealtimeSpectrum({ active }: RealtimeSpectrumProps) {
     observer.observe(canvas);
     resize();
 
+    const shouldAnimate = () => active && document.visibilityState === "visible" && document.hasFocus();
+
     const draw = () => {
+      frameId = 0;
       context.clearRect(0, 0, cssWidth, cssHeight);
 
       const targets = targetBandsRef.current;
@@ -137,15 +143,33 @@ export function RealtimeSpectrum({ active }: RealtimeSpectrumProps) {
         context.fillRect(x, centerY - halfHeight, barWidth, halfHeight * 2);
       }
 
-      frameId = window.requestAnimationFrame(draw);
+      if (shouldAnimate()) frameId = window.requestAnimationFrame(draw);
     };
 
-    frameId = window.requestAnimationFrame(draw);
+    const syncAnimation = () => {
+      if (!shouldAnimate()) {
+        if (frameId !== 0) window.cancelAnimationFrame(frameId);
+        frameId = 0;
+        clearBands(targetBandsRef.current);
+        clearBands(visibleBandsRef.current);
+        context.clearRect(0, 0, cssWidth, cssHeight);
+        return;
+      }
+      if (frameId === 0) frameId = window.requestAnimationFrame(draw);
+    };
+
+    window.addEventListener("focus", syncAnimation);
+    window.addEventListener("blur", syncAnimation);
+    document.addEventListener("visibilitychange", syncAnimation);
+    syncAnimation();
     return () => {
       observer.disconnect();
-      window.cancelAnimationFrame(frameId);
+      if (frameId !== 0) window.cancelAnimationFrame(frameId);
+      window.removeEventListener("focus", syncAnimation);
+      window.removeEventListener("blur", syncAnimation);
+      document.removeEventListener("visibilitychange", syncAnimation);
     };
-  }, []);
+  }, [active]);
 
   return (
     <canvas

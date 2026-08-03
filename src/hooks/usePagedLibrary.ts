@@ -26,6 +26,10 @@ export const toLibraryAlbum = (album: BackendAlbum): Album => ({
   trackCount: album.trackCount,
   description: `${album.trackCount} 首歌曲`,
   artworkTrackId: album.artworkTrackId ?? undefined,
+  artworkTrackIds: album.artworkTrackIds ?? (album.artworkTrackId ? [album.artworkTrackId] : undefined),
+  // The list payload already carries the generated cover URL; passing it
+  // through lets cards skip the getArtwork invoke entirely while scrolling.
+  artworkUrl: album.artworkUrl ?? null,
 });
 
 export const toLibraryArtist = (artist: BackendArtist): Artist => ({
@@ -35,6 +39,7 @@ export const toLibraryArtist = (artist: BackendArtist): Artist => ({
   listeners: `${artist.trackCount} 首歌曲`,
   caption: `${artist.albumCount} 张专辑`,
   artworkTrackId: artist.artworkTrackId ?? undefined,
+  artworkUrl: artist.artworkUrl ?? null,
 });
 
 type PagedState<T> = {

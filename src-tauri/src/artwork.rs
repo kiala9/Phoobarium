@@ -16,13 +16,17 @@ use std::{
     time::Duration,
 };
 use tauri::http::{header, Request, Response, StatusCode};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 const ARTWORK_SIZES: &[u32] = &[128, 256, 512];
 const MAX_ARTWORK_BYTES: u64 = 64 * 1024 * 1024;
 const MISSING_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 static ARTWORK_LOCKS: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+/// Full-size source images decode to tens of MB of RGBA each; bound how many
+/// thumbnail generations run concurrently so a scrolling burst cannot stack
+/// dozens of them in the blocking pool.
+static DECODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 #[derive(Debug, Deserialize)]
 struct ArtworkResponse {
@@ -44,6 +48,12 @@ pub async fn get_or_create(
         let mut locks = locks
             .lock()
             .map_err(|_| ApiError::new("artwork_cache_failed", "artwork lock was poisoned"))?;
+        // The map is keyed by track id and would otherwise grow by one entry
+        // for every track ever browsed. The locks only dedupe concurrent
+        // thumbnail generation, so resetting the table is harmless.
+        if locks.len() >= 1_024 {
+            locks.clear();
+        }
         locks
             .entry(track_id.to_owned())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
@@ -54,7 +64,23 @@ pub async fn get_or_create(
     let destination = cache_path(&cache_dir, track_id, size);
     let uri = artwork_uri(track_id, size);
     if destination.is_file() {
-        db::set_artwork_url_if_missing(&database.lock(), track_id, &uri)?;
+        // The artwork_url backfill is best-effort bookkeeping. Blocking here
+        // chained every cover load behind whatever was holding the shared
+        // connection (a library commit held it for 12+ seconds), so covers
+        // froze whenever the scanner ran. Skip the write when the connection
+        // is busy; the next uncontended request will backfill it.
+        if let Some(guard) = database.try_lock() {
+            db::set_artwork_url_if_missing(&guard, track_id, &uri)?;
+        } else {
+            // #region agent log
+            crate::debuglog::log(
+                "H-A",
+                "artwork.rs:get_or_create",
+                "artwork fast path skipped busy db (served without waiting)",
+                serde_json::json!({ "trackId": track_id }),
+            );
+            // #endregion
+        }
         return Ok(Some(uri));
     }
     let candidates = db::artwork_candidate_locations(&database.lock(), track_id)?;
@@ -159,7 +185,15 @@ pub async fn get_or_create(
 }
 
 async fn cache_all_sizes(bytes: Vec<u8>, cache_dir: PathBuf, track_id: String) -> ApiResult<()> {
+    let semaphore = DECODE_SEMAPHORE
+        .get_or_init(|| Arc::new(Semaphore::new(2)))
+        .clone();
+    let permit = semaphore
+        .acquire_owned()
+        .await
+        .map_err(|error| ApiError::new("artwork_cache_failed", error.to_string()))?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
         write_webp_thumbnails(&bytes, &cache_dir, &track_id)
     })
     .await
@@ -312,7 +346,12 @@ pub fn protocol_response(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         Ok(bytes) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/webp")
-            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            // Short cache window: re-reading our own on-disk cache costs
+            // almost nothing, but no-store made every scroll-back re-decode
+            // and re-upload every cover. A day-long max-age pinned renderer
+            // caches past 2 GB; five minutes absorbs back-and-forth browsing
+            // while the GPU budget and the reclaim loop bound retention.
+            .header(header::CACHE_CONTROL, "public, max-age=300")
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .body(bytes)
             .expect("static artwork response"),

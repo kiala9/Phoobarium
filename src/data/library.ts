@@ -1,3 +1,5 @@
+import type { ArtistCredit } from "../lib/artistCredit";
+
 export type PageId =
   | "home"
   | "albums"
@@ -12,7 +14,10 @@ export type Track = {
   id: string;
   title: string;
   artist: string;
+  artistCredit?: ArtistCredit;
   album: string;
+  albumId?: string;
+  albumArtworkTrackIds?: string[];
   duration: string;
   seconds: number;
   year: number;
@@ -32,6 +37,8 @@ export type Album = {
   trackCount: number;
   description: string;
   artworkTrackId?: string;
+  artworkTrackIds?: string[];
+  artworkUrl?: string | null;
   trackIds?: string[];
 };
 
@@ -42,6 +49,7 @@ export type Artist = {
   listeners: string;
   caption: string;
   artworkTrackId?: string;
+  artworkUrl?: string | null;
   trackIds?: string[];
 };
 
@@ -51,6 +59,7 @@ export type Playlist = {
   subtitle: string;
   hue: number;
   count: number;
+  systemView?: "favorites";
 };
 
 const artistNames = [
@@ -111,6 +120,14 @@ const trackNames = [
 ];
 
 const genres = ["另类流行", "City Pop", "独立摇滚", "氛围音乐", "电子", "民谣"];
+const compoundArtistFixture = "*菜乃/ろん/こばと/F9/nayuta/のぞむ/nameless";
+
+function demoArtistForTrack(index: number): string {
+  if (index === 120) return compoundArtistFixture;
+  if (index === 121) return "40mP";
+  if (index === 122) return "40mP/GUMI";
+  return artistNames[(index * 7 + 1) % artistNames.length];
+}
 
 export const albums: Album[] = Array.from({ length: 24 }, (_, index) => ({
   id: `album-${index}`,
@@ -135,7 +152,7 @@ export const tracks: Track[] = Array.from({ length: 5000 }, (_, index) => {
   return {
     id: `track-${index}`,
     title: `${trackNames[index % trackNames.length]}${index >= trackNames.length ? ` ${Math.floor(index / trackNames.length) + 1}` : ""}`,
-    artist: artistNames[(index * 7 + 1) % artistNames.length],
+    artist: demoArtistForTrack(index),
     album: albumNames[(index * 11 + 3) % albumNames.length],
     duration: `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`,
     seconds,

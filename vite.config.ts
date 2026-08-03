@@ -25,8 +25,14 @@ export default defineConfig(async () => ({
         }
       : undefined,
     watch: {
-      // 3. tell Vite to ignore watching `src-tauri`
-      ignored: ["**/src-tauri/**"],
+      // 3. keep generated/native artifacts out of Vite's file watcher
+      ignored: [
+        "**/src-tauri/**",
+        "**/.cache/**",
+        "**/bridge/build*/**",
+        "**/coverage/**",
+        "**/.tmp/**",
+      ],
     },
   },
 }));

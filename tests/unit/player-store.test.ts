@@ -158,6 +158,92 @@ describe("player store selectors", () => {
     }
   });
 
+  it("recovers an incomplete reload snapshot once the persisted queue arrives", () => {
+    const original = playerStore.getState();
+    const queuedTrack: Track = { ...sampleTrack, id: "reloaded-track" };
+    try {
+      playerStore.setState(makeSnapshot({
+        currentTrack: { ...sampleTrack, id: "foobaka:empty" },
+        playing: false,
+        progress: 0.4,
+        queue: [],
+        queueTotal: 31,
+        currentIndex: 7,
+        source: { type: "explicit", trackIds: [queuedTrack.id] },
+      }), true);
+
+      playerActions.replaceQueue(
+        Array.from({ length: 8 }, (_, index) => index === 7
+          ? queuedTrack
+          : { ...sampleTrack, id: `queue-track-${index}` }),
+        { queueTotal: 31, currentIndex: 7 },
+      );
+
+      expect(playerStore.getState().currentTrack.id).toBe("reloaded-track");
+      expect(playerStore.getState().progress).toBe(0.4);
+    } finally {
+      playerStore.setState(original, true);
+    }
+  });
+
+  it("resets stale end progress when a trackless snapshot advances the queue cursor", () => {
+    const original = playerStore.getState();
+    const nextTrack: Track = {
+      ...sampleTrack,
+      id: "next-track",
+      title: "Next title",
+    };
+    try {
+      playerStore.setState(makeSnapshot({
+        currentTrack: sampleTrack,
+        queue: [sampleTrack, nextTrack],
+        queueTotal: 2,
+        currentIndex: 0,
+        progress: 1,
+      }), true);
+
+      playerActions.applySnapshot({
+        playing: false,
+        progress: 1,
+        volume: 0.5,
+        shuffle: false,
+        repeat: "off",
+        currentIndex: 1,
+      });
+
+      expect(playerStore.getState().currentTrack.id).toBe("next-track");
+      expect(playerStore.getState().progress).toBe(0);
+      expect(playerStore.getState().playing).toBe(false);
+    } finally {
+      playerStore.setState(original, true);
+    }
+  });
+
+  it("adjusts volume from the latest value and clamps the result", async () => {
+    const original = playerStore.getState();
+    const write = vi.spyOn(backend, "playerCommand").mockResolvedValue(playbackSnapshot("default"));
+    vi.useFakeTimers();
+    try {
+      playerStore.setState(makeSnapshot({ volume: 0.5 }), true);
+
+      playerActions.adjustVolume(0.02);
+      playerActions.adjustVolume(0.02);
+      expect(playerStore.getState().volume).toBeCloseTo(0.54);
+
+      playerActions.adjustVolume(2);
+      expect(playerStore.getState().volume).toBe(1);
+
+      await vi.runAllTimersAsync();
+      expect(write).toHaveBeenLastCalledWith({ type: "volume", value: 1 });
+    } finally {
+      playerActions.commitVolume();
+      await vi.runAllTimersAsync();
+      vi.useRealTimers();
+      write.mockRestore();
+      playerStore.setState(original, true);
+    }
+  });
+
   it("serializes playback-order writes and rolls the latest failure back to the last confirmed order", async () => {
     const original = playerStore.getState();
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);

@@ -10,8 +10,11 @@ import { useMotionIn } from "../hooks/useMotionIn";
 import { backend } from "../services/backend";
 import { EMPTY_TRACK_ID, playerActions, usePlayerStore } from "../store/playerStore";
 import { useLibraryStore } from "../store/libraryStore";
+import { makeViewKey } from "../lib/viewMemory";
+import { useScrollViewMemory } from "../hooks/useScrollViewMemory";
 
 const ROW_HEIGHT = 58;
+const END_GUTTER_HEIGHT = 64;
 const sortOptions = [
   { value: "title:asc", label: "标题 A–Z" },
   { value: "artist:asc", label: "艺人 A–Z" },
@@ -44,6 +47,8 @@ export function SongsPage() {
   const listRef = useRef<HTMLDivElement>(null);
   useMotionIn(pageRef, "songs");
   const paged = usePagedTracks({ view: "tracks", query: query || undefined, sort });
+  const viewKey = makeViewKey(["songs", query, sort]);
+  useScrollViewMemory({ viewKey, ref: listRef, items: paged.items, itemKey: (track) => track.id });
   const source = { type: "library" as const, view: "tracks", query: query || undefined, sort };
   const virtualizer = useVirtualizer({
     count: paged.items.length + (paged.hasMore ? 1 : 0),
@@ -53,7 +58,7 @@ export function SongsPage() {
   });
   const virtualRows = virtualizer.getVirtualItems();
 
-  const showNotice = useCallback((message: string, durationMs = 2_600) => {
+  const showNotice = useCallback((message: string, durationMs = 2_000) => {
     if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
     setNotice(message);
     noticeTimer.current = durationMs > 0
@@ -135,7 +140,7 @@ export function SongsPage() {
       <div className="song-table-head"><span>#</span><span>标题</span><span>专辑</span><span>年份</span><span>类型</span><span><Icon name="music" size={15} /></span></div>
       <div className="song-list-shell">
         <div className="song-list" data-testid="song-list" ref={listRef}>
-          <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
+          <div style={{ height: virtualizer.getTotalSize() + END_GUTTER_HEIGHT, position: "relative" }}>
             {virtualRows.map((virtualRow) => {
             const track = paged.items[virtualRow.index];
             if (!track) return <div className="virtual-load-row" key="loader" style={{ position: "absolute", transform: `translateY(${virtualRow.start}px)` }}>{paged.error ? <button onClick={paged.reload}>加载失败，重试</button> : "正在载入更多歌曲…"}</div>;
@@ -149,13 +154,14 @@ export function SongsPage() {
                 data-context-type="track"
                 data-favorite={track.liked}
                 data-track-id={track.id}
+                data-view-item-id={track.id}
                 key={track.id}
                 onDoubleClick={() => playerActions.playSource(source, track)}
                 role="row"
                 style={{ position: "absolute", top: 0, left: 0, transform: `translateY(${virtualRow.start}px)` }}
               >
                 <span className="song-row__index">{selected && playing ? <span className="playing-bars"><i /><i /><i /></span> : virtualRow.index + 1}</span>
-                <button className="song-row__title" onClick={() => playerActions.playSource(source, track)}><CoverArt artworkUrl={track.artworkUrl} hue={track.hue} size="tiny" title={track.title} trackId={track.id} /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button>
+                <button className="song-row__title" onClick={() => playerActions.playSource(source, track)}><CoverArt albumId={track.albumId} artworkTrackIds={track.albumArtworkTrackIds} artworkUrl={track.artworkUrl} hue={track.hue} size="tiny" title={track.title} trackId={track.id} /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button>
                 <span>{track.album}</span><span>{track.year || "—"}</span><span>{track.genre}</span>
                 <span className="song-row__duration">
                   <button aria-label={track.liked ? "取消收藏" : "收藏"} className={`icon-button icon-button--quiet ${track.liked ? "is-favorite" : ""}`} onClick={() => void setTrackFavorite(track.id, !track.liked)}><Icon fill={track.liked ? "currentColor" : "none"} name="heart" size={14} /></button>

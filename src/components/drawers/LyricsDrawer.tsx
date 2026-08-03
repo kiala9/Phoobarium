@@ -150,16 +150,20 @@ export function LyricsDrawer() {
   );
 
   if (!open) return null;
+  const closeAndFocusToggle = () => {
+    playerActions.closeLyrics();
+    window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>("[data-testid='lyrics-toggle']")?.focus());
+  };
 
   return (
-    <aside className="drawer lyrics-drawer" data-testid="lyrics-drawer">
+    <aside aria-labelledby="lyrics-drawer-title" className="drawer lyrics-drawer" data-testid="lyrics-drawer" id="lyrics-drawer">
       <div className="drawer__header lyrics-drawer__header">
         <div>
           <span className="eyebrow">正在播放</span>
-          <h2>{track.title}</h2>
+          <h2 id="lyrics-drawer-title">{track.title}</h2>
           <p>{track.artist} · {track.album}</p>
         </div>
-        <button aria-label="关闭歌词" className="icon-button" onClick={playerActions.toggleLyrics}>
+        <button aria-label="关闭歌词" className="icon-button" onClick={closeAndFocusToggle}>
           <Icon name="x" size={18} />
         </button>
       </div>

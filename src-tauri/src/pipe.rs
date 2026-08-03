@@ -497,7 +497,9 @@ mod windows {
                 "ignored backend library event; Foobaka owns the media library"
             ),
             "artwork.ready" => {
-                let _ = app.emit("artwork-ready", data);
+                // No frontend listener consumes this event; forwarding it only
+                // serializes cover metadata into the WebView for nothing.
+                tracing::trace!(sequence, "ignored bridge artwork.ready event");
             }
             "audio.settingsChanged" => {
                 let _ = app.emit("audio-settings", data);

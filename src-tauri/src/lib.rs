@@ -2,6 +2,9 @@ mod artwork;
 mod backend;
 mod commands;
 mod db;
+// #region agent log
+mod debuglog;
+// #endregion
 mod error;
 mod foobar;
 mod lyrics;
@@ -17,17 +20,43 @@ mod state;
 mod window_chrome;
 
 use state::AppState;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager,
+    Emitter, Manager,
 };
+
+const TRAY_ICON_ID: &str = "main-tray";
+/// Tracks whether the main webview is on the sleeping-tab path (controller
+/// hidden + renderer suspended), so window events only toggle on transitions.
+static MAIN_WEBVIEW_SUSPENDED: AtomicBool = AtomicBool::new(false);
+/// Matches `CRITICAL_WEBVIEW_MB` in src/services/memoryGovernor.ts: past this
+/// total WebView2 working set, the monitor reclaims even while the window is
+/// visible, so list scrolling cannot outrun the reclaim loop.
+const CRITICAL_WEBVIEW_MB: f64 = 320.0;
+
+#[derive(Clone, serde::Serialize)]
+struct MemoryUsage {
+    webview_mb: f64,
+    host_mb: f64,
+    backend_mb: f64,
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if let Err(error) = state::initialize_process_logging() {
         eprintln!("Foobaka logging initialization failed: {error}");
     }
+    // Hard-cap WebView2's appetite before the loader reads its environment:
+    // a single renderer process, a fixed GPU memory budget so the compositor
+    // cache cannot balloon, no site isolation (this is a single-origin app),
+    // and no HTTP disk cache (artwork is served no-store from our own cache).
+    // FOOBAKA_WEBVIEW_ARGS overrides the set for live bisection/profiling.
+    let webview_args = std::env::var("FOOBAKA_WEBVIEW_ARGS").unwrap_or_else(|_| {
+        "--renderer-process-limit=1 --force-gpu-mem-available-mb=256 --disable-site-isolation-trials --disk-cache-size=1".to_string()
+    });
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", webview_args);
     let builder = tauri::Builder::default()
         .register_uri_scheme_protocol("foobaka-art", |_context, request| {
             artwork::protocol_response(&request)
@@ -49,11 +78,41 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_opener::init())
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = window.hide();
+                if let Some(webview_window) =
+                    window.app_handle().get_webview_window(window.label())
+                {
+                    park_main_window(&webview_window);
+                } else {
+                    let _ = window.hide();
+                }
             }
+            tauri::WindowEvent::Resized(_) => {
+                // Minimize and restore both surface here. A minimized window
+                // deserves the same sleep as a tray-parked one; trimming the
+                // working set without suspending just re-faults the pages on
+                // the still-awake renderer, which is why idle hovered high.
+                let webview_window = window.app_handle().get_webview_window(window.label());
+                if window.is_minimized().unwrap_or(false) {
+                    if !MAIN_WEBVIEW_SUSPENDED.swap(true, Ordering::SeqCst) {
+                        if let Some(webview_window) = webview_window {
+                            set_main_webview_sleep(&webview_window, true);
+                        }
+                    }
+                } else if MAIN_WEBVIEW_SUSPENDED.swap(false, Ordering::SeqCst) {
+                    if let Some(webview_window) = webview_window {
+                        set_main_webview_sleep(&webview_window, false);
+                    }
+                }
+            }
+            tauri::WindowEvent::ThemeChanged(theme) => {
+                if let Err(error) = apply_icon_theme(window.app_handle(), *theme) {
+                    tracing::warn!(%error, ?theme, "application icons could not follow the system theme");
+                }
+            }
+            _ => {}
         })
         .setup(|app| {
             let state = AppState::initialize(app.handle())?;
@@ -73,13 +132,27 @@ pub fn run() {
             }
             if let Err(error) = state.scanner.refresh_watchers() {
                 tracing::warn!(%error, "media folder monitoring could not be initialized");
+                // #region agent log
+                debuglog::log(
+                    "H-B",
+                    "lib.rs:setup",
+                    "refresh_watchers FAILED at startup",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                // #endregion
             }
             scanner::schedule_reconcile(state.scanner.clone());
             app.manage(state);
-            setup_tray(app)?;
+            let theme = app
+                .get_webview_window("main")
+                .and_then(|window| window.theme().ok())
+                .unwrap_or(tauri::Theme::Dark);
+            setup_tray(app, theme)?;
+            apply_icon_theme(app.handle(), theme)?;
             if let Some(window) = app.get_webview_window("main") {
                 window_chrome::install(&window)?;
             }
+            spawn_memory_monitor(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -101,6 +174,7 @@ pub fn run() {
             commands::hide_native_ui,
             commands::install_bridge_component,
             commands::player_command,
+            commands::player_get_state,
             commands::list_library,
             commands::library_get_summary,
             commands::library_list_tracks,
@@ -109,6 +183,10 @@ pub fn run() {
             commands::library_list_artists,
             commands::library_locate_track,
             commands::library_set_favorite,
+            commands::playback_record_progress,
+            commands::playback_list_resume,
+            commands::playback_clear_resume,
+            commands::playback_list_top_artists,
             commands::search_library,
             commands::list_playlists,
             commands::playlist_get_items,
@@ -151,13 +229,13 @@ pub fn run() {
     });
 }
 
-fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+fn setup_tray(app: &tauri::App, theme: tauri::Theme) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show Foobaka Next", true, None::<&str>)?;
     let hide = MenuItem::with_id(app, "hide", "Hide Foobaka Next", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &hide, &quit])?;
-    let builder = TrayIconBuilder::new()
-        .icon(tauri::include_image!("./icons/tray-icon-28.png"))
+    let builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
+        .icon(tray_icon_for_theme(theme))
         .tooltip("Foobaka Next")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -165,7 +243,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "show" => reveal_main_window(app),
             "hide" => {
                 if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
+                    park_main_window(&window);
                 }
             }
             "quit" => app.exit(0),
@@ -185,10 +263,200 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+fn window_icon_for_theme(theme: tauri::Theme) -> tauri::image::Image<'static> {
+    if matches!(theme, tauri::Theme::Light) {
+        tauri::include_image!("./icons/window-icon-light-256.png")
+    } else {
+        tauri::include_image!("./icons/128x128@2x.png")
+    }
+}
+
+fn tray_icon_for_theme(theme: tauri::Theme) -> tauri::image::Image<'static> {
+    if matches!(theme, tauri::Theme::Light) {
+        tauri::include_image!("./icons/tray-icon-light-28.png")
+    } else {
+        tauri::include_image!("./icons/tray-icon-28.png")
+    }
+}
+
+fn apply_icon_theme(app: &tauri::AppHandle, theme: tauri::Theme) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("main") {
+        window.set_icon(window_icon_for_theme(theme))?;
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ICON_ID) {
+        tray.set_icon(Some(tray_icon_for_theme(theme)))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_main_webview_sleep(window: &tauri::WebviewWindow, sleep: bool) {
+    let _ = window.with_webview(move |webview| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2TrySuspendCompletedHandler,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows::core::Interface;
+
+        let controller = webview.controller();
+        let Ok(core) = controller.CoreWebView2() else {
+            return;
+        };
+        if sleep {
+            // Hidden first: TrySuspend expects the webview to be invisible.
+            let _ = controller.SetIsVisible(false);
+            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                let _ = core19
+                    .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+            match core.cast::<ICoreWebView2_3>() {
+                Ok(core3) => {
+                    // No completion handler: the best-effort suspend result is
+                    // observable from the next memory sample anyway.
+                    if let Err(error) =
+                        core3.TrySuspend(None::<&ICoreWebView2TrySuspendCompletedHandler>)
+                    {
+                        tracing::warn!(%error, "WebView2 TrySuspend failed; staying on the hidden-page path");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "WebView2 ICoreWebView2_3 unavailable; cannot suspend");
+                }
+            }
+        } else {
+            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                let _ = core3.Resume();
+            }
+            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                let _ = core19
+                    .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+            }
+            let _ = controller.SetIsVisible(true);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn set_main_webview_sleep(_window: &tauri::WebviewWindow, _sleep: bool) {}
+
+fn park_main_window(window: &tauri::WebviewWindow) {
+    // Parking puts the renderer on the sleeping-tab path: the controller goes
+    // invisible (Chromium starts its background-page purge), the memory
+    // target drops to LOW, and the renderer is suspended outright.
+    MAIN_WEBVIEW_SUSPENDED.store(true, Ordering::SeqCst);
+    set_main_webview_sleep(window, true);
+    let _ = window.hide();
+}
+
 fn reveal_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        MAIN_WEBVIEW_SUSPENDED.store(false, Ordering::SeqCst);
+        set_main_webview_sleep(&window, false);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
 }
+
+/// Periodically sums the working set of this app's WebView2 processes (plus
+/// the host process and its direct children, so the managed backend is not a
+/// blind spot) and emits the breakdown to the frontend memory governor.
+/// WebView2 processes share the app's user-data folder, so the command-line
+/// marker isolates them from other apps' WebView2 instances. While the window
+/// is parked the renderer is suspended, so the monitor stays purely native —
+/// no events, no JS — and only pages the working sets out on a 60 s cadence.
+/// While visible, it emits the usage breakdown every pass and reclaims once
+/// usage crosses the governor's critical line, because active scrolling
+/// decodes covers faster than the caches drain.
+fn spawn_memory_monitor(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut system = sysinfo::System::new();
+        let mut last_reclaim =
+            std::time::Instant::now() - std::time::Duration::from_secs(60);
+        loop {
+            system.refresh_processes();
+            let own_pid = sysinfo::Pid::from_u32(std::process::id());
+            let mut total_bytes = 0_u64;
+            let mut host_bytes = 0_u64;
+            let mut backend_bytes = 0_u64;
+            let mut webview_pids = Vec::new();
+            for process in system.processes().values() {
+                let is_webview = process.name().eq_ignore_ascii_case("msedgewebview2.exe")
+                    && process
+                        .cmd()
+                        .iter()
+                        .any(|arg| arg.to_lowercase().contains("foobaka"));
+                if is_webview {
+                    total_bytes += process.memory();
+                    webview_pids.push(process.pid().as_u32());
+                    continue;
+                }
+                if process.pid() == own_pid {
+                    host_bytes += process.memory();
+                } else if process.parent() == Some(own_pid) {
+                    // Managed backend (foobar2000 + bridge) and other direct
+                    // children; WebView2 helpers are already counted above.
+                    backend_bytes += process.memory();
+                }
+            }
+            let usage = MemoryUsage {
+                webview_mb: total_bytes as f64 / (1024.0 * 1024.0),
+                host_mb: host_bytes as f64 / (1024.0 * 1024.0),
+                backend_mb: backend_bytes as f64 / (1024.0 * 1024.0),
+            };
+            if let Some(window) = app.get_webview_window("main") {
+                let parked = !window.is_visible().unwrap_or(true)
+                    || window.is_minimized().unwrap_or(false);
+                if parked {
+                    // Pure-native reclaim only. The renderer is suspended
+                    // while parked; emitting events or evaluating JS would
+                    // wake it and defeat the sleep this loop asked for.
+                    if last_reclaim.elapsed() >= std::time::Duration::from_secs(60) {
+                        trim_webview_working_sets(&webview_pids);
+                        last_reclaim = std::time::Instant::now();
+                    }
+                } else {
+                    let _ = window.emit("memory-usage", &usage);
+                    if usage.webview_mb >= CRITICAL_WEBVIEW_MB
+                        && last_reclaim.elapsed() >= std::time::Duration::from_secs(20)
+                    {
+                        let _ = window
+                            .eval("window.dispatchEvent(new CustomEvent('foobaka:memory-trim'))");
+                        trim_webview_working_sets(&webview_pids);
+                        last_reclaim = std::time::Instant::now();
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    });
+}
+
+/// Forces each WebView2 process to page its working set out to the standby
+/// list. The bytes are not freed, but untouched pages stay paged out, which
+/// is what makes a parked app's memory reading actually fall instead of
+/// idling at its peak forever. Pages the app still needs fault back in on
+/// demand, so this is safe to repeat while the window is parked.
+#[cfg(windows)]
+fn trim_webview_working_sets(pids: &[u32]) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    };
+    for &pid in pids {
+        unsafe {
+            let handle =
+                OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                continue;
+            }
+            K32EmptyWorkingSet(handle);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_webview_working_sets(_pids: &[u32]) {}

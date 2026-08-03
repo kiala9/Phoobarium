@@ -63,4 +63,55 @@ describe("paged browser backend contract", () => {
     expect(spectrum.sampleRate).toBe(48_000);
     expect(spectrum.fftSize).toBe(1024);
   });
+
+  it("indexes multi-artist credits by contributor while preserving raw track search", async () => {
+    const raw = "*菜乃/ろん/こばと/F9/nayuta/のぞむ/nameless";
+    const rawSearch = await backend.libraryListTracks({ query: raw, offset: 0, limit: 10 });
+    const contributorSearch = await backend.libraryListTracks({ query: "ろん", offset: 0, limit: 10 });
+    const artists = await backend.libraryListArtists({ query: "ろん", offset: 0, limit: 10 });
+
+    expect(rawSearch.items.some((track) => track.artist === raw)).toBe(true);
+    expect(contributorSearch.items.some((track) => track.artist === raw)).toBe(true);
+    expect(artists.items.some((artist) => artist.name === "ろん")).toBe(true);
+    expect(artists.items.some((artist) => artist.name === raw)).toBe(false);
+
+    const artist = artists.items.find((item) => item.name === "ろん");
+    expect(artist).toBeDefined();
+    const detail = await backend.libraryListCollectionTracks({ source: { type: "artist", artistId: artist!.id }, offset: 0, limit: 20 });
+    expect(detail.items.some((track) => track.artist === raw)).toBe(true);
+  });
+
+  it("does not create artist cards for leading-artist slash credits", async () => {
+    const artists = await backend.libraryListArtists({ offset: 0, limit: 50 });
+
+    expect(artists.items.some((artist) => artist.name === "40mP")).toBe(true);
+    expect(artists.items.some((artist) => artist.name === "GUMI")).toBe(true);
+    expect(artists.items.some((artist) => artist.name === "40mP/GUMI")).toBe(false);
+
+    const gumi = artists.items.find((artist) => artist.name === "GUMI");
+    expect(gumi).toBeDefined();
+    const detail = await backend.libraryListCollectionTracks({ source: { type: "artist", artistId: gumi!.id }, offset: 0, limit: 20 });
+    expect(detail.items.some((track) => track.artist === "40mP/GUMI")).toBe(true);
+  });
+
+  it("persists resume snapshots separately from listening artist aggregation", async () => {
+    const track = (await backend.libraryListTracks({ offset: 3, limit: 1 })).items[0];
+    await backend.playbackClearResume();
+    await backend.playbackRecordProgress({
+      trackId: track.id,
+      positionMs: 20_000,
+      durationMs: Math.max(track.durationMs, 80_000),
+      listenedMs: 35_000,
+      playedAt: "2026-08-02T10:00:00.000Z",
+    });
+
+    const resume = await backend.playbackListResume(5);
+    expect(resume).toHaveLength(1);
+    expect(resume[0]).toMatchObject({ trackId: track.id, positionMs: 20_000 });
+
+    await backend.playbackClearResume();
+    expect(await backend.playbackListResume(5)).toHaveLength(0);
+    const topArtists = await backend.playbackListTopArtists(4);
+    expect(topArtists.some((artist) => artist.listenedMs > 0)).toBe(true);
+  });
 });

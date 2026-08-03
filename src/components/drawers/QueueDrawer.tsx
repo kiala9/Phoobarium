@@ -24,6 +24,7 @@ export function QueueDrawer() {
   const playing = usePlayerStore((state) => state.playing);
   const [itemsByPosition, setItemsByPosition] = useState<QueueItemsByPosition>(new Map());
   const [total, setTotal] = useState(0);
+  const [rebuildTick, setRebuildTick] = useState(0);
   const [loading, setLoading] = useState(false);
   const [locating, setLocating] = useState(false);
   const [reordering, setReordering] = useState(false);
@@ -63,6 +64,7 @@ export function QueueDrawer() {
       revisionRef.current = page.revision;
       setItemsByPosition(next);
       setTotal(page.total);
+      if (reset || revisionChanged) setRebuildTick((tick) => tick + 1);
 
       const loadedTracks = [...next.values()]
         .sort((left, right) => left.position - right.position)
@@ -84,6 +86,18 @@ export function QueueDrawer() {
     if (!open) return;
     void loadPage(0, true);
   }, [loadPage, open]);
+
+  useEffect(() => {
+    if (open) return;
+    // The drawer component stays mounted while closed. Drop the paged queue
+    // data so a long session does not pin every scrolled-past queue page (and
+    // its mirrored track objects) in memory. Reopening reloads on demand.
+    requestGeneration.current += 1;
+    revisionRef.current = null;
+    itemsRef.current = new Map();
+    setItemsByPosition(new Map());
+    setTotal(0);
+  }, [open]);
 
   useEffect(() => {
     if (!actionError) return;
@@ -126,6 +140,14 @@ export function QueueDrawer() {
     overscan: 8,
   });
   const rows = virtualizer.getVirtualItems();
+
+  useEffect(() => {
+    if (rebuildTick === 0) return;
+    // Row keys embed the queue position, so every rebuild (reload, reorder,
+    // autoplay extension) orphans the previous keys in the virtualizer's
+    // itemSizeCache, which is write-only until measure() is called.
+    virtualizer.measure();
+  }, [rebuildTick, virtualizer]);
 
   useEffect(() => {
     const missing = rows.find((row) => row.index < total && !itemsByPosition.has(row.index));
@@ -278,16 +300,20 @@ export function QueueDrawer() {
       releaseRefreshSuppression();
     }
   };
+  const closeAndFocusToggle = () => {
+    playerActions.closeQueue();
+    window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>("[data-testid='queue-toggle']")?.focus());
+  };
 
   return (
-    <aside className="drawer queue-drawer" data-testid="queue-drawer">
+    <aside aria-labelledby="queue-drawer-title" className="drawer queue-drawer" data-testid="queue-drawer" id="queue-drawer">
       <div className="drawer__header">
         <div>
           <span className="eyebrow">播放队列</span>
-          <h2>接下来播放</h2>
+          <h2 id="queue-drawer-title">接下来播放</h2>
           <p>{total.toLocaleString("zh-CN")} 首</p>
         </div>
-        <button aria-label="关闭待播清单" className="icon-button" onClick={playerActions.toggleQueue}>
+        <button aria-label="关闭待播清单" className="icon-button" onClick={closeAndFocusToggle}>
           <Icon name="x" size={18} />
         </button>
       </div>

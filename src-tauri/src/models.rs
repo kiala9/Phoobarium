@@ -372,6 +372,53 @@ pub struct ArtistPage {
     pub limit: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackProgressRecord {
+    pub track_id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub listened_ms: Option<u64>,
+    #[serde(default)]
+    pub played_at: Option<String>,
+    #[serde(default)]
+    pub completed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackResumeRecord {
+    pub track_id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub updated_at: String,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackResumeItem {
+    pub track_id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub updated_at: String,
+    pub completed: bool,
+    pub track: Track,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopArtistItem {
+    pub artist_id: String,
+    pub name: String,
+    pub listened_ms: u64,
+    pub last_played_at: String,
+    pub track_count: u64,
+    pub album_count: u64,
+    pub artwork_track_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryTrackLocation {
