@@ -1,8 +1,9 @@
 ---
 topic: 首页正在播放区布局
 started: 2026-08-02T00:58:40+08:00
-status: active
-last_entry: ^entry-20260802-03
+status: archived
+superseded_by: discussions/2026-08-02-home-now-playing-layout.md
+last_entry: ^entry-20260802-04
 ---
 
 ^entry-20260802-01 [2026-08-02T00:58:40+08:00] 时长内收并限制长标题占位
@@ -20,3 +21,5 @@ last_entry: ^entry-20260802-03
   ref: ^entry-20260802-02
   context: 对照定稿做最终视觉 QA 后，频谱需要略宽、略密以贴近选定原型，同时保留长标题空间。
   chosen: 元数据列最终最大宽度为 320px，频谱为 64 个对数频段、94px 高；元数据与频谱仍保留 44px 间距，时长 72% 与全宽进度轨约束不变。
+
+^entry-20260802-04 [2026-08-03T22:00:00+08:00] 整合入 discussions/2026-08-02-home-now-playing-layout.md

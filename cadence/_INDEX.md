@@ -13,9 +13,9 @@ _一句话定位 + 目标用户 + 已知硬约束。上限 10 行。_
 ## 话题词典
 _关键词 → 文档 pointer，帮 Claude 快速定位相关文档。新建 discussion 文档时同步更新。_
 
-- 标题栏 / 面包屑 / 首页音频可视化 → `_ACTIVE.md`
+- 标题栏 / 面包屑 / 首页音频可视化 / hero 布局 → `_ACTIVE.md`、`discussions/2026-08-02-home-now-playing-layout.md`
 - 抽屉收起 / 浏览记忆 / 播放统计 / 多艺人归类 / 专辑封面 → `discussions/02-library-ux-reliability/README.md`
-- 内存治理 / WebView2 内存 / 模糊降级 / memoryGovernor → `streaming/2026-08-02-memory-governor.md`
+- 内存治理 / WebView2 内存 / 模糊降级 / memoryGovernor → `discussions/2026-08-02-memory-governor.md`
 
 ## 快速导航
 - 活跃决策 / 待决 / TODO / 最近讨论：`_ACTIVE.md`

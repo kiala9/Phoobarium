@@ -1,8 +1,9 @@
 ---
 topic: WebView2 内存治理与模糊效果预算
 started: 2026-08-02T23:20:00+08:00
-status: active
-last_entry: ^entry-20260802-10
+status: archived
+superseded_by: discussions/2026-08-02-memory-governor.md
+last_entry: ^entry-20260802-11
 ---
 
 ^entry-20260802-01 [2026-08-02T23:20:00+08:00] 内存单调增长的根因链确认
@@ -48,3 +49,5 @@ last_entry: ^entry-20260802-10
 ^entry-20260802-10 [2026-08-03T21:40:00+08:00] 底栏封面与专辑不同步：真实 albumId 未传到播放栏
   context: 用户实测发现：专辑详情页行内封面正常，但底栏"正在播放"封面是生成占位图。根因：生产环境 wire track 无 albumId（db.rs Track 无此列），`toLibraryTrack` 合成 `album-title:*` 键；专辑详情页行用真实 `BackendAlbum.id`（=MIN(track_id)），两套键不共享候选链；播放栏 track 无 `albumArtworkTrackIds`（Rust 从不发送该字段）且封面嵌在同专辑其他曲上 → track-only 链解析为 missing。非本轮内存改动引入，属既有缺陷在专辑上下文播放时显现。
   chosen: `NowPlaying` 在 `source?.type === "album"` 时改用 source 携带的真实 albumId（playerStore 已有该状态）喂给 CoverArt，命中详情页已解析的共享封面条目；其他来源维持合成键（与歌曲页行共享宇宙）。
+
+^entry-20260802-11 [2026-08-03T22:00:00+08:00] 整合入 discussions/2026-08-02-memory-governor.md
