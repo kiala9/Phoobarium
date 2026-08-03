@@ -31,9 +31,10 @@ const TRAY_ICON_ID: &str = "main-tray";
 /// Tracks whether the main webview is on the sleeping-tab path (controller
 /// hidden + renderer suspended), so window events only toggle on transitions.
 static MAIN_WEBVIEW_SUSPENDED: AtomicBool = AtomicBool::new(false);
-/// Matches `CRITICAL_WEBVIEW_MB` in src/services/memoryGovernor.ts: past this
-/// total WebView2 working set, the monitor reclaims even while the window is
-/// visible, so list scrolling cannot outrun the reclaim loop.
+/// Matches the governor's tiers in src/services/memoryGovernor.ts: elevated is
+/// where the visible reclaim cadence starts clamping, critical is where the
+/// frontend also drops its caches.
+const ELEVATED_WEBVIEW_MB: f64 = 250.0;
 const CRITICAL_WEBVIEW_MB: f64 = 320.0;
 
 #[derive(Clone, serde::Serialize)]
@@ -217,6 +218,7 @@ pub fn run() {
             commands::migration_start,
             commands::migration_get_status,
             commands::migration_cancel,
+            memory_reclaim,
         ]);
 
     let app = builder
@@ -418,11 +420,16 @@ fn spawn_memory_monitor(app: tauri::AppHandle) {
                     }
                 } else {
                     let _ = window.emit("memory-usage", &usage);
-                    if usage.webview_mb >= CRITICAL_WEBVIEW_MB
-                        && last_reclaim.elapsed() >= std::time::Duration::from_secs(20)
+                    // Clamp the working set to a sawtooth plateau: past the
+                    // elevated line every pass reclaims, so scrolling growth
+                    // keeps getting pushed back instead of ratcheting up.
+                    if usage.webview_mb >= ELEVATED_WEBVIEW_MB
+                        && last_reclaim.elapsed() >= std::time::Duration::from_secs(10)
                     {
-                        let _ = window
-                            .eval("window.dispatchEvent(new CustomEvent('foobaka:memory-trim'))");
+                        if usage.webview_mb >= CRITICAL_WEBVIEW_MB {
+                            let _ = window
+                                .eval("window.dispatchEvent(new CustomEvent('foobaka:memory-trim'))");
+                        }
                         trim_webview_working_sets(&webview_pids);
                         last_reclaim = std::time::Instant::now();
                     }
@@ -460,3 +467,24 @@ fn trim_webview_working_sets(pids: &[u32]) {
 
 #[cfg(not(windows))]
 fn trim_webview_working_sets(_pids: &[u32]) {}
+
+/// Lets the frontend force a working-set reclaim (e.g. on every page switch)
+/// instead of waiting for the monitor's next pass.
+#[tauri::command]
+async fn memory_reclaim() {
+    let mut system = sysinfo::System::new();
+    system.refresh_processes();
+    let pids: Vec<u32> = system
+        .processes()
+        .values()
+        .filter(|process| {
+            process.name().eq_ignore_ascii_case("msedgewebview2.exe")
+                && process
+                    .cmd()
+                    .iter()
+                    .any(|arg| arg.to_lowercase().contains("foobaka"))
+        })
+        .map(|process| process.pid().as_u32())
+        .collect();
+    trim_webview_working_sets(&pids);
+}

@@ -49,15 +49,12 @@ describe("memory governor", () => {
     window.addEventListener("foobaka:memory-pressure", (event) => {
       pressures.push((event as CustomEvent<{ pressure: string }>).detail.pressure);
     });
-    const releases: string[] = [];
-    window.addEventListener("foobaka:release-artwork", () => releases.push("released"));
 
     governor.start();
     governor.noteWebviewUsage(1_600);
     expect(governor.sampleNow()).toBe("critical");
 
     expect(trimArtwork).toHaveBeenCalledWith(0);
-    expect(releases).toHaveLength(1);
     expect(document.documentElement.dataset.memoryPressure).toBe("critical");
     expect(pressures).toContain("critical");
   });

@@ -70,57 +70,43 @@ export const getArtworkRequestCacheSizes = () => ({
   album: albumArtworkRequests.size,
 });
 
-// Mounted bitmap registry. The memory governor dispatches
-// `foobaka:release-artwork` under critical pressure; every offscreen <img>
-// then detaches its src so WebView2 can release the decoded surface, and the
-// shared IntersectionObserver re-attaches it when the card scrolls back in.
+// Mounted bitmap registry with an always-on viewport window: a cover that
+// scrolls more than WINDOW_MARGIN past the viewport gets its src detached so
+// WebView2 can release the decoded surface immediately, and the shared
+// observer re-attaches it (a cheap re-decode from the short-lived memory
+// cache) when it comes back. Decoded-cover memory stays proportional to the
+// visible window instead of growing with scroll distance; the trade-off is
+// an occasional re-decode when scrolling back, which is cheap for local
+// 128px thumbnails.
+const WINDOW_MARGIN = "300px";
 const liveImages = new Set<HTMLImageElement>();
 const detachedImages = new Map<HTMLImageElement, string>();
 
-const restoreDetachedImage: IntersectionObserverCallback = (entries, observer) => {
+const windowedImage: IntersectionObserverCallback = (entries) => {
   for (const entry of entries) {
-    if (!entry.isIntersecting) continue;
     const image = entry.target as HTMLImageElement;
-    const url = detachedImages.get(image);
-    observer.unobserve(image);
+    if (entry.isIntersecting) {
+      const url = detachedImages.get(image);
+      if (!url) continue;
+      // React may already have re-rendered a fresher src; only restore an
+      // element that is still detached.
+      if (!image.getAttribute("src")) image.src = url;
+      detachedImages.delete(image);
+      continue;
+    }
+    const url = image.currentSrc || image.src;
     if (!url) continue;
-    // React may already have re-rendered a fresher src; only restore an
-    // element that is still detached.
-    if (!image.getAttribute("src")) image.src = url;
-    detachedImages.delete(image);
+    detachedImages.set(image, url);
+    image.removeAttribute("src");
   }
 };
 
-const viewportObserver =
-  typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(restoreDetachedImage);
+const windowObserver =
+  typeof IntersectionObserver === "undefined"
+    ? null
+    : new IntersectionObserver(windowedImage, { rootMargin: WINDOW_MARGIN });
 
 export const getMountedArtworkCount = () => liveImages.size;
-
-if (typeof window !== "undefined") {
-  window.addEventListener("foobaka:release-artwork", () => {
-    // Without an IntersectionObserver there is no way to notice the image
-    // scrolling back in, so keep bitmaps attached in that environment.
-    if (!viewportObserver) return;
-    for (const image of liveImages) {
-      if (!image.isConnected) {
-        liveImages.delete(image);
-        continue;
-      }
-      const url = image.currentSrc || image.src;
-      if (!url) continue;
-      const rect = image.getBoundingClientRect();
-      const offscreen =
-        rect.bottom <= 0 ||
-        rect.top >= window.innerHeight ||
-        rect.right <= 0 ||
-        rect.left >= window.innerWidth;
-      if (!offscreen) continue;
-      detachedImages.set(image, url);
-      image.removeAttribute("src");
-      viewportObserver.observe(image);
-    }
-  });
-}
 
 const rememberAlbumArtwork = (
   albumId: string,
@@ -295,12 +281,15 @@ export function CoverArt({
     const image = imageRef.current;
     if (!image || !resolvedArtwork) return undefined;
     liveImages.add(image);
+    // The hero cover is the home page centerpiece; re-decoding it would
+    // flicker, so it never gets windowed out.
+    if (size !== "hero") windowObserver?.observe(image);
     return () => {
       liveImages.delete(image);
       detachedImages.delete(image);
-      viewportObserver?.unobserve(image);
+      windowObserver?.unobserve(image);
     };
-  }, [resolvedArtwork]);
+  }, [resolvedArtwork, size]);
 
   useEffect(() => {
     if (showMissingCover) {

@@ -2,7 +2,7 @@
 topic: WebView2 内存治理与模糊效果预算
 started: 2026-08-02T23:20:00+08:00
 status: active
-last_entry: ^entry-20260802-06
+last_entry: ^entry-20260802-10
 ---
 
 ^entry-20260802-01 [2026-08-02T23:20:00+08:00] 内存单调增长的根因链确认
@@ -32,3 +32,19 @@ last_entry: ^entry-20260802-06
 ^entry-20260802-06 [2026-08-03T02:05:00+08:00] 最小化未接真休眠是 400 平台期的根因
   context: 用户实测：专辑+艺人两页各完整滚一遍峰值 500+，最小化 idle 十分钟仍 ~400。根因定位：真休眠（SetIsVisible(false)+TrySuspend+LOW）只接了"关闭→托盘"与托盘菜单两条路径；最小化只走每 60s EmptyWorkingSet——渲染进程没 suspend、控制器没隐藏、Chromium 后台 purge 不启动，挤出去的 working set 页被活着的渲染器（governor 2s 采样、频谱 1s 轮询）立刻 fault 回来，形成 400 平台期。
   chosen: `WindowEvent::Resized` 驱动休眠切换：最小化→立即 TrySuspend 全套，恢复→立即 Resume+SetIsVisible(true)；`MAIN_WEBVIEW_SUSPENDED` AtomicBool 保证只在状态跃迁时切换，托盘 park/reveal 路径同步维护该标志。可见态 critical 回收节拍 30s→20s 补偿滚动峰值。
+
+^entry-20260802-07 [2026-08-03T08:20:00+08:00] 浏览缓存改为常开视口窗口（实时 purge）
+  context: 用户提出浏览缓存应该实时 purge：只预留一个窗口、超出即清，并判断"缓存对速度和效率提升比较有限"。此前视口外摘 src 机制只在 critical 压力时触发。
+  chosen: 采纳并落地为常开视口窗口——IntersectionObserver rootMargin 300px，封面出窗即摘 src 释放解码位图，回窗时从 max-age=300 的短期内存缓存重解码挂上；解码封面内存与视口大小成正比而不再随滚动距离增长。hero 封面豁免（防首页闪烁）；governor 移除冗余的 release-artwork 派发（critical 仍清空请求 LRU）。代价：回滚偶发重解码，本地 128px WebP 仅 1-3ms/张可接受。实施前先 commit fffbe68 做还原点（用户要求，改动有破坏性）。
+
+^entry-20260802-08 [2026-08-03T09:30:00+08:00] CDP 归因探针：窗口生效、堆平稳，dev 模式膨胀是主嫌
+  context: 用户质疑增长仍快、无平台期、换页不 purge。用隔离模式起真实应用（真实 5000 首曲库）+ remote-debugging 驱动滚动实测：视口窗口确认生效（滚动后 30 张封面中 12 张出窗被摘 src）；JS 堆全程恒定 9.5MB（无 JS 泄漏）；但进程内存滚动约一分钟 WS 697→973 MB、commit 638→1214 MB；共 12 个 WebView2 进程（--renderer-process-limit 只限渲染进程，utility/GPU 不受影响）。
+  chosen: 关键归因——commit 增长主体在原生侧且与 dev 模式强相关（vite 未压缩模块+sourcemap+debug 构建），用户此前全部读数（1700/2185/500+）很可能都是 `tauri dev` 的读数，"初始 200"是已安装发布版的记忆；以 release 构建复测同一探针作判定。同时落地两件：可见态钳制（webview ≥250MB 即每 10s EmptyWorkingSet，critical 再加 governor trim）；换页 purge（新增 `memory_reclaim` Tauri 命令，App.tsx 在 activePage 变化时调用，趁上一页封面刚 unmount 把表面页挤出）。
+
+^entry-20260802-09 [2026-08-03T09:45:00+08:00] 生产构建实证：滚动有顶、驻留 90-100MB，dev 模式是读数幻觉主因
+  context: 探针发现 release exe 仍加载 localhost:1420 的 vite 开发管线。根因：tauri 2.11 的 `custom-protocol` 不在默认 feature 中，其 build.rs 以 `dev = !custom_protocol` 决定产物形态；`tauri build`（NSIS 包）由 CLI 注入该 feature 走嵌入产物，而 `cargo build`/`tauri dev` 全部编译为 dev 模式（vite 未压缩+sourcemap+react-refresh）。用户此前全部读数都是 dev 模式。
+  chosen: 以 `cargo build --release --features tauri/custom-protocol` 出真·生产构建复测（页面 http://tauri.localhost + 压缩产物）。实测对比（同探针同滚动）：dev——12 进程、启动 WS 697/commit 638、滚动峰值 WS 973/commit 1296；生产——6 进程、启动 WS 447/commit 507、滚动全程 WS 445-517 基本平台、commit ≤752 无棘轮；最小化 30s 后（Resized 触发 TrySuspend + 60s native 挤压）webviewWS 330→11.9MB，总量 90-100MB 并维持。驻留 commit 仍 ~572MB（EmptyWorkingSet 不动 commit，为已知边界）。结论：400 上限对安装版在可见态基本成立（450-520 略超，可由 GPU 预算 256→128 再压）；100-200 常态在驻留态已超额达成；dev 模式高读数属工具链固有开销，评价指标应以生产构建为准。
+
+^entry-20260802-10 [2026-08-03T21:40:00+08:00] 底栏封面与专辑不同步：真实 albumId 未传到播放栏
+  context: 用户实测发现：专辑详情页行内封面正常，但底栏"正在播放"封面是生成占位图。根因：生产环境 wire track 无 albumId（db.rs Track 无此列），`toLibraryTrack` 合成 `album-title:*` 键；专辑详情页行用真实 `BackendAlbum.id`（=MIN(track_id)），两套键不共享候选链；播放栏 track 无 `albumArtworkTrackIds`（Rust 从不发送该字段）且封面嵌在同专辑其他曲上 → track-only 链解析为 missing。非本轮内存改动引入，属既有缺陷在专辑上下文播放时显现。
+  chosen: `NowPlaying` 在 `source?.type === "album"` 时改用 source 携带的真实 albumId（playerStore 已有该状态）喂给 CoverArt，命中详情页已解析的共享封面条目；其他来源维持合成键（与歌曲页行共享宇宙）。

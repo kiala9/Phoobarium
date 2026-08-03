@@ -1,5 +1,6 @@
 import "./App.css";
 import { useEffect, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { AnimatePresence, motion } from "motion/react";
 import { LyricsDrawer } from "./components/drawers/LyricsDrawer";
 import { QueueDrawer } from "./components/drawers/QueueDrawer";
@@ -68,6 +69,13 @@ export default function App() {
     memoryGovernor.start();
     return () => memoryGovernor.stop();
   }, []);
+
+  useEffect(() => {
+    // Page switches are the natural reclaim checkpoint: the previous page's
+    // covers just unmounted, so paging their surfaces out costs nothing.
+    if (!isTauriRuntime()) return;
+    void invoke("memory_reclaim");
+  }, [activePage]);
 
   // #region agent log
   useEffect(() => {

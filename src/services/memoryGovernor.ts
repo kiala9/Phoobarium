@@ -99,13 +99,10 @@ export const createMemoryGovernor = (deps: MemoryGovernorDeps = {}): MemoryGover
 
   const runTrimActions = (level: Exclude<MemoryPressure, "normal">) => {
     if (level === "critical") {
+      // Offscreen cover bitmaps are already recycled continuously by the
+      // always-on viewport window in CoverArt, so trimming the request
+      // caches is the only sweep left to do here.
       trimArtwork(0);
-      if (typeof window !== "undefined") {
-        // Mounted CoverArt instances self-check against the viewport and
-        // detach offscreen bitmaps so WebView2 can release the decoded
-        // surfaces instead of waiting for a memory-pressure GC.
-        window.dispatchEvent(new CustomEvent("foobaka:release-artwork"));
-      }
       return;
     }
     trimArtwork(0.5);
