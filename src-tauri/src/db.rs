@@ -3,9 +3,9 @@ use crate::{
     models::{
         AlbumPage, AlbumSummary, ArtistPage, ArtistSummary, LibraryPage, LibraryRoot,
         LibrarySummary, LibraryTrackLocation, LyricsPayload, MigrationLifecycle, MigrationStatus,
-        PlaybackProgressRecord, PlaybackResumeItem, PlaybackResumeRecord, PlaybackSource,
-        PlaylistItem, PlaylistItemsPage, PlaylistSummary, QueueItem, QueuePage, QueuePayload,
-        TopArtistItem, Track,
+        PlaybackLastSession, PlaybackProgressRecord, PlaybackResumeItem, PlaybackResumeRecord,
+        PlaybackSource, PlaylistItem, PlaylistItemsPage, PlaylistSummary, QueueItem, QueuePage,
+        QueuePayload, TopArtistItem, Track,
     },
 };
 use rusqlite::{params, Connection, OptionalExtension, Params, Row};
@@ -231,7 +231,25 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
           position_ms INTEGER NOT NULL,
           duration_ms INTEGER NOT NULL,
           updated_at TEXT NOT NULL,
-          completed INTEGER NOT NULL DEFAULT 0
+          completed INTEGER NOT NULL DEFAULT 0,
+          source_json TEXT
+        );
+
+        -- Deliberately has no foreign key: this is the last renderer/app session
+        -- and must survive a library rescan long enough for startup to decide
+        -- whether the referenced track still exists.
+        CREATE TABLE IF NOT EXISTS playback_last_session (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          track_id TEXT NOT NULL,
+          position_ms INTEGER NOT NULL,
+          duration_ms INTEGER NOT NULL,
+          updated_at TEXT NOT NULL,
+          source_json TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS favorite_activity (
+          track_id TEXT PRIMARY KEY,
+          favorited_at TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS listening_daily (
@@ -276,6 +294,8 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
           ON queue_generation_items(generation_id, track_id);
         CREATE INDEX IF NOT EXISTS idx_playback_resume_updated
           ON playback_resume(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_favorite_activity_recent
+          ON favorite_activity(favorited_at DESC);
         CREATE INDEX IF NOT EXISTS idx_listening_daily_day
           ON listening_daily(local_day, last_played_at DESC);
         "#,
@@ -287,6 +307,47 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
     ensure_track_schema_v2(connection)?;
     ensure_fts_schema_v2(connection)?;
     ensure_queue_schema_v2(connection)?;
+    ensure_playback_context_schema(connection)?;
+    if user_version < 3 {
+        // The application identifier and storage root intentionally survived
+        // the product rename. Rewrite URLs persisted by the previous custom
+        // protocol so the same database and artwork cache remain usable.
+        connection.execute_batch(
+            r#"
+            UPDATE tracks
+            SET artwork_url = replace(
+              replace(artwork_url,
+                'http://foobaka-art.localhost/',
+                'http://phoobarium-art.localhost/'),
+              'foobaka-art://localhost/',
+              'phoobarium-art://localhost/'
+            )
+            WHERE artwork_url LIKE '%foobaka-art%';
+
+            UPDATE snapshot_tracks
+            SET artwork_url = replace(
+              replace(artwork_url,
+                'http://foobaka-art.localhost/',
+                'http://phoobarium-art.localhost/'),
+              'foobaka-art://localhost/',
+              'phoobarium-art://localhost/'
+            )
+            WHERE artwork_url LIKE '%foobaka-art%';
+            "#,
+        )?;
+        connection.pragma_update(None, "user_version", 3)?;
+    }
+    if user_version < 4 {
+        connection.pragma_update(None, "user_version", 4)?;
+    }
+    connection.execute_batch(
+        r#"
+        INSERT INTO favorite_activity(track_id, favorited_at)
+        SELECT id, added_at FROM tracks
+        WHERE favorite = 1
+        ON CONFLICT(track_id) DO NOTHING;
+        "#,
+    )?;
     connection.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS library_roots (
@@ -427,6 +488,22 @@ fn has_column(connection: &Connection, table: &str, column: &str) -> ApiResult<b
         }
     }
     Ok(false)
+}
+
+fn ensure_playback_context_schema(connection: &Connection) -> ApiResult<()> {
+    if !has_column(connection, "playback_resume", "source_json")? {
+        connection.execute(
+            "ALTER TABLE playback_resume ADD COLUMN source_json TEXT",
+            [],
+        )?;
+    }
+    if !has_column(connection, "playback_last_session", "source_json")? {
+        connection.execute(
+            "ALTER TABLE playback_last_session ADD COLUMN source_json TEXT",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn ensure_track_schema_v2(connection: &Connection) -> ApiResult<()> {
@@ -651,7 +728,7 @@ fn seed_queue(transaction: &Transaction<'_>) -> ApiResult<()> {
 fn seed_lyrics(transaction: &Transaction<'_>) -> ApiResult<()> {
     let text = "[00:00.00] Signal Bloom\n[00:08.00] A quiet current under city light\n[00:18.00] We tune the dark until it answers\n[00:28.00] Follow the signal home";
     transaction.execute(
-        "INSERT INTO lyrics(track_id, text, source, synced) VALUES (?1, ?2, 'Foobaka demo', 1)",
+        "INSERT INTO lyrics(track_id, text, source, synced) VALUES (?1, ?2, 'Phoobarium demo', 1)",
         params![stable_track_id(DEMO_TRACKS[0].3), text],
     )?;
     Ok(())
@@ -939,6 +1016,44 @@ pub fn summary(connection: &Connection) -> ApiResult<LibrarySummary> {
                     favorite_count: row.get(4)?,
                     playlist_item_count: row.get(5)?,
                     playlist_duration_ms: row.get(6)?,
+                    favorite_artwork_url: connection
+                        .query_row(
+                            r#"
+                        SELECT t.artwork_url
+                        FROM tracks t
+                        LEFT JOIN favorite_activity fa ON fa.track_id = t.id
+                        WHERE t.favorite = 1 AND t.artwork_url IS NOT NULL
+                        ORDER BY COALESCE(fa.favorited_at, t.added_at) DESC, t.id
+                        LIMIT 1
+                        "#,
+                            [],
+                            |artwork| artwork.get(0),
+                        )
+                        .optional()?,
+                    favorite_artwork_track_id: connection
+                        .query_row(
+                            r#"
+                        SELECT t.id
+                        FROM tracks t
+                        LEFT JOIN favorite_activity fa ON fa.track_id = t.id
+                        WHERE t.favorite = 1
+                        ORDER BY COALESCE(fa.favorited_at, t.added_at) DESC, t.id
+                        LIMIT 1
+                        "#,
+                            [],
+                            |track| track.get(0),
+                        )
+                        .optional()?,
+                    favorite_play_count: connection.query_row(
+                        r#"
+                        SELECT COALESCE(SUM(ld.qualifying_plays), 0)
+                        FROM listening_daily ld
+                        JOIN tracks t ON t.id = ld.track_id
+                        WHERE t.favorite = 1
+                        "#,
+                        [],
+                        |plays| plays.get(0),
+                    )?,
                 })
             },
         )
@@ -1453,6 +1568,21 @@ pub fn set_favorite(connection: &Connection, track_id: &str, favorite: bool) -> 
     if changed == 0 {
         return Err(ApiError::not_found(format!("unknown track: {track_id}")));
     }
+    if favorite {
+        connection.execute(
+            r#"
+            INSERT INTO favorite_activity(track_id, favorited_at)
+            VALUES (?1, ?2)
+            ON CONFLICT(track_id) DO UPDATE SET favorited_at=excluded.favorited_at
+            "#,
+            params![track_id, chrono::Utc::now().to_rfc3339()],
+        )?;
+    } else {
+        connection.execute(
+            "DELETE FROM favorite_activity WHERE track_id=?1",
+            params![track_id],
+        )?;
+    }
     get_track(connection, track_id)?
         .ok_or_else(|| ApiError::not_found(format!("unknown track: {track_id}")))
 }
@@ -1690,12 +1820,51 @@ pub fn artwork_candidate_locations(
     Ok(candidates)
 }
 
+/// Return stable sibling ids that can reuse an already-generated on-disk
+/// thumbnail for this album. The artwork service only probes the filesystem;
+/// it does not decode, copy, or retain another bitmap.
+pub fn artwork_album_sibling_ids(
+    connection: &Connection,
+    track_id: &str,
+) -> ApiResult<Vec<String>> {
+    let album = connection
+        .query_row(
+            "SELECT album FROM tracks WHERE id = ?1",
+            params![track_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(album) = album else {
+        return Ok(Vec::new());
+    };
+    collect_string_column(
+        connection,
+        r#"
+        SELECT id FROM tracks
+        WHERE album = ?1 AND id <> ?2
+        ORDER BY CASE WHEN artwork_url IS NOT NULL AND artwork_url <> '' THEN 0 ELSE 1 END,
+                 COALESCE(disc_number, 0), COALESCE(track_number, 0), title COLLATE NOCASE
+        LIMIT 64
+        "#,
+        params![album, track_id],
+    )
+}
+
 pub fn playlists(connection: &Connection) -> ApiResult<Vec<PlaylistSummary>> {
     let mut statement = connection.prepare(
         r#"
         SELECT
           p.id, p.name, p.description, COUNT(pt.track_id),
-          COALESCE(SUM(t.duration_ms), 0), p.updated_at
+          COALESCE(SUM(t.duration_ms), 0),
+          (
+            SELECT COALESCE(SUM(ld.qualifying_plays), 0)
+            FROM listening_daily ld
+            WHERE EXISTS (
+              SELECT 1 FROM playlist_tracks unique_pt
+              WHERE unique_pt.playlist_id = p.id AND unique_pt.track_id = ld.track_id
+            )
+          ),
+          p.updated_at
         FROM playlists p
         LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
         LEFT JOIN tracks t ON t.id = pt.track_id
@@ -1705,18 +1874,26 @@ pub fn playlists(connection: &Connection) -> ApiResult<Vec<PlaylistSummary>> {
     )?;
     let rows = statement.query_map([], |row| {
         let id: String = row.get(0)?;
-        let artwork_urls = playlist_artworks(connection, &id).unwrap_or_default();
         Ok(PlaylistSummary {
             id,
             name: row.get(1)?,
             description: row.get(2)?,
             track_count: row.get(3)?,
             duration_ms: row.get(4)?,
-            artwork_urls,
-            updated_at: row.get(5)?,
+            artwork_urls: Vec::new(),
+            play_count: row.get(5)?,
+            updated_at: row.get(6)?,
         })
     })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    let mut summaries = rows.collect::<Result<Vec<_>, _>>()?;
+    let artwork_by_playlist = playlist_artworks_batch(connection)?;
+    for summary in &mut summaries {
+        summary.artwork_urls = artwork_by_playlist
+            .get(&summary.id)
+            .cloned()
+            .unwrap_or_default();
+    }
+    Ok(summaries)
 }
 
 pub fn playlist_items(
@@ -1873,7 +2050,16 @@ fn playlist_summary(connection: &Connection, playlist_id: &str) -> ApiResult<Pla
         .query_row(
             r#"
             SELECT p.id, p.name, p.description, COUNT(pt.track_id),
-                   COALESCE(SUM(t.duration_ms), 0), p.updated_at
+                   COALESCE(SUM(t.duration_ms), 0),
+                   (
+                     SELECT COALESCE(SUM(ld.qualifying_plays), 0)
+                     FROM listening_daily ld
+                     WHERE EXISTS (
+                       SELECT 1 FROM playlist_tracks unique_pt
+                       WHERE unique_pt.playlist_id = p.id AND unique_pt.track_id = ld.track_id
+                     )
+                   ),
+                   p.updated_at
             FROM playlists p
             LEFT JOIN playlist_tracks pt ON pt.playlist_id=p.id
             LEFT JOIN tracks t ON t.id=pt.track_id
@@ -1888,7 +2074,8 @@ fn playlist_summary(connection: &Connection, playlist_id: &str) -> ApiResult<Pla
                     track_count: row.get(3)?,
                     duration_ms: row.get(4)?,
                     artwork_urls: Vec::new(),
-                    updated_at: row.get(5)?,
+                    play_count: row.get(5)?,
+                    updated_at: row.get(6)?,
                 })
             },
         )
@@ -1942,6 +2129,31 @@ fn playlist_artworks(connection: &Connection, playlist_id: &str) -> ApiResult<Ve
     )?;
     let rows = statement.query_map(params![playlist_id], |row| row.get(0))?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+fn playlist_artworks_batch(connection: &Connection) -> ApiResult<HashMap<String, Vec<String>>> {
+    let mut statement = connection.prepare(
+        r#"
+        SELECT pt.playlist_id, t.artwork_url
+        FROM playlist_tracks pt
+        JOIN tracks t ON t.id = pt.track_id
+        WHERE t.artwork_url IS NOT NULL
+        GROUP BY pt.playlist_id, pt.position, t.artwork_url
+        ORDER BY pt.playlist_id, pt.position
+        "#,
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut result: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (playlist_id, artwork_url) = row?;
+        let urls = result.entry(playlist_id).or_default();
+        if urls.len() < 4 && !urls.iter().any(|value| value == &artwork_url) {
+            urls.push(artwork_url);
+        }
+    }
+    Ok(result)
 }
 
 pub fn queue(connection: &Connection) -> ApiResult<QueuePayload> {
@@ -3285,6 +3497,119 @@ fn local_day_from_timestamp(value: &str) -> String {
     value.chars().take(10).collect()
 }
 
+const PLAYBACK_RESUME_SUPPRESSED_KEY: &str = "playback_resume_suppressed";
+
+fn canonical_playback_source(
+    connection: &Connection,
+    track_id: &str,
+    candidate: Option<PlaybackSource>,
+) -> ApiResult<PlaybackSource> {
+    let queue_track_ids = queue_track_ids(connection)?;
+    if let Some(source) = candidate {
+        if let Ok(source_track_ids) = resolve_playback_source(connection, &source) {
+            let contains_track = source_track_ids.iter().any(|id| id == track_id);
+            // A named source remains useful only while it still describes the
+            // managed queue. Queue edits and radio-tail refreshes deliberately
+            // become an explicit snapshot so a later resume cannot ask the
+            // backend to start a track absent from the saved source.
+            if contains_track && (queue_track_ids.is_empty() || source_track_ids == queue_track_ids)
+            {
+                return Ok(source);
+            }
+        }
+    }
+    if queue_track_ids.iter().any(|id| id == track_id) {
+        return Ok(PlaybackSource::Explicit {
+            track_ids: queue_track_ids,
+        });
+    }
+    Ok(PlaybackSource::Explicit {
+        track_ids: vec![track_id.to_owned()],
+    })
+}
+
+fn write_playback_resume_context(
+    connection: &Connection,
+    track_id: &str,
+    position_ms: u64,
+    duration_ms: u64,
+    source: Option<PlaybackSource>,
+) -> ApiResult<PlaybackResumeRecord> {
+    let track = get_track(connection, track_id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown track: {track_id}")))?;
+    let duration_ms = if duration_ms > 0 {
+        duration_ms
+    } else {
+        track.duration_ms
+    };
+    let position_ms = position_ms.min(duration_ms);
+    let updated_at = chrono::Local::now().to_rfc3339();
+    let source = canonical_playback_source(connection, track_id, source)?;
+    let source_json = serde_json::to_string(&source)?;
+    connection.execute("DELETE FROM playback_resume", [])?;
+    connection.execute(
+        r#"
+        INSERT INTO playback_resume(track_id, position_ms, duration_ms, updated_at, completed, source_json)
+        VALUES (?1, ?2, ?3, ?4, 0, ?5)
+        "#,
+        params![
+            track_id,
+            position_ms as i64,
+            duration_ms as i64,
+            updated_at,
+            source_json,
+        ],
+    )?;
+    Ok(PlaybackResumeRecord {
+        track_id: track_id.to_owned(),
+        position_ms,
+        duration_ms,
+        updated_at,
+        completed: false,
+    })
+}
+
+/// Replaces the single resumable playback context after the executable queue
+/// has been rebuilt. Track-level progress writes deliberately do not call this:
+/// advancing inside the same queue must never make the context disappear.
+pub fn replace_playback_resume_context(
+    connection: &Connection,
+    track_id: &str,
+    position_ms: u64,
+    duration_ms: u64,
+    source: Option<PlaybackSource>,
+) -> ApiResult<PlaybackResumeRecord> {
+    connection.execute(
+        "DELETE FROM cache_meta WHERE key=?1",
+        params![PLAYBACK_RESUME_SUPPRESSED_KEY],
+    )?;
+    write_playback_resume_context(connection, track_id, position_ms, duration_ms, source)
+}
+
+/// Updates the context anchor during an orderly application exit. A manual
+/// "clear continue playing" action remains authoritative until a new queue is
+/// explicitly established, while last-session progress continues separately.
+pub fn checkpoint_playback_resume_on_exit(
+    connection: &Connection,
+    track_id: &str,
+    position_ms: u64,
+    duration_ms: u64,
+    source: Option<PlaybackSource>,
+) -> ApiResult<Option<PlaybackResumeRecord>> {
+    let suppressed = connection
+        .query_row(
+            "SELECT 1 FROM cache_meta WHERE key=?1",
+            params![PLAYBACK_RESUME_SUPPRESSED_KEY],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if suppressed {
+        return Ok(None);
+    }
+    write_playback_resume_context(connection, track_id, position_ms, duration_ms, source).map(Some)
+}
+
 pub fn record_playback_progress(
     connection: &Connection,
     record: &PlaybackProgressRecord,
@@ -3311,35 +3636,57 @@ pub fn record_playback_progress(
         updated_at: now.clone(),
         completed,
     };
-    if completed {
-        connection.execute(
-            "DELETE FROM playback_resume WHERE track_id = ?1",
-            params![record.track_id],
-        )?;
+    let previous_source = if record.source.is_none() {
+        connection
+            .query_row(
+                "SELECT source_json FROM playback_last_session WHERE id=1 AND track_id=?1",
+                params![record.track_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .and_then(|value| serde_json::from_str::<PlaybackSource>(&value).ok())
     } else {
-        connection.execute(
-            r#"
-            INSERT INTO playback_resume(track_id, position_ms, duration_ms, updated_at, completed)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(track_id) DO UPDATE SET
-              position_ms=excluded.position_ms,
-              duration_ms=excluded.duration_ms,
-              updated_at=excluded.updated_at,
-              completed=excluded.completed
-            "#,
-            params![
-                record.track_id,
-                position_ms as i64,
-                duration_ms as i64,
-                now,
-                completed
-            ],
-        )?;
-    }
+        None
+    };
+    let source = canonical_playback_source(
+        connection,
+        &record.track_id,
+        record.source.clone().or(previous_source),
+    )?;
+    let source_json = serde_json::to_string(&source)?;
+    connection.execute(
+        r#"
+        INSERT INTO playback_last_session(id, track_id, position_ms, duration_ms, updated_at, source_json)
+        VALUES (1, ?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(id) DO UPDATE SET
+          track_id=excluded.track_id,
+          position_ms=excluded.position_ms,
+          duration_ms=excluded.duration_ms,
+          updated_at=excluded.updated_at,
+          source_json=excluded.source_json
+        "#,
+        params![
+            record.track_id,
+            position_ms as i64,
+            duration_ms as i64,
+            resume.updated_at,
+            source_json,
+        ],
+    )?;
+    // `playback_resume` is a queue-context checkpoint. Updating it here used
+    // to delete the active playlist on every track change, then hide the new
+    // zero-second row behind the resume eligibility threshold. Only
+    // `replace_playback_resume_context` and the orderly-exit checkpoint own it.
     let listened_ms = record.listened_ms.unwrap_or(0);
     if listened_ms > 0 {
         let local_day = local_day_from_timestamp(&resume.updated_at);
-        let qualifying = listened_ms >= qualifying_play_threshold_ms(duration_ms);
+        let qualifying_threshold = qualifying_play_threshold_ms(duration_ms);
+        let qualifying_plays = if qualifying_threshold > 0 {
+            listened_ms / qualifying_threshold
+        } else {
+            0
+        };
         connection.execute(
             r#"
             INSERT INTO listening_daily(
@@ -3347,7 +3694,9 @@ pub fn record_playback_progress(
             ) VALUES (?1, ?2, ?3, ?4, ?5)
             ON CONFLICT(track_id, local_day) DO UPDATE SET
               listened_ms=listening_daily.listened_ms + excluded.listened_ms,
-              qualifying_plays=listening_daily.qualifying_plays + excluded.qualifying_plays,
+              qualifying_plays=listening_daily.qualifying_plays
+                + CAST((listening_daily.listened_ms + excluded.listened_ms) / ?6 AS INTEGER)
+                - CAST(listening_daily.listened_ms / ?6 AS INTEGER),
               last_played_at=CASE
                 WHEN listening_daily.last_played_at > excluded.last_played_at
                 THEN listening_daily.last_played_at ELSE excluded.last_played_at END
@@ -3356,8 +3705,9 @@ pub fn record_playback_progress(
                 record.track_id,
                 local_day,
                 listened_ms as i64,
-                if qualifying { 1_i64 } else { 0_i64 },
-                resume.updated_at
+                qualifying_plays as i64,
+                resume.updated_at,
+                qualifying_threshold.max(1) as i64,
             ],
         )?;
     }
@@ -3368,9 +3718,12 @@ pub fn list_playback_resume(
     connection: &Connection,
     limit: u32,
 ) -> ApiResult<Vec<PlaybackResumeItem>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let sql = format!(
         r#"
-        SELECT r.track_id, r.position_ms, r.duration_ms, r.updated_at, r.completed,
+        SELECT r.track_id, r.position_ms, r.duration_ms, r.updated_at, r.completed, r.source_json,
                {TRACK_COLUMNS_PREFIXED}
         FROM playback_resume r
         JOIN tracks t ON t.id = r.track_id
@@ -3380,32 +3733,124 @@ pub fn list_playback_resume(
         "#
     );
     let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(params![limit as i64], |row| {
+    let rows = statement.query_map(params![1_i64], |row| {
         let position_ms: u64 = row.get(1)?;
         let duration_ms: u64 = row.get(2)?;
         let completed: bool = row.get(4)?;
-        Ok((
-            PlaybackResumeItem {
-                track_id: row.get(0)?,
-                position_ms,
-                duration_ms,
-                updated_at: row.get(3)?,
-                completed,
-                track: track_from_row_offset(row, 5)?,
-            },
-            resume_eligible(position_ms, duration_ms, completed),
-        ))
+        Ok(PlaybackResumeItem {
+            track_id: row.get(0)?,
+            position_ms,
+            duration_ms,
+            updated_at: row.get(3)?,
+            completed,
+            source: row
+                .get::<_, Option<String>>(5)?
+                .and_then(|value| serde_json::from_str(&value).ok()),
+            track: track_from_row_offset(row, 6)?,
+        })
     })?;
-    Ok(rows
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter_map(|(item, eligible)| eligible.then_some(item))
-        .collect())
+    let mut items = rows.collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let last_session = get_last_playback_session(connection)?;
+    for item in &mut items {
+        let source = canonical_playback_source(connection, &item.track_id, item.source.take())?;
+        let source_track_ids = resolve_playback_source(connection, &source).unwrap_or_default();
+        if let Some(last_session) = last_session.as_ref().filter(|session| {
+            source_track_ids
+                .iter()
+                .any(|track_id| track_id == &session.track_id)
+        }) {
+            // The context owns queue identity; the independently persisted last
+            // session owns the live anchor and progress within that queue.
+            item.track_id.clone_from(&last_session.track_id);
+            item.position_ms = last_session.position_ms;
+            item.duration_ms = last_session.duration_ms;
+            item.updated_at.clone_from(&last_session.updated_at);
+            item.completed = false;
+            item.track = last_session.track.clone();
+        }
+        item.source = Some(source);
+    }
+    items.retain(|item| {
+        let contextual = match item.source.as_ref() {
+            Some(PlaybackSource::Explicit { track_ids }) => track_ids.len() > 1,
+            Some(_) => true,
+            None => false,
+        };
+        contextual || resume_eligible(item.position_ms, item.duration_ms, item.completed)
+    });
+    Ok(items)
 }
 
 pub fn clear_playback_resume(connection: &Connection) -> ApiResult<()> {
     connection.execute("DELETE FROM playback_resume", [])?;
+    connection.execute(
+        r#"
+        INSERT INTO cache_meta(key, value) VALUES (?1, '1')
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        "#,
+        params![PLAYBACK_RESUME_SUPPRESSED_KEY],
+    )?;
     Ok(())
+}
+
+pub fn get_last_playback_session(
+    connection: &Connection,
+) -> ApiResult<Option<PlaybackLastSession>> {
+    // The table intentionally has no FK, so a deleted library track is cleaned
+    // here rather than surfacing as a broken startup placeholder.
+    connection.execute(
+        "DELETE FROM playback_last_session WHERE id=1 AND NOT EXISTS (SELECT 1 FROM tracks WHERE tracks.id=playback_last_session.track_id)",
+        [],
+    )?;
+    let sql = format!(
+        r#"
+        SELECT s.track_id, s.position_ms, s.duration_ms, s.updated_at, s.source_json,
+               {TRACK_COLUMNS_PREFIXED}
+        FROM playback_last_session s
+        JOIN tracks t ON t.id = s.track_id
+        WHERE s.id = 1
+        "#
+    );
+    let mut item = connection
+        .query_row(&sql, [], |row| {
+            let stored_position: u64 = row.get(1)?;
+            let stored_duration: u64 = row.get(2)?;
+            let track = track_from_row_offset(row, 5)?;
+            let duration_ms = if stored_duration > 0 {
+                stored_duration
+            } else {
+                track.duration_ms
+            };
+            let position_ms = if duration_ms == 0
+                || duration_ms.saturating_sub(stored_position) <= 15_000
+                || stored_position >= duration_ms.saturating_mul(9) / 10
+            {
+                0
+            } else {
+                stored_position.min(duration_ms)
+            };
+            Ok(PlaybackLastSession {
+                track_id: row.get(0)?,
+                position_ms,
+                duration_ms,
+                updated_at: row.get(3)?,
+                completed: false,
+                source: row
+                    .get::<_, Option<String>>(4)?
+                    .and_then(|value| serde_json::from_str(&value).ok()),
+                track,
+            })
+        })
+        .optional()?;
+    if let Some(item) = &mut item {
+        item.source = Some(canonical_playback_source(
+            connection,
+            &item.track_id,
+            item.source.take(),
+        )?);
+    }
+    Ok(item)
 }
 
 pub fn top_listening_artists(connection: &Connection, limit: u32) -> ApiResult<Vec<TopArtistItem>> {
@@ -3595,6 +4040,34 @@ mod tests {
     }
 
     #[test]
+    fn migration_rewrites_legacy_artwork_protocol_urls() {
+        let connection = database();
+        let track_id = list_tracks(&connection, "tracks", None, 0, 1)
+            .unwrap()
+            .items
+            .remove(0)
+            .id;
+        connection
+            .execute(
+                "UPDATE tracks SET artwork_url='http://foobaka-art.localhost/legacy/256' WHERE id=?1",
+                params![track_id],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 2).unwrap();
+
+        migrate(&connection).unwrap();
+
+        let artwork_url: String = connection
+            .query_row(
+                "SELECT artwork_url FROM tracks WHERE id=?1",
+                params![track_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(artwork_url, "http://phoobarium-art.localhost/legacy/256");
+    }
+
+    #[test]
     fn seeded_database_supports_fts_prefix_search() {
         let connection = database();
         let page = search_tracks(&connection, "signal lum", 0, 20, "search").unwrap();
@@ -3619,6 +4092,7 @@ mod tests {
         assert_eq!(stats.playlist_count, 2);
         assert_eq!(stats.favorite_count, 3);
         assert_eq!(stats.playlist_item_count, 10);
+        assert!(stats.favorite_artwork_track_id.is_some());
         assert!(stats.total_duration_ms > 0);
         assert!(stats.playlist_duration_ms > 0);
     }
@@ -3690,21 +4164,69 @@ mod tests {
     }
 
     #[test]
+    fn playback_context_columns_are_added_to_existing_databases() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE playback_resume (
+                  track_id TEXT PRIMARY KEY,
+                  position_ms INTEGER NOT NULL,
+                  duration_ms INTEGER NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  completed INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE playback_last_session (
+                  id INTEGER PRIMARY KEY CHECK (id = 1),
+                  track_id TEXT NOT NULL,
+                  position_ms INTEGER NOT NULL,
+                  duration_ms INTEGER NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
+                PRAGMA user_version = 3;
+                "#,
+            )
+            .unwrap();
+
+        migrate(&connection).unwrap();
+
+        assert!(has_column(&connection, "playback_resume", "source_json").unwrap());
+        assert!(has_column(&connection, "playback_last_session", "source_json").unwrap());
+        assert_eq!(
+            connection
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+                .unwrap(),
+            4
+        );
+    }
+
+    #[test]
     fn playback_resume_and_listening_artists_are_persisted_separately() {
         let connection = database();
-        let track = list_tracks(&connection, "tracks", None, 0, 1)
-            .unwrap()
-            .items
-            .remove(0);
+        let queue_ids = queue_track_ids(&connection).unwrap();
+        let track = get_track(&connection, &queue_ids[0]).unwrap().unwrap();
+        let duration_ms = track.duration_ms.max(80_000);
+        let playback_source = PlaybackSource::Explicit {
+            track_ids: queue_ids,
+        };
+        replace_playback_resume_context(
+            &connection,
+            &track.id,
+            0,
+            duration_ms,
+            Some(playback_source.clone()),
+        )
+        .unwrap();
         record_playback_progress(
             &connection,
             &PlaybackProgressRecord {
                 track_id: track.id.clone(),
                 position_ms: 20_000,
-                duration_ms: track.duration_ms.max(80_000),
+                duration_ms,
                 listened_ms: Some(35_000),
                 played_at: Some("2026-08-02T10:00:00+08:00".into()),
                 completed: None,
+                source: Some(playback_source.clone()),
             },
         )
         .unwrap();
@@ -3712,6 +4234,40 @@ mod tests {
         let resume = list_playback_resume(&connection, 5).unwrap();
         assert_eq!(resume.len(), 1);
         assert_eq!(resume[0].track_id, track.id);
+        assert_eq!(resume[0].source, Some(playback_source.clone()));
+        let last_session = get_last_playback_session(&connection).unwrap().unwrap();
+        assert_eq!(last_session.track_id, track.id);
+        assert_eq!(last_session.position_ms, 20_000);
+        assert_eq!(last_session.duration_ms, duration_ms);
+        assert_eq!(last_session.source, Some(playback_source.clone()));
+
+        record_playback_progress(
+            &connection,
+            &PlaybackProgressRecord {
+                track_id: track.id.clone(),
+                position_ms: duration_ms.saturating_sub(5_000),
+                duration_ms,
+                listened_ms: Some(1_000),
+                played_at: Some("2026-08-02T10:01:00+08:00".into()),
+                completed: None,
+                source: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            get_last_playback_session(&connection)
+                .unwrap()
+                .unwrap()
+                .position_ms,
+            0
+        );
+        assert_eq!(
+            get_last_playback_session(&connection)
+                .unwrap()
+                .unwrap()
+                .source,
+            Some(playback_source)
+        );
 
         clear_playback_resume(&connection).unwrap();
         assert!(list_playback_resume(&connection, 5).unwrap().is_empty());
@@ -3719,6 +4275,117 @@ mod tests {
             top_listening_artists(&connection, 4).unwrap()[0].name,
             track.artist
         );
+    }
+
+    #[test]
+    fn playback_resume_keeps_one_queue_context_and_repairs_a_stale_source() {
+        let connection = database();
+        let queue_ids = queue_track_ids(&connection).unwrap();
+        let first = get_track(&connection, &queue_ids[0]).unwrap().unwrap();
+        let second = get_track(&connection, &queue_ids[1]).unwrap().unwrap();
+        let queue_source = PlaybackSource::Explicit {
+            track_ids: queue_ids.clone(),
+        };
+        replace_playback_resume_context(
+            &connection,
+            &first.id,
+            0,
+            first.duration_ms.max(80_000),
+            Some(queue_source.clone()),
+        )
+        .unwrap();
+
+        for (track, source, played_at) in [
+            (&first, queue_source.clone(), "2026-08-04T10:00:00+08:00"),
+            (
+                &second,
+                PlaybackSource::Explicit {
+                    track_ids: vec![first.id.clone()],
+                },
+                "2026-08-04T10:01:00+08:00",
+            ),
+        ] {
+            record_playback_progress(
+                &connection,
+                &PlaybackProgressRecord {
+                    track_id: track.id.clone(),
+                    position_ms: 20_000,
+                    duration_ms: track.duration_ms.max(80_000),
+                    listened_ms: None,
+                    played_at: Some(played_at.into()),
+                    completed: Some(false),
+                    source: Some(source),
+                },
+            )
+            .unwrap();
+        }
+
+        let resume = list_playback_resume(&connection, 5).unwrap();
+        assert_eq!(resume.len(), 1);
+        assert_eq!(resume[0].track_id, second.id);
+        assert_eq!(resume[0].source, Some(queue_source.clone()));
+        assert_eq!(
+            get_last_playback_session(&connection)
+                .unwrap()
+                .unwrap()
+                .source,
+            Some(queue_source)
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM playback_resume", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn clearing_resume_survives_progress_and_exit_until_a_new_context_is_built() {
+        let connection = database();
+        let queue_ids = queue_track_ids(&connection).unwrap();
+        let track = get_track(&connection, &queue_ids[0]).unwrap().unwrap();
+        let source = PlaybackSource::Explicit {
+            track_ids: queue_ids,
+        };
+
+        replace_playback_resume_context(
+            &connection,
+            &track.id,
+            0,
+            track.duration_ms,
+            Some(source.clone()),
+        )
+        .unwrap();
+        clear_playback_resume(&connection).unwrap();
+        record_playback_progress(
+            &connection,
+            &PlaybackProgressRecord {
+                track_id: track.id.clone(),
+                position_ms: 20_000,
+                duration_ms: track.duration_ms,
+                listened_ms: None,
+                played_at: Some("2026-08-04T10:00:00+08:00".into()),
+                completed: Some(false),
+                source: Some(source.clone()),
+            },
+        )
+        .unwrap();
+        assert!(checkpoint_playback_resume_on_exit(
+            &connection,
+            &track.id,
+            20_000,
+            track.duration_ms,
+            Some(source.clone()),
+        )
+        .unwrap()
+        .is_none());
+        assert!(list_playback_resume(&connection, 5).unwrap().is_empty());
+
+        replace_playback_resume_context(&connection, &track.id, 0, track.duration_ms, Some(source))
+            .unwrap();
+        assert_eq!(list_playback_resume(&connection, 5).unwrap().len(), 1);
     }
 
     #[test]
@@ -3759,6 +4426,8 @@ mod tests {
         .unwrap();
         assert_eq!(detail.total, 2);
         assert_eq!(detail.items.len(), 2);
+        let sibling_ids = artwork_album_sibling_ids(&connection, &detail.items[0].id).unwrap();
+        assert_eq!(sibling_ids, vec![detail.items[1].id.clone()]);
     }
 
     #[test]
@@ -4242,9 +4911,17 @@ mod tests {
         };
         let tracks = [make_track(0, "Part One"), make_track(1, "Part Two")];
 
-        let imported =
-            commit_root_scan(&mut connection, &generation, &root.id, &tracks, &[], &[], 1, 0)
-                .unwrap();
+        let imported = commit_root_scan(
+            &mut connection,
+            &generation,
+            &root.id,
+            &tracks,
+            &[],
+            &[],
+            1,
+            0,
+        )
+        .unwrap();
 
         assert_eq!(imported, 2);
         assert_eq!(list_library_roots(&connection).unwrap()[0].track_count, 2);

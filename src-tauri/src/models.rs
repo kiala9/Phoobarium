@@ -179,6 +179,9 @@ pub struct LibrarySummary {
     pub favorite_count: u64,
     pub playlist_item_count: u64,
     pub playlist_duration_ms: u64,
+    pub favorite_artwork_url: Option<String>,
+    pub favorite_artwork_track_id: Option<String>,
+    pub favorite_play_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -384,6 +387,8 @@ pub struct PlaybackProgressRecord {
     pub played_at: Option<String>,
     #[serde(default)]
     pub completed: Option<bool>,
+    #[serde(default)]
+    pub source: Option<PlaybackSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,6 +409,19 @@ pub struct PlaybackResumeItem {
     pub duration_ms: u64,
     pub updated_at: String,
     pub completed: bool,
+    pub source: Option<PlaybackSource>,
+    pub track: Track,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackLastSession {
+    pub track_id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub updated_at: String,
+    pub completed: bool,
+    pub source: Option<PlaybackSource>,
     pub track: Track,
 }
 
@@ -437,6 +455,7 @@ pub struct PlaylistSummary {
     pub track_count: u64,
     pub duration_ms: u64,
     pub artwork_urls: Vec<String>,
+    pub play_count: u64,
     pub updated_at: String,
 }
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   backend,
@@ -39,6 +39,8 @@ export function QueueDrawer() {
   const pendingPages = useRef(new Set<string>());
   const suppressNextQueueRefresh = useRef(false);
   const mutationInFlight = useRef(false);
+  const autoLocateKey = useRef<string | null>(null);
+  const autoLocatePendingKey = useRef<string | null>(null);
 
   const loadPage = useCallback(async (requestedOffset = 0, reset = false): Promise<QueuePage | undefined> => {
     const offset = Math.max(0, Math.floor(requestedOffset / PAGE_SIZE) * PAGE_SIZE);
@@ -97,6 +99,8 @@ export function QueueDrawer() {
     itemsRef.current = new Map();
     setItemsByPosition(new Map());
     setTotal(0);
+    autoLocateKey.current = null;
+    autoLocatePendingKey.current = null;
   }, [open]);
 
   useEffect(() => {
@@ -114,8 +118,8 @@ export function QueueDrawer() {
       }
       void loadPage(0, true);
     };
-    window.addEventListener("foobaka:queue-changed", refresh);
-    return () => window.removeEventListener("foobaka:queue-changed", refresh);
+    window.addEventListener("phoobarium:queue-changed", refresh);
+    return () => window.removeEventListener("phoobarium:queue-changed", refresh);
   }, [loadPage, open]);
 
   const indexedCurrent = currentIndex === null
@@ -127,7 +131,7 @@ export function QueueDrawer() {
     ? currentIndex
     : indexedCurrent?.track.id === current.id
       ? currentIndex
-      : loadedCurrentPosition ?? currentIndex;
+      : loadedCurrentPosition ?? null;
 
   const virtualizer = useVirtualizer({
     count: total,
@@ -141,18 +145,60 @@ export function QueueDrawer() {
   });
   const rows = virtualizer.getVirtualItems();
 
-  useEffect(() => {
-    if (rebuildTick === 0) return;
-    // Row keys embed the queue position, so every rebuild (reload, reorder,
-    // autoplay extension) orphans the previous keys in the virtualizer's
-    // itemSizeCache, which is write-only until measure() is called.
+  useLayoutEffect(() => {
+    if (!open) return;
+    // The drawer can be inserted while its flex layout is still settling. A
+    // virtualizer that observes a zero-height list has no range to paint, and
+    // the next scroll event is what normally causes it to recalculate. Measure
+    // before the first paint and once after the next frame so opening the
+    // drawer never depends on a user gesture.
     virtualizer.measure();
-  }, [rebuildTick, virtualizer]);
+    const frame = window.requestAnimationFrame(() => virtualizer.measure());
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, rebuildTick, total, virtualizer]);
 
   useEffect(() => {
     const missing = rows.find((row) => row.index < total && !itemsByPosition.has(row.index));
     if (missing && !loading) void loadPage(missing.index);
   }, [itemsByPosition, loadPage, loading, rows, total]);
+
+  useEffect(() => {
+    if (!open || total === 0 || currentPosition === null || currentPosition < 0 || currentPosition >= total) return;
+    const key = `${current.id}:${currentPosition}`;
+    if (autoLocateKey.current === key || autoLocatePendingKey.current === key) return;
+    autoLocatePendingKey.current = key;
+    let cancelled = false;
+    let firstFrame: number | undefined;
+    let secondFrame: number | undefined;
+
+    const run = async () => {
+      if (!itemsRef.current.has(currentPosition)) await loadPage(currentPosition);
+      const targetItem = itemsRef.current.get(currentPosition);
+      if (cancelled || !targetItem || targetItem.track.id !== current.id) {
+        if (autoLocatePendingKey.current === key) autoLocatePendingKey.current = null;
+        return;
+      }
+      autoLocatePendingKey.current = null;
+      autoLocateKey.current = key;
+      firstFrame = window.requestAnimationFrame(() => {
+        virtualizer.measure();
+        secondFrame = window.requestAnimationFrame(() => {
+          if (!cancelled) virtualizer.scrollToIndex(currentPosition, { align: "center" });
+        });
+      });
+    };
+
+    void run().catch((error) => {
+      if (!cancelled) setActionError(describeBackendError(error));
+      if (autoLocatePendingKey.current === key) autoLocatePendingKey.current = null;
+    });
+    return () => {
+      cancelled = true;
+      if (firstFrame !== undefined) window.cancelAnimationFrame(firstFrame);
+      if (secondFrame !== undefined) window.cancelAnimationFrame(secondFrame);
+      if (autoLocatePendingKey.current === key) autoLocatePendingKey.current = null;
+    };
+  }, [current.id, currentPosition, loadPage, open, total, virtualizer]);
 
   if (!open) return null;
 

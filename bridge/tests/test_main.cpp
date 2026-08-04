@@ -1,9 +1,9 @@
-#include "foo_foobaka_bridge/adapter.hpp"
-#include "foo_foobaka_bridge/bridge_runtime.hpp"
-#include "foo_foobaka_bridge/envelope.hpp"
-#include "foo_foobaka_bridge/protocol.hpp"
-#include "foo_foobaka_bridge/session.hpp"
-#include "foo_foobaka_bridge/transport.hpp"
+#include "foo_phoobarium_bridge/adapter.hpp"
+#include "foo_phoobarium_bridge/bridge_runtime.hpp"
+#include "foo_phoobarium_bridge/envelope.hpp"
+#include "foo_phoobarium_bridge/protocol.hpp"
+#include "foo_phoobarium_bridge/session.hpp"
+#include "foo_phoobarium_bridge/transport.hpp"
 
 #include <array>
 #include <chrono>
@@ -26,18 +26,18 @@
 namespace {
 
 using namespace std::chrono_literals;
-using foobaka::bridge::BridgeRuntime;
-using foobaka::bridge::BridgeRuntimeOptions;
-using foobaka::bridge::ErrorCode;
-using foobaka::bridge::Frame;
-using foobaka::bridge::FrameCodec;
-using foobaka::bridge::FrameKind;
-using foobaka::bridge::IBridgeAdapter;
-using foobaka::bridge::IBridgeHost;
-using foobaka::bridge::ITransport;
-using foobaka::bridge::ProtocolError;
-using foobaka::bridge::RequestEnvelope;
-using foobaka::bridge::StreamDecoder;
+using phoobarium::bridge::BridgeRuntime;
+using phoobarium::bridge::BridgeRuntimeOptions;
+using phoobarium::bridge::ErrorCode;
+using phoobarium::bridge::Frame;
+using phoobarium::bridge::FrameCodec;
+using phoobarium::bridge::FrameKind;
+using phoobarium::bridge::IBridgeAdapter;
+using phoobarium::bridge::IBridgeHost;
+using phoobarium::bridge::ITransport;
+using phoobarium::bridge::ProtocolError;
+using phoobarium::bridge::RequestEnvelope;
+using phoobarium::bridge::StreamDecoder;
 
 int failures = 0;
 
@@ -97,11 +97,11 @@ void test_wire_contract() {
 void test_limits_and_streaming() {
   Frame maximum{
       FrameKind::Binary,
-      std::vector<std::byte>(foobaka::bridge::kMaxPayloadBytes)};
+      std::vector<std::byte>(phoobarium::bridge::kMaxPayloadBytes)};
   const auto packet = FrameCodec::encode(maximum);
   CHECK(packet.size() ==
-        foobaka::bridge::kFrameHeaderBytes +
-            foobaka::bridge::kMaxPayloadBytes);
+        phoobarium::bridge::kFrameHeaderBytes +
+            phoobarium::bridge::kMaxPayloadBytes);
 
   maximum.payload.push_back(std::byte{});
   check_protocol_error(
@@ -137,10 +137,10 @@ void test_envelopes() {
       "player.read", "player.queue.chunked", "player.playback-order",
       "artwork.read"};
   const auto hello =
-      foobaka::bridge::make_hello("0123456789abcdef0123456789abcdef",
+      phoobarium::bridge::make_hello("0123456789abcdef0123456789abcdef",
                                   "unit-test", "backend-unit-test", "0.4.0",
                                   "2.25.10", "x64", capabilities);
-  const auto parsed_hello = foobaka::bridge::parse_handshake(hello);
+  const auto parsed_hello = phoobarium::bridge::parse_handshake(hello);
   CHECK(parsed_hello.protocol == 2);
   CHECK(parsed_hello.client == "unit-test");
   CHECK(parsed_hello.backend_instance_id == "backend-unit-test");
@@ -149,31 +149,31 @@ void test_envelopes() {
   CHECK(parsed_hello.capabilities[1] == "player.queue.chunked");
   CHECK(parsed_hello.capabilities[2] == "player.playback-order");
 
-  const auto request = foobaka::bridge::parse_request(
+  const auto request = phoobarium::bridge::parse_request(
       R"({"v":2,"type":"request","id":"r-1","method":"player.getState","params":{"verbose":true,"fields":["track",{"timing":true}]}})");
   CHECK(request.id == "r-1");
   CHECK(request.method == "player.getState");
   CHECK(request.params_json ==
         R"({"verbose":true,"fields":["track",{"timing":true}]})");
 
-  const auto begin_queue = foobaka::bridge::parse_request(
+  const auto begin_queue = phoobarium::bridge::parse_request(
       R"({"v":2,"type":"request","id":"queue-begin","method":"player.beginQueueReplace","params":{"baseRevision":7,"total":1200}})");
   CHECK(begin_queue.method == "player.beginQueueReplace");
   CHECK(begin_queue.params_json == R"({"baseRevision":7,"total":1200})");
 
-  const auto append_chunk = foobaka::bridge::parse_request(
+  const auto append_chunk = phoobarium::bridge::parse_request(
       R"({"v":2,"type":"request","id":"queue-append","method":"player.appendQueueChunk","params":{"transactionId":"queue-1","paths":["C:\\Music\\one.flac"],"subsongs":[0]}})");
   CHECK(append_chunk.method == "player.appendQueueChunk");
   CHECK(append_chunk.params_json ==
         R"({"transactionId":"queue-1","paths":["C:\\Music\\one.flac"],"subsongs":[0]})");
 
   const auto event =
-      foobaka::bridge::make_event(
+      phoobarium::bridge::make_event(
           42, "player.changed", R"({"state":"play"})");
   CHECK(event.find(R"("seq":42)") != std::string::npos);
   CHECK(event.find(R"("type":"event")") != std::string::npos);
 
-  const auto error = foobaka::bridge::make_error(
+  const auto error = phoobarium::bridge::make_error(
       "r-2", ErrorCode::UnknownMethod, "no such method");
   CHECK(error.find(R"("code":"UNSUPPORTED")") != std::string::npos);
 
@@ -195,18 +195,18 @@ void test_envelopes() {
       ErrorCodeCase{ErrorCode::ShuttingDown, "SHUTTING_DOWN"},
   };
   for (const auto& [code, wire_name] : error_codes) {
-    CHECK(std::string_view(foobaka::bridge::error_code_name(code)) == wire_name);
+    CHECK(std::string_view(phoobarium::bridge::error_code_name(code)) == wire_name);
   }
 
-  CHECK(foobaka::bridge::constant_time_equal("same", "same"));
-  CHECK(!foobaka::bridge::constant_time_equal("same", "different"));
+  CHECK(phoobarium::bridge::constant_time_equal("same", "same"));
+  CHECK(!phoobarium::bridge::constant_time_equal("same", "different"));
 }
 
 class TemporaryDirectory {
  public:
   TemporaryDirectory() {
     path_ = std::filesystem::temp_directory_path() /
-            ("foobaka-bridge-test-" +
+            ("phoobarium-bridge-test-" +
              std::to_string(
                  std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(path_);
@@ -228,7 +228,7 @@ std::filesystem::path write_session_file(
   const auto path = directory / "session.json";
   std::ofstream output(path, std::ios::binary);
   output << R"({"protocolVersion":2,"pipeName":")"
-         << foobaka::bridge::escape_json_string(pipe_name)
+         << phoobarium::bridge::escape_json_string(pipe_name)
          << R"(","token":"0123456789abcdef0123456789abcdef","pid":1234,"appVersion":"0.1.0","backendInstanceId":"backend-unit-test","mode":"managed","createdAt":"2026-07-30T00:00:00Z","expiresAt":"2026-07-30T12:00:00Z"})";
   output.close();
   return path;
@@ -237,11 +237,11 @@ std::filesystem::path write_session_file(
 void test_session_discovery() {
   TemporaryDirectory temporary;
   const auto session_path = write_session_file(
-      temporary.path(), R"(\\.\pipe\foobaka-next-unit-test)");
-  const auto session = foobaka::bridge::discover_session(session_path);
+      temporary.path(), R"(\\.\pipe\phoobarium-next-unit-test)");
+  const auto session = phoobarium::bridge::discover_session(session_path);
   CHECK(session.protocol_version == 2);
   CHECK(session.process_id == 1234);
-  CHECK(session.endpoint == R"(\\.\pipe\foobaka-next-unit-test)");
+  CHECK(session.endpoint == R"(\\.\pipe\phoobarium-next-unit-test)");
   CHECK(session.app_version == "0.1.0");
   CHECK(session.backend_instance_id == "backend-unit-test");
 
@@ -250,7 +250,7 @@ void test_session_discovery() {
       ErrorCode::InvalidEnvelope,
       [&] {
         static_cast<void>(
-            foobaka::bridge::discover_session(session_path));
+            phoobarium::bridge::discover_session(session_path));
       });
 }
 
@@ -259,7 +259,7 @@ class ScriptedTransport final : public ITransport {
   void connect(std::string endpoint, std::stop_token stop) override {
     std::scoped_lock lock(mutex_);
     if (stop.stop_requested()) {
-      throw foobaka::bridge::TransportError("cancelled");
+      throw phoobarium::bridge::TransportError("cancelled");
     }
     endpoint_ = std::move(endpoint);
     connected_ = true;
@@ -363,7 +363,7 @@ class RecordingAdapter final : public IBridgeAdapter {
 void test_runtime_transport_contract() {
   TemporaryDirectory temporary;
   const auto session_path = write_session_file(
-      temporary.path(), R"(\\.\pipe\foobaka-next-runtime-test)");
+      temporary.path(), R"(\\.\pipe\phoobarium-next-runtime-test)");
 
   auto transport = std::make_unique<ScriptedTransport>();
   auto* scripted = transport.get();
@@ -406,9 +406,9 @@ void test_runtime_transport_contract() {
 
 int main() {
 #ifdef _WIN32
-  _putenv_s("FOOBAKA_BACKEND_INSTANCE_ID", "backend-unit-test");
+  _putenv_s("PHOOBARIUM_BACKEND_INSTANCE_ID", "backend-unit-test");
 #else
-  setenv("FOOBAKA_BACKEND_INSTANCE_ID", "backend-unit-test", 1);
+  setenv("PHOOBARIUM_BACKEND_INSTANCE_ID", "backend-unit-test", 1);
 #endif
   test_wire_contract();
   test_limits_and_streaming();
@@ -420,6 +420,6 @@ int main() {
     std::cerr << failures << " test(s) failed\n";
     return 1;
   }
-  std::cout << "All foo_foobaka_bridge standalone tests passed\n";
+  std::cout << "All foo_phoobarium_bridge standalone tests passed\n";
   return 0;
 }

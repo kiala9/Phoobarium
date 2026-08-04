@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 
 inline constexpr std::uint32_t kProtocolVersion = 2;
 inline constexpr std::uint32_t kMaxPayloadBytes = 8U * 1024U * 1024U;
@@ -96,4 +96,4 @@ class StreamDecoder final {
   std::size_t read_offset_{0};
 };
 
-}  // namespace foobaka::bridge
+}  // namespace phoobarium::bridge

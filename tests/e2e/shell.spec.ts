@@ -44,6 +44,23 @@ test.describe("desktop shell smoke", () => {
     await expect(currentQueueRow.locator(".queue-row__number svg")).toBeVisible();
   });
 
+  test("paints the queue on open and follows the current track", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-1440x900", "The compact desktop viewport is needed to observe the automatic scroll.");
+    const queueToggle = page.getByTestId("queue-toggle");
+    await queueToggle.click();
+    const drawer = page.getByTestId("queue-drawer");
+    await expect(drawer.locator(".queue-row--list").first()).toBeVisible();
+
+    const selected = drawer.locator(".queue-row--list[data-queue-position='7']");
+    await expect(selected).toBeVisible();
+    await selected.locator(".queue-row__main").click();
+    await expect(drawer.locator(".queue-row--list[aria-current='true']")).toHaveAttribute("data-queue-position", "7");
+    const currentRow = drawer.locator(".queue-row--list[aria-current='true']");
+    await expect(currentRow).toHaveAttribute("data-queue-position", "7");
+    await expect(currentRow).toBeInViewport();
+    await expect.poll(() => drawer.locator(".queue-virtual-list").evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  });
+
   test("adjusts volume with the mouse wheel while the volume control is hovered", async ({ page }) => {
     const control = page.locator(".volume-control");
     const slider = page.getByRole("slider", { name: "音量" });
@@ -153,6 +170,19 @@ test.describe("desktop shell smoke", () => {
     await expect(page.getByRole("button", { name: "播放艺人" })).toBeVisible();
     await page.getByRole("button", { name: "返回艺人" }).click();
     await expect(page.getByTestId("page-artists")).toBeVisible();
+  });
+
+  test("opens a playlist from its cover without starting playback", async ({ page }) => {
+    const before = await page.locator(".now-playing__meta strong").innerText();
+    await page.getByTestId("nav-playlists").click();
+    const card = page.locator(".playlist-card").first();
+    const playlistName = await card.locator(".media-card__open").innerText();
+
+    await card.getByRole("button", { name: `打开歌单 ${playlistName}` }).click();
+
+    await expect(page.getByTestId("page-playlist-detail")).toBeVisible();
+    await expect(page.getByRole("heading", { name: playlistName })).toBeVisible();
+    await expect(page.locator(".now-playing__meta strong")).toHaveText(before);
   });
 
   test("centers artist names independently from the adjacent action menu", async ({ page }) => {
@@ -397,6 +427,15 @@ test.describe("desktop shell smoke", () => {
   });
 
   test("keeps the home columns bounded and uses honest home section data", async ({ page }) => {
+    // A resume row represents an established playback context, not an
+    // incidental progress heartbeat. Build a real playlist context before
+    // asserting the Home resume section.
+    await page.getByTestId("nav-playlists").click();
+    await page.locator(".playlist-card:not(.is-system-playlist) .media-card__open").first().click();
+    await expect(page.getByTestId("page-playlist-detail")).toBeVisible();
+    await page.locator(".song-row__title").first().click();
+    await page.getByTestId("nav-home").click();
+
     const homeFrame = page.locator(".home-now-playing-frame");
     const albumGrid = page.locator(".editorial-album-grid");
     const rows = page.locator(".continue-row");
@@ -405,7 +444,7 @@ test.describe("desktop shell smoke", () => {
     await expect(albumGrid).toBeVisible();
     await expect(rows.first()).toHaveAttribute("data-selected", "true");
     await expect(page.getByRole("heading", { name: "歌单速览" })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "艺人速览" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "常听艺人" })).toBeVisible();
 
     const geometry = await page.evaluate(() => {
       const frame = document.querySelector<HTMLElement>(".home-now-playing-frame")!.getBoundingClientRect();
@@ -468,7 +507,7 @@ test.describe("desktop shell smoke", () => {
     await expect(page.getByTestId("page-audio")).toBeVisible();
     await expect(page.getByRole("button", { name: "概览" })).toHaveClass(/is-active/);
 
-    await page.evaluate(() => window.dispatchEvent(new Event("foobaka:open-backend-manager")));
+    await page.evaluate(() => window.dispatchEvent(new Event("phoobarium:open-backend-manager")));
     await expect(page.getByTestId("page-library")).toBeVisible();
     await expect(page.getByTestId("library-backend-tab")).toHaveClass(/is-active/);
   });
@@ -519,7 +558,9 @@ test.describe("desktop shell smoke", () => {
   });
 
   test("exposes and executes playlist actions from the sidebar context menu", async ({ page }) => {
-    const playlist = page.locator(".sidebar-playlist").first();
+    // System playlists intentionally have no rename/delete actions. Exercise
+    // the ordinary-playlist menu explicitly now that Favorites is first.
+    const playlist = page.locator('.sidebar-playlist[data-context-type="playlist"]').first();
     const playlistName = (await playlist.innerText()).trim();
     await playlist.click({ button: "right" });
 

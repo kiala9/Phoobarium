@@ -49,6 +49,8 @@ const toLibraryPlaylist = (playlist: PlaylistSummary): Playlist => ({
   subtitle: playlist.description ?? `${playlist.trackCount} 首歌曲`,
   hue: hueFrom(playlist.id),
   count: playlist.trackCount,
+  artworkUrl: playlist.artworkUrls[0] ?? null,
+  playCount: playlist.playCount,
 });
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -90,6 +92,9 @@ export const libraryStore = createStore<LibraryState>(() => ({
     playlistItemCount: 0,
     playlistDurationMs: 0,
     favoriteCount: isTauriRuntime() ? 0 : mockTracks.filter((track) => track.liked).length,
+    favoriteArtworkUrl: null,
+    favoriteArtworkTrackId: null,
+    favoritePlayCount: 0,
   },
   loading: false,
   hydrated: false,
@@ -139,7 +144,7 @@ export const libraryActions = {
       }
       libraryStore.setState({
         tracks: first ? first.items.map(toLibraryTrack) : current.tracks,
-        playlists: [favoritesPlaylist(summary.favoriteCount), ...remotePlaylists.map(toLibraryPlaylist)],
+        playlists: [favoritesPlaylist(summary.favoriteCount, summary.favoriteArtworkUrl, summary.favoriteArtworkTrackId, summary.favoritePlayCount), ...remotePlaylists.map(toLibraryPlaylist)],
         playlistSummaries: remotePlaylists,
         summary,
         loading: false,
@@ -166,14 +171,14 @@ export const libraryActions = {
     ]);
     libraryStore.setState({
       playlistSummaries: remotePlaylists,
-      playlists: [favoritesPlaylist(summary.favoriteCount), ...remotePlaylists.map(toLibraryPlaylist)],
+      playlists: [favoritesPlaylist(summary.favoriteCount, summary.favoriteArtworkUrl, summary.favoriteArtworkTrackId, summary.favoritePlayCount), ...remotePlaylists.map(toLibraryPlaylist)],
       summary,
     });
   },
   applySummary(summary: LibrarySummary) {
     libraryStore.setState((state) => ({
       playlists: state.playlists.map((playlist) => playlist.id === FAVORITES_PLAYLIST_ID
-        ? favoritesPlaylist(summary.favoriteCount)
+        ? favoritesPlaylist(summary.favoriteCount, summary.favoriteArtworkUrl, summary.favoriteArtworkTrackId, summary.favoritePlayCount)
         : playlist),
       summary,
     }));
@@ -183,15 +188,20 @@ export const libraryActions = {
     const previous = state.favoriteOverrides[trackId]
       ?? state.tracks.find((track) => track.id === trackId)?.liked
       ?? knownPrevious;
+    const nextTracks = state.tracks.map((track) => track.id === trackId ? { ...track, liked: favorite } : track);
+    const nextFavoriteArtwork = [...nextTracks].reverse().find((track) => track.liked && track.artworkUrl);
+    const nextFavoriteCount = Math.max(0, state.summary.favoriteCount + (previous === favorite ? 0 : favorite ? 1 : -1));
     libraryStore.setState({
-      tracks: state.tracks.map((track) => track.id === trackId ? { ...track, liked: favorite } : track),
+      tracks: nextTracks,
       favoriteOverrides: { ...state.favoriteOverrides, [trackId]: favorite },
       playlists: state.playlists.map((playlist) => playlist.id === FAVORITES_PLAYLIST_ID
-        ? favoritesPlaylist(Math.max(0, state.summary.favoriteCount + (previous === favorite ? 0 : favorite ? 1 : -1)))
+        ? favoritesPlaylist(nextFavoriteCount, nextFavoriteArtwork?.artworkUrl ?? state.summary.favoriteArtworkUrl, nextFavoriteArtwork?.id ?? state.summary.favoriteArtworkTrackId, state.summary.favoritePlayCount)
         : playlist),
       summary: {
         ...state.summary,
-        favoriteCount: Math.max(0, state.summary.favoriteCount + (previous === favorite ? 0 : favorite ? 1 : -1)),
+        favoriteCount: nextFavoriteCount,
+        favoriteArtworkUrl: nextFavoriteArtwork?.artworkUrl ?? state.summary.favoriteArtworkUrl,
+        favoriteArtworkTrackId: nextFavoriteArtwork?.id ?? state.summary.favoriteArtworkTrackId,
       },
     });
     return backend.librarySetFavorite({ trackId, favorite }).catch((error) => {

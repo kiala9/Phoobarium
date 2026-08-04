@@ -62,4 +62,51 @@ describe("shared album artwork", () => {
     render(<CoverArt hue={10} size="small" title="Trim target" trackId="trim-target" />);
     await waitFor(() => expect(artwork).toHaveBeenCalledTimes(2));
   });
+
+  it("keeps a lightweight album URL hint across idle trims and reuses it at hero size", async () => {
+    const artwork = vi.spyOn(backend, "getArtwork").mockResolvedValue(null);
+    const known = render(
+      <CoverArt
+        albumId="idle-album"
+        artworkUrl="http://artwork.local/sibling-cover/128"
+        hue={10}
+        size="small"
+        title="Known sibling"
+        trackId="sibling-cover"
+      />,
+    );
+    expect(known.container.querySelector<HTMLImageElement>(".cover-art__image")?.src)
+      .toBe("http://artwork.local/sibling-cover/128");
+
+    trimArtworkRequests(0);
+    known.unmount();
+    const restored = render(
+      <CoverArt
+        albumId="idle-album"
+        hue={20}
+        size="hero"
+        title="Missing current track"
+        trackId="track-without-cover"
+      />,
+    );
+
+    await waitFor(() => expect(restored.container.querySelector<HTMLImageElement>(".cover-art__image")?.src)
+      .toBe("http://artwork.local/sibling-cover/512"));
+    expect(artwork).not.toHaveBeenCalled();
+  });
+
+  it("upgrades persisted artwork URLs from the legacy protocol host", () => {
+    const { container } = render(
+      <CoverArt
+        artworkUrl="http://foobaka-art.localhost/legacy-track/256"
+        hue={10}
+        size="small"
+        title="Legacy artwork"
+        trackId="legacy-track"
+      />,
+    );
+
+    expect(container.querySelector<HTMLImageElement>(".cover-art__image")?.src)
+      .toBe("http://phoobarium-art.localhost/legacy-track/128");
+  });
 });

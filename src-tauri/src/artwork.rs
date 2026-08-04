@@ -83,9 +83,28 @@ pub async fn get_or_create(
         }
         return Ok(Some(uri));
     }
-    let candidates = db::artwork_candidate_locations(&database.lock(), track_id)?;
+    let (candidates, sibling_ids) = {
+        let connection = database.lock();
+        (
+            db::artwork_candidate_locations(&connection, track_id)?,
+            db::artwork_album_sibling_ids(&connection, track_id)?,
+        )
+    };
     if candidates.is_empty() {
         return Err(ApiError::not_found(format!("unknown track: {track_id}")));
+    }
+
+    // Album siblings share cover art. Reusing a sibling's immutable thumbnail
+    // URI is strictly a filesystem probe: no image decode, copy, prefetch, or
+    // additional WebView bitmap is created. This also bypasses a stale
+    // per-track `.missing` marker when another song has already resolved the
+    // album cover.
+    if let Some(sibling_id) = sibling_ids
+        .iter()
+        .find(|sibling_id| cache_path(&cache_dir, sibling_id, size).is_file())
+    {
+        clear_missing_marker(&cache_dir, track_id);
+        return Ok(Some(artwork_uri(sibling_id, size)));
     }
 
     if let Some(external) = candidates
@@ -304,9 +323,9 @@ fn artwork_uri(track_id: &str, size: u32) -> String {
         // WebView2 exposes registered custom protocols through an HTTPS-like
         // origin. Returning the native scheme here makes <img> fail silently
         // on Windows even though the cache file was generated successfully.
-        format!("http://foobaka-art.localhost/{track_id}/{size}")
+        format!("http://phoobarium-art.localhost/{track_id}/{size}")
     } else {
-        format!("foobaka-art://localhost/{track_id}/{size}")
+        format!("phoobarium-art://localhost/{track_id}/{size}")
     }
 }
 

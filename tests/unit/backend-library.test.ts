@@ -94,22 +94,39 @@ describe("paged browser backend contract", () => {
     expect(detail.items.some((track) => track.artist === "40mP/GUMI")).toBe(true);
   });
 
-  it("persists resume snapshots separately from listening artist aggregation", async () => {
-    const track = (await backend.libraryListTracks({ offset: 3, limit: 1 })).items[0];
+  it("checkpoints one playback context while progress follows the active track", async () => {
+    const [first, second] = (await backend.libraryListTracks({ offset: 3, limit: 2 })).items;
+    const source = { type: "explicit", trackIds: [first.id, second.id] } as const;
     await backend.playbackClearResume();
+    await backend.playerPlayContext({ source, startTrackId: first.id });
     await backend.playbackRecordProgress({
-      trackId: track.id,
+      trackId: first.id,
       positionMs: 20_000,
-      durationMs: Math.max(track.durationMs, 80_000),
+      durationMs: Math.max(first.durationMs, 80_000),
       listenedMs: 35_000,
       playedAt: "2026-08-02T10:00:00.000Z",
+      source,
+    });
+    await backend.playbackRecordProgress({
+      trackId: second.id,
+      positionMs: 1_000,
+      durationMs: Math.max(second.durationMs, 80_000),
+      playedAt: "2026-08-02T10:01:00.000Z",
+      source,
     });
 
     const resume = await backend.playbackListResume(5);
     expect(resume).toHaveLength(1);
-    expect(resume[0]).toMatchObject({ trackId: track.id, positionMs: 20_000 });
+    expect(resume[0]).toMatchObject({ trackId: second.id, positionMs: 1_000, source });
+    expect(await backend.playbackGetLastSession()).toMatchObject({ trackId: second.id, source });
 
     await backend.playbackClearResume();
+    await backend.playbackRecordProgress({
+      trackId: second.id,
+      positionMs: 12_000,
+      durationMs: Math.max(second.durationMs, 80_000),
+      source,
+    });
     expect(await backend.playbackListResume(5)).toHaveLength(0);
     const topArtists = await backend.playbackListTopArtists(4);
     expect(topArtists.some((artist) => artist.listenedMs > 0)).toBe(true);

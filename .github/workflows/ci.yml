@@ -105,6 +105,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Verify packaged Phoobarium Bridge identity
+        shell: pwsh
+        run: >-
+          ./scripts/verify-bridge-binary.ps1
+          -Path src-tauri/resources/bridge/foo_phoobarium_bridge.dll
+
       - name: Detect bridge build
         id: bridge
         shell: pwsh
@@ -121,14 +127,14 @@ jobs:
         run: >-
           cmake -S bridge -B bridge/out/build/ci
           -A x64
-          -DFOOBAKA_BUILD_TESTS=ON
+          -DPHOOBARIUM_BUILD_TESTS=ON
 
       - name: Build standalone bridge tests
         if: steps.bridge.outputs.present == 'true'
         run: >-
           cmake --build bridge/out/build/ci
           --config Debug
-          --target foobaka_bridge_tests
+          --target phoobarium_bridge_tests
 
       - name: Run standalone bridge tests
         if: steps.bridge.outputs.present == 'true'

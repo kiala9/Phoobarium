@@ -46,7 +46,7 @@ describe("memory governor", () => {
     const { governor, trimArtwork } = makeGovernor();
     active = governor;
     const pressures: string[] = [];
-    window.addEventListener("foobaka:memory-pressure", (event) => {
+    window.addEventListener("phoobarium:memory-pressure", (event) => {
       pressures.push((event as CustomEvent<{ pressure: string }>).detail.pressure);
     });
 
@@ -100,7 +100,7 @@ describe("memory governor", () => {
     const { governor, trimArtwork } = makeGovernor();
     active = governor;
     governor.start();
-    window.dispatchEvent(new Event("foobaka:memory-trim"));
+    window.dispatchEvent(new Event("phoobarium:memory-trim"));
     expect(governor.pressure()).toBe("critical");
     expect(trimArtwork).toHaveBeenCalledWith(0);
   });

@@ -1,7 +1,7 @@
-#include "foo_foobaka_bridge/bridge_runtime.hpp"
+#include "foo_phoobarium_bridge/bridge_runtime.hpp"
 
-#include "foo_foobaka_bridge/envelope.hpp"
-#include "foo_foobaka_bridge/protocol.hpp"
+#include "foo_phoobarium_bridge/envelope.hpp"
+#include "foo_phoobarium_bridge/protocol.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,7 @@
 #include <stdexcept>
 #include <thread>
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 namespace {
 
 void append_u64_le(std::vector<std::byte> &output, std::uint64_t value) {
@@ -317,4 +317,4 @@ std::uint64_t BridgeRuntime::next_sequence() noexcept {
   return sequence_.fetch_add(1) + 1;
 }
 
-} // namespace foobaka::bridge
+} // namespace phoobarium::bridge

@@ -1,7 +1,7 @@
-# Foobaka memory sampler (v2).
+# Phoobarium memory sampler (v2).
 # Records working set AND commit (private bytes) per process group:
 #   webview  - msedgewebview2.exe instances bound to this app's user-data folder
-#   host     - the Foobaka executable itself
+#   host     - the Phoobarium executable itself
 #   backend  - direct child processes of the host (managed foobar2000 + bridge)
 # Commit matters because EmptyWorkingSet only moves the working-set column;
 # a real release shows up in the commit columns too.
@@ -17,12 +17,19 @@ param(
     [string]$Label = "sample"
 )
 
-$marker = "foobaka"
+$marker = "phoobarium"
+# The Cargo package name remains foobaka-next until the explicit rename decision;
+# keep the debug sampler compatible while installed builds use the new marker.
+$legacyMarker = "foobaka-next"
+$hostPattern = '^(phoobarium|foobaka-next)'
 
 function Get-GroupMemory {
     param([int[]]$HostPids)
     $webviews = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($marker) }
+        Where-Object {
+            $_.CommandLine -and
+            ($_.CommandLine.ToLower().Contains($marker) -or $_.CommandLine.ToLower().Contains($legacyMarker))
+        }
     $webviewPids = @($webviews | ForEach-Object { $_.ProcessId })
 
     $group = @{
@@ -71,7 +78,7 @@ if (-not (Test-Path $OutputCsv)) { $header | Out-File -Encoding utf8 $OutputCsv 
 
 for ($i = 0; $i -lt $Samples; $i++) {
     $hostPids = @(Get-Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.ProcessName -match '^foobaka' } |
+        Where-Object { $_.ProcessName -match $hostPattern } |
         ForEach-Object { $_.Id })
     $g = Get-GroupMemory -HostPids $hostPids
     $totalWS = $g.WebviewWS + $g.HostWS + $g.BackendWS

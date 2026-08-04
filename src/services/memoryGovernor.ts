@@ -93,7 +93,7 @@ export const createMemoryGovernor = (deps: MemoryGovernorDeps = {}): MemoryGover
       document.documentElement.dataset.memoryPressure = pressure;
     }
     if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("foobaka:memory-pressure", { detail: { pressure } }));
+      window.dispatchEvent(new CustomEvent("phoobarium:memory-pressure", { detail: { pressure } }));
     }
   };
 
@@ -155,7 +155,7 @@ export const createMemoryGovernor = (deps: MemoryGovernorDeps = {}): MemoryGover
   const onVisibilityChange = () => {
     if (typeof document === "undefined") return;
     if (document.visibilityState === "hidden") {
-      // Closing the window parks Foobaka in the tray (see lib.rs). Reclaim
+      // Closing the window parks Phoobarium in the tray (see lib.rs). Reclaim
       // immediately instead of waiting for the sampler to notice.
       calmStreak = 0;
       setPressure("critical");
@@ -172,7 +172,7 @@ export const createMemoryGovernor = (deps: MemoryGovernorDeps = {}): MemoryGover
       document.addEventListener("visibilitychange", onVisibilityChange);
     }
     if (typeof window !== "undefined") {
-      window.addEventListener("foobaka:memory-trim", onExternalTrim);
+      window.addEventListener("phoobarium:memory-trim", onExternalTrim);
       intervalId = window.setInterval(sampleNow, SAMPLE_INTERVAL_MS);
     }
     if (isTauriRuntime()) {
@@ -193,7 +193,7 @@ export const createMemoryGovernor = (deps: MemoryGovernorDeps = {}): MemoryGover
       document.removeEventListener("visibilitychange", onVisibilityChange);
     }
     if (typeof window !== "undefined") {
-      window.removeEventListener("foobaka:memory-trim", onExternalTrim);
+      window.removeEventListener("phoobarium:memory-trim", onExternalTrim);
       if (intervalId !== undefined) window.clearInterval(intervalId);
     }
     unlistenUsage?.();

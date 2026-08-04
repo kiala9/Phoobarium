@@ -44,12 +44,15 @@ export function PlaylistsPage() {
   const overviewReturnLocation = useRef<PlaylistOverviewReturnLocation | null>(null);
   const inFlight = useRef(new Set<string>());
   const requestGeneration = useRef(0);
+  const itemsLengthRef = useRef(0);
+  const totalRef = useRef(0);
   useMotionIn(pageRef, activePlaylistId ?? "playlists", { duration: 140, easing: "cubic-bezier(.16,1,.3,1)", initialOpacity: .72, translateY: 4, scale: .998 });
   const playlist = playlists.find((item) => item.id === activePlaylistId);
   const isFavoritesPlaylist = activePlaylistId === FAVORITES_PLAYLIST_ID;
   const playlistSummary = summaries.find((item) => item.id === activePlaylistId);
   const viewKey = makeViewKey(["playlist-detail", activePlaylistId]);
-  useScrollViewMemory({ viewKey, ref: listRef, items, itemKey: (item) => item.track.id });
+  itemsLengthRef.current = items.length;
+  totalRef.current = total;
 
   useLayoutEffect(() => {
     if (activePlaylistId || !overviewReturnLocation.current) return;
@@ -82,7 +85,7 @@ export function PlaylistsPage() {
     if (!activePlaylistId) return;
     const playlistId = activePlaylistId;
     const generation = requestGeneration.current;
-    const offset = reset ? 0 : items.length;
+    const offset = reset ? 0 : itemsLengthRef.current;
     const requestKey = `${generation}:${playlistId}:${offset}`;
     if (inFlight.current.has(requestKey)) return;
     inFlight.current.add(requestKey);
@@ -98,18 +101,35 @@ export function PlaylistsPage() {
       if (generation !== requestGeneration.current || playlistId !== playerStore.getState().activePlaylistId) return;
       setItems((current) => reset ? page.items : [...current, ...page.items]);
       setTotal(page.total);
+      itemsLengthRef.current = reset ? page.items.length : itemsLengthRef.current + page.items.length;
+      totalRef.current = page.total;
     } catch (cause) {
       if (generation === requestGeneration.current) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       inFlight.current.delete(requestKey);
       if (generation === requestGeneration.current && inFlight.current.size === 0) setLoading(false);
     }
-  }, [activePlaylistId, isFavoritesPlaylist, items.length]);
+  }, [activePlaylistId, isFavoritesPlaylist]);
+
+  const ensureLoadedThrough = useCallback(async (index: number) => {
+    const target = Math.max(0, Math.floor(index));
+    let attempts = 0;
+    while (itemsLengthRef.current <= target && itemsLengthRef.current < totalRef.current && attempts < 32) {
+      const before = itemsLengthRef.current;
+      await load(false);
+      attempts += 1;
+      if (itemsLengthRef.current === before) break;
+    }
+    return itemsLengthRef.current > target || itemsLengthRef.current >= totalRef.current;
+  }, [load]);
+  useScrollViewMemory({ ensureLoadedThrough, viewKey, ref: listRef, items, itemKey: (item) => item.track.id });
 
   useEffect(() => {
     requestGeneration.current += 1;
     setItems([]);
     setTotal(0);
+    itemsLengthRef.current = 0;
+    totalRef.current = 0;
     setLoading(false);
     inFlight.current.clear();
     if (activePlaylistId) void load(true);
@@ -137,7 +157,7 @@ export function PlaylistsPage() {
       <div className="page page-playlist-detail page-library-browser" data-testid="page-playlist-detail" ref={pageRef}>
         <header className="playlist-detail__header">
           <button className="icon-button icon-button--quiet" aria-label="返回歌单" onClick={() => playerActions.openPlaylist("")}><Icon name="chevron-left" size={18} /></button>
-          <CoverArt hue={playlist.hue} label={playlist.name.slice(0, 4)} size="medium" title={playlist.name} />
+          <CoverArt artworkUrl={playlist.artworkUrl} hue={playlist.hue} label={playlist.name.slice(0, 4)} size="medium" title={playlist.name} trackId={playlist.artworkTrackId ?? undefined} />
           <div><span className="eyebrow">{isFavoritesPlaylist ? "系统歌单" : "歌单"}</span><h1>{playlist.name}</h1><p>{total.toLocaleString("zh-CN")} 首歌曲{!isFavoritesPlaylist && ` · ${formatDuration(playlistSummary?.durationMs ?? 0)}`}</p><div className="playlist-detail__actions"><button className="primary-button" disabled={total === 0} onClick={() => playerActions.playSource(source)}><Icon name="play" size={16} />播放歌单</button>{!isFavoritesPlaylist && <MenuButton ariaLabel={`歌单操作：${playlist.name}`} items={playlistMenuItems(playlist)}><Icon name="more" size={18} /></MenuButton>}</div></div>
         </header>
         <div className="song-table-head"><span>#</span><span>标题</span><span>专辑</span><span>年份</span><span>类型</span><span><Icon name="music" size={15} /></span></div>
@@ -148,7 +168,7 @@ export function PlaylistsPage() {
               if (!item) return <div className="virtual-load-row" key="load" style={{ position: "absolute", transform: `translateY(${row.start}px)` }}>正在载入…</div>;
               const track = toLibraryTrack(item.track);
               const selected = track.id === currentTrack.id;
-              return <div aria-current={selected ? "true" : undefined} className={`song-row ${selected ? "is-selected" : ""}`} data-context-id={track.id} data-context-title={track.title} data-context-type="track" data-favorite={track.liked} data-track-id={track.id} data-view-item-id={track.id} key={`${item.position}-${track.id}`} onDoubleClick={() => playerActions.playSource(source, track)} role="row" style={{ position: "absolute", transform: `translateY(${row.start}px)` }}>
+              return <div aria-current={selected ? "true" : undefined} className={`song-row ${selected ? "is-selected" : ""}`} data-context-id={track.id} data-context-title={track.title} data-context-type="track" data-favorite={track.liked} data-track-id={track.id} data-view-item-id={track.id} data-view-item-index={row.index} key={`${item.position}-${track.id}`} onDoubleClick={() => playerActions.playSource(source, track)} role="row" style={{ position: "absolute", transform: `translateY(${row.start}px)` }}>
                 <span className="song-row__index">{item.position + 1}</span><button className="song-row__title" onClick={() => playerActions.playSource(source, track)}><CoverArt albumId={track.albumId} artworkTrackIds={track.albumArtworkTrackIds} artworkUrl={track.artworkUrl} hue={track.hue} size="tiny" title={track.title} trackId={track.id} /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button><span>{track.album}</span><span>{track.year || "—"}</span><span>{track.genre}</span><span className="song-row__duration">{track.duration}<TrackMoreButton source={source} track={track} />{isFavoritesPlaylist ? <button aria-label="取消收藏" className="icon-button icon-button--quiet is-favorite" onClick={async () => { await setTrackFavorite(track.id, false); requestGeneration.current += 1; inFlight.current.clear(); setItems((current) => current.filter((entry) => entry.track.id !== track.id).map((entry, index) => ({ ...entry, position: index }))); setTotal((current) => Math.max(0, current - 1)); }}><Icon fill="currentColor" name="heart" size={14} /></button> : <button aria-label="从歌单移除" className="icon-button icon-button--quiet" onClick={async () => { await backend.playlistRemoveItems({ playlistId: activePlaylistId, positions: [item.position] }); requestGeneration.current += 1; inFlight.current.clear(); setItems([]); setTotal(0); await load(true); await libraryActions.refreshPlaylists(); }}><Icon name="x" size={14} /></button>}</span>
               </div>;
             })}

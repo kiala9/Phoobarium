@@ -1,7 +1,7 @@
-# Foobaka Next
+# Phoobarium
 
-Foobaka Next is a Windows x64 media player built with Tauri 2 and React.
-Foobaka owns the media library, playlists, queue, search index, artwork cache,
+Phoobarium is a Windows x64 media player built with Tauri 2 and React.
+Phoobarium owns the media library, playlists, queue, search index, artwork cache,
 and lyrics. A private portable foobar2000 process is managed as a hidden
 playback/DSP/output backend; it is not the product UI or the library source of
 truth.
@@ -12,7 +12,7 @@ The private backend lives at:
 %LOCALAPPDATA%\Foobaka\backend\foobar2000
 ```
 
-Foobaka does not bundle foobar2000. With explicit confirmation it downloads the
+Phoobarium does not bundle foobar2000. With explicit confirmation it downloads the
 official, pinned x64 stable installer, verifies its origin, SHA-256,
 Authenticode signature, version, and architecture, then runs it silently into
 the managed directory and enables Portable mode automatically.
@@ -61,7 +61,7 @@ modify the source installation.
 - `docs/` — architecture, protocol, test matrix, legacy baseline, and asset
   notes.
 
-Foobaka closes to the tray. An explicit Quit first requests `/exit`, waits up to
+Phoobarium closes to the tray. An explicit Quit first requests `/exit`, waits up to
 five seconds, and may terminate only the private process it started. The native
 foobar window is hidden in normal use and opened only for backend preferences
 or repair.

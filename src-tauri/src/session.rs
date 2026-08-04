@@ -95,7 +95,7 @@ impl SessionDescriptor {
         let created_at = chrono::Utc::now();
         Self {
             protocol_version: crate::protocol::PROTOCOL_VERSION,
-            pipe_name: format!(r"\\.\pipe\foobaka-next-{pid}-{instance_id}"),
+            pipe_name: format!(r"\\.\pipe\phoobarium-next-{pid}-{instance_id}"),
             token: Uuid::new_v4().simple().to_string(),
             pid,
             app_version: app_version.into(),

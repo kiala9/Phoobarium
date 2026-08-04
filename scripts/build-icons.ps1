@@ -24,7 +24,7 @@ foreach ($svgPath in @($SourceSvg, $LightSourceSvg)) {
 }
 
 $pnpm = (Get-Command pnpm -ErrorAction Stop).Source
-$tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("foobaka-icons-" + [guid]::NewGuid().ToString("N"))
+$tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("phoobarium-icons-" + [guid]::NewGuid().ToString("N"))
 $variantDir = Join-Path $tempRoot "variants"
 $renderDir = Join-Path $tempRoot "rendered"
 New-Item -ItemType Directory -Force -Path $variantDir, $renderDir | Out-Null
@@ -280,7 +280,7 @@ try {
     }
 
     Write-PngIco $icoFrames (Join-Path $iconDir "icon.ico")
-    Write-Host "Foobaka Windows icons rebuilt from $SourceSvg with light alternative $LightSourceSvg"
+    Write-Host "Phoobarium Windows icons rebuilt from $SourceSvg with light alternative $LightSourceSvg"
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {

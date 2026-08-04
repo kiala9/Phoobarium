@@ -2,7 +2,7 @@
 
 The SDK is intentionally not vendored. `scripts/build-bridge-sdk.ps1` uses the
 official 2025-03-07 archive and a Visual Studio x64 Release toolchain. CMake
-builds the SDK support projects and links `foo_foobaka_bridge.dll` against
+builds the SDK support projects and links `foo_phoobarium_bridge.dll` against
 `shared-x64.lib`.
 
 Implemented SDK surface:

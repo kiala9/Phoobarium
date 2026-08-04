@@ -188,7 +188,7 @@ export function AppContextMenu() {
           { id: "remove", label: "从队列移除", icon: "x", danger: true, disabled: isCurrent, separatorBefore: true, onSelect: () => playerActions.removeQueueItem(position, id) },
         ];
       }
-      setMenu(items.length > 0 ? { point: { x: event.clientX, y: event.clientY }, items, label: title || "Foobaka" } : null);
+      setMenu(items.length > 0 ? { point: { x: event.clientX, y: event.clientY }, items, label: title || "Phoobarium" } : null);
     };
     window.addEventListener("contextmenu", onContextMenu);
     return () => window.removeEventListener("contextmenu", onContextMenu);
@@ -196,5 +196,5 @@ export function AppContextMenu() {
 
   const point = menu?.point;
   const items = useMemo(() => menu?.items ?? [], [menu]);
-  return <MenuSurface ariaLabel={menu?.label ?? "Foobaka"} items={items} onClose={() => setMenu(null)} open={Boolean(menu)} point={point} />;
+  return <MenuSurface ariaLabel={menu?.label ?? "Phoobarium"} items={items} onClose={() => setMenu(null)} open={Boolean(menu)} point={point} />;
 }

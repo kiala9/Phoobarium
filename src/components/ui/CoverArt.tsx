@@ -30,6 +30,50 @@ const artworkRequests = new Map<string, ArtworkRequestEntry>();
 const albumArtworkRequests = new Map<string, AlbumArtworkRequestEntry>();
 const TRACK_ARTWORK_CACHE_LIMIT = 192;
 const ALBUM_ARTWORK_CACHE_LIMIT = 96;
+// Keep only the canonical URL string after request-promise caches are trimmed.
+// This lets a known album cover survive an idle/critical reclaim without
+// retaining a decoded bitmap or increasing the existing artwork cache budgets.
+const albumArtworkHints = new Map<string, string>();
+const ALBUM_ARTWORK_HINT_LIMIT = 96;
+
+const normalizePersistedArtworkUrl = (url: string | null | undefined) => {
+  if (!url) return null;
+  // The application identifier intentionally stayed unchanged during the
+  // product rename, so existing libraries can still contain URLs written by
+  // the previous custom-protocol host. Translate them at the rendering
+  // boundary as well as in the native migration so a running dev WebView
+  // recovers immediately through HMR instead of waiting for a Rust restart.
+  return url
+    .replace(/^http:\/\/foobaka-art\.localhost\//i, "http://phoobarium-art.localhost/")
+    .replace(/^foobaka-art:\/\/localhost\//i, "phoobarium-art://localhost/");
+};
+
+const artworkUrlAtSize = (url: string | null | undefined, requestedSize: 128 | 256 | 512) => {
+  const normalized = normalizePersistedArtworkUrl(url);
+  return normalized && /\/(128|256|512)$/.test(normalized)
+    ? normalized.replace(/\/(128|256|512)$/, `/${requestedSize}`)
+    : null;
+};
+
+const rememberAlbumArtworkHint = (albumId: string, artworkUrl: string) => {
+  const normalized = normalizePersistedArtworkUrl(artworkUrl);
+  if (!normalized || !/\/(128|256|512)$/.test(normalized)) return;
+  albumArtworkHints.delete(albumId);
+  albumArtworkHints.set(albumId, normalized);
+  while (albumArtworkHints.size > ALBUM_ARTWORK_HINT_LIMIT) {
+    const oldestKey = albumArtworkHints.keys().next().value as string | undefined;
+    if (!oldestKey) break;
+    albumArtworkHints.delete(oldestKey);
+  }
+};
+
+const getAlbumArtworkHint = (albumId: string, requestedSize: 128 | 256 | 512) => {
+  const hint = albumArtworkHints.get(albumId);
+  if (!hint) return null;
+  albumArtworkHints.delete(albumId);
+  albumArtworkHints.set(albumId, hint);
+  return artworkUrlAtSize(hint, requestedSize);
+};
 
 const cacheArtworkRequest = <T extends ArtworkRequestEntry>(
   cache: Map<string, T>,
@@ -113,6 +157,7 @@ const rememberAlbumArtwork = (
   requestedSize: 128 | 256 | 512,
   artworkUrl: string,
 ) => {
+  rememberAlbumArtworkHint(albumId, artworkUrl);
   const key = `${albumId}:${requestedSize}`;
   const current = albumArtworkRequests.get(key);
   const entry: AlbumArtworkRequestEntry = {
@@ -159,6 +204,22 @@ const requestAlbumArtwork = (albumId: string, candidateTrackIds: string[], reque
   if (entry) {
     nextCandidates.forEach((candidate) => entry?.candidateTrackIds.add(candidate));
   }
+  if (entry?.state === "ready" && entry.expiresAt > Date.now()) {
+    cacheArtworkRequest(albumArtworkRequests, key, entry, ALBUM_ARTWORK_CACHE_LIMIT);
+    return entry.promise;
+  }
+  const hintedArtwork = getAlbumArtworkHint(albumId, requestedSize);
+  if (hintedArtwork) {
+    const hintedEntry: AlbumArtworkRequestEntry = {
+      candidateTrackIds: entry?.candidateTrackIds ?? new Set(nextCandidates),
+      attemptedTrackIds: entry?.attemptedTrackIds ?? new Set(),
+      expiresAt: Number.POSITIVE_INFINITY,
+      promise: Promise.resolve(hintedArtwork),
+      state: "ready",
+    };
+    cacheArtworkRequest(albumArtworkRequests, key, hintedEntry, ALBUM_ARTWORK_CACHE_LIMIT);
+    return hintedEntry.promise;
+  }
   const hasUnattemptedCandidate = entry
     ? [...entry.candidateTrackIds].some((candidate) => !entry?.attemptedTrackIds.has(candidate))
     : nextCandidates.length > 0;
@@ -204,6 +265,7 @@ const requestAlbumArtwork = (albumId: string, candidateTrackIds: string[], reque
         try {
           const url = await requestTrackArtwork(candidate, requestedSize);
           if (url) {
+            rememberAlbumArtworkHint(albumId, url);
             nextEntry.expiresAt = Number.POSITIVE_INFINITY;
             nextEntry.state = "ready";
             return url;
@@ -244,10 +306,7 @@ export function CoverArt({
   // Cover URLs carry their size as the last path segment and every cached
   // cover exists in all three sizes, so rewriting the segment is safe and
   // lets album/artist cards reuse the payload URL without an invoke.
-  const matchingArtwork =
-    artworkUrl && /\/(128|256|512)$/.test(artworkUrl)
-      ? artworkUrl.replace(/\/(128|256|512)$/, `/${requestedSize}`)
-      : null;
+  const matchingArtwork = artworkUrlAtSize(artworkUrl, requestedSize);
   const [resolvedArtwork, setResolvedArtwork] = useState<string | null>(matchingArtwork);
   const [artworkState, setArtworkState] = useState<"loading" | "ready" | "missing">(
     matchingArtwork ? "ready" : trackId ? "loading" : "missing",
@@ -356,7 +415,7 @@ export function CoverArt({
       {(artworkState === "missing" || showMissingCover) && (
         <span aria-hidden="true" className="cover-art__missing" data-testid={showMissingCover ? "no-cover-state" : undefined}>
           <span>{title.trim().slice(0, 2).toLocaleUpperCase() || "—"}</span>
-          <small>FOOBAKA</small>
+          <small>PHOOBARIUM</small>
         </span>
       )}
       {!showMissingCover && artworkState !== "missing" && resolvedArtwork && (

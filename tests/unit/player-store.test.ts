@@ -118,7 +118,7 @@ describe("player store selectors", () => {
         currentIndex: null,
         source: null,
       });
-      expect(playerStore.getState().currentTrack.id).toBe("foobaka:empty");
+      expect(playerStore.getState().currentTrack.id).toBe("phoobarium:empty");
       expect(playerStore.getState().currentIndex).toBeNull();
       expect(playerStore.getState().source).toBeNull();
     } finally {
@@ -158,12 +158,42 @@ describe("player store selectors", () => {
     }
   });
 
+  it("keeps the database last-session fallback through a trackless Bridge startup snapshot", () => {
+    const original = playerStore.getState();
+    const source = { type: "explicit", trackIds: [sampleTrack.id] } as const;
+    try {
+      playerStore.setState(makeSnapshot({
+        currentTrack: { ...sampleTrack, id: "phoobarium:empty" },
+        source: null,
+      }), true);
+      playerActions.restoreLastSession(sampleTrack, 42_000, 180_000, source);
+
+      playerActions.applySnapshot({
+        playing: false,
+        progress: 0,
+        volume: 0.5,
+        shuffle: false,
+        repeat: "off",
+      });
+
+      expect(playerStore.getState()).toMatchObject({
+        currentTrack: sampleTrack,
+        source,
+        playing: false,
+        progress: 42_000 / 180_000,
+        pendingResumePositionMs: 42_000,
+      });
+    } finally {
+      playerStore.setState(original, true);
+    }
+  });
+
   it("recovers an incomplete reload snapshot once the persisted queue arrives", () => {
     const original = playerStore.getState();
     const queuedTrack: Track = { ...sampleTrack, id: "reloaded-track" };
     try {
       playerStore.setState(makeSnapshot({
-        currentTrack: { ...sampleTrack, id: "foobaka:empty" },
+        currentTrack: { ...sampleTrack, id: "phoobarium:empty" },
         playing: false,
         progress: 0.4,
         queue: [],
@@ -215,6 +245,137 @@ describe("player store selectors", () => {
       expect(playerStore.getState().progress).toBe(0);
       expect(playerStore.getState().playing).toBe(false);
     } finally {
+      playerStore.setState(original, true);
+    }
+  });
+
+  it("rebuilds the saved playlist context when continuing a track", async () => {
+    const original = playerStore.getState();
+    const nextTrack: Track = { ...sampleTrack, id: "playlist-next-track" };
+    const source = { type: "playlist", playlistId: "saved-playlist" } as const;
+    const playContext = vi.spyOn(backend, "playerPlayContext").mockResolvedValue(playbackSnapshot("default"));
+    const command = vi.spyOn(backend, "playerCommand").mockResolvedValue(playbackSnapshot("default"));
+    try {
+      playerStore.setState(makeSnapshot({
+        currentTrack: nextTrack,
+        queue: [sampleTrack, nextTrack],
+        queueTotal: 2,
+        currentIndex: 1,
+      }), true);
+
+      playerActions.resumePlayback(sampleTrack, 42_000, 180_000, source);
+      await vi.waitFor(() => expect(command).toHaveBeenCalled());
+
+      expect(playContext).toHaveBeenCalledWith({ source, startTrackId: sampleTrack.id });
+      expect(command).toHaveBeenCalledWith({ type: "seek", position: 42_000 });
+      expect(playerStore.getState().queue).toEqual([sampleTrack, nextTrack]);
+      expect(playerStore.getState()).toMatchObject({
+        currentTrack: sampleTrack,
+        source,
+        playing: true,
+        progress: 42_000 / 180_000,
+      });
+    } finally {
+      playContext.mockRestore();
+      command.mockRestore();
+      playerStore.setState(original, true);
+    }
+  });
+
+  it("retries a stale resume source once with the managed queue", async () => {
+    const original = playerStore.getState();
+    const nextTrack: Track = { ...sampleTrack, id: "resume-next-track" };
+    const staleSource = { type: "explicit", trackIds: [nextTrack.id] } as const;
+    const fallbackSource = {
+      type: "explicit",
+      trackIds: [sampleTrack.id, nextTrack.id],
+    } as const;
+    const playContext = vi.spyOn(backend, "playerPlayContext")
+      .mockRejectedValueOnce({ code: "invalid_request", message: "startTrackId is not in the playback source" })
+      .mockResolvedValueOnce(playbackSnapshot("default"));
+    const command = vi.spyOn(backend, "playerCommand").mockResolvedValue(playbackSnapshot("default"));
+    try {
+      playerStore.setState(makeSnapshot({
+        queue: [sampleTrack, nextTrack],
+        queueTotal: 2,
+        currentIndex: 0,
+      }), true);
+
+      playerActions.resumePlayback(sampleTrack, 42_000, 180_000, staleSource);
+      await vi.waitFor(() => expect(command).toHaveBeenCalled());
+
+      expect(playContext).toHaveBeenNthCalledWith(1, {
+        source: staleSource,
+        startTrackId: sampleTrack.id,
+      });
+      expect(playContext).toHaveBeenNthCalledWith(2, {
+        source: fallbackSource,
+        startTrackId: sampleTrack.id,
+      });
+      expect(playerStore.getState().source).toEqual(fallbackSource);
+      expect(command).toHaveBeenCalledWith({ type: "seek", position: 42_000 });
+    } finally {
+      playContext.mockRestore();
+      command.mockRestore();
+      playerStore.setState(original, true);
+    }
+  });
+
+  it("keeps the resumed track playing when the initial seek is temporarily unavailable", async () => {
+    const original = playerStore.getState();
+    const source = { type: "playlist", playlistId: "saved-playlist" } as const;
+    const playContext = vi.spyOn(backend, "playerPlayContext").mockResolvedValue(playbackSnapshot("default"));
+    const command = vi.spyOn(backend, "playerCommand").mockRejectedValue(new Error("now-playing is not seekable yet"));
+    vi.useFakeTimers();
+    try {
+      playerStore.setState(makeSnapshot({ playing: false }), true);
+
+      playerActions.resumePlayback(sampleTrack, 42_000, 180_000, source);
+      await vi.runAllTimersAsync();
+
+      expect(playContext).toHaveBeenCalledWith({ source, startTrackId: sampleTrack.id });
+      expect(command).toHaveBeenCalledTimes(4);
+      expect(playerStore.getState()).toMatchObject({
+        currentTrack: sampleTrack,
+        source,
+        playing: true,
+        pendingResumePositionMs: 42_000,
+      });
+    } finally {
+      await vi.runAllTimersAsync();
+      vi.useRealTimers();
+      playContext.mockRestore();
+      command.mockRestore();
+      playerStore.setState(original, true);
+    }
+  });
+
+  it("seeks once foobar exposes the resumed track after a bounded delay", async () => {
+    const original = playerStore.getState();
+    const source = { type: "playlist", playlistId: "saved-playlist" } as const;
+    const playContext = vi.spyOn(backend, "playerPlayContext").mockResolvedValue(playbackSnapshot("default"));
+    const command = vi.spyOn(backend, "playerCommand")
+      .mockRejectedValueOnce(new Error("now-playing is not seekable yet"))
+      .mockRejectedValueOnce(new Error("now-playing is not seekable yet"))
+      .mockResolvedValueOnce(playbackSnapshot("default"));
+    vi.useFakeTimers();
+    try {
+      playerStore.setState(makeSnapshot({ playing: false }), true);
+
+      playerActions.resumePlayback(sampleTrack, 42_000, 180_000, source);
+      await vi.runAllTimersAsync();
+
+      expect(command).toHaveBeenCalledTimes(3);
+      expect(playerStore.getState()).toMatchObject({
+        currentTrack: sampleTrack,
+        playing: true,
+        pendingResumePositionMs: null,
+      });
+    } finally {
+      await vi.runAllTimersAsync();
+      vi.useRealTimers();
+      playContext.mockRestore();
+      command.mockRestore();
       playerStore.setState(original, true);
     }
   });

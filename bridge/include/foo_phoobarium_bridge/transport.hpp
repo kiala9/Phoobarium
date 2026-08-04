@@ -7,7 +7,7 @@
 #include <stop_token>
 #include <string>
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 
 class TransportError final : public std::runtime_error {
  public:
@@ -30,4 +30,4 @@ class ITransport {
 
 [[nodiscard]] std::unique_ptr<ITransport> make_named_pipe_client_transport();
 
-}  // namespace foobaka::bridge
+}  // namespace phoobarium::bridge

@@ -13,7 +13,7 @@
       "architecture": "x64",
       "binaryDir": "${sourceDir}/out/build/vs2022-x64",
       "cacheVariables": {
-        "FOOBAKA_BUILD_TESTS": "ON"
+        "PHOOBARIUM_BUILD_TESTS": "ON"
       }
     },
     {
@@ -23,7 +23,7 @@
       "binaryDir": "${sourceDir}/out/build/ninja-msvc-x64",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "FOOBAKA_BUILD_TESTS": "ON"
+        "PHOOBARIUM_BUILD_TESTS": "ON"
       }
     }
   ],
@@ -33,14 +33,14 @@
       "configurePreset": "vs2022-x64",
       "configuration": "Debug",
       "targets": [
-        "foobaka_bridge_tests"
+        "phoobarium_bridge_tests"
       ]
     },
     {
       "name": "ninja-msvc-x64-debug",
       "configurePreset": "ninja-msvc-x64",
       "targets": [
-        "foobaka_bridge_tests"
+        "phoobarium_bridge_tests"
       ]
     }
   ],

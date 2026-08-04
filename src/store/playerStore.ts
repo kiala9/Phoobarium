@@ -4,6 +4,7 @@ import type { Album, Artist, PageId, Track } from "../data/library";
 import { dailyTracks, tracks } from "../data/library";
 import { backend, describeBackendError } from "../services/backend";
 import type { PlaybackOrder, PlaybackSource } from "../services/backend";
+import { loadNavigationMemory, saveNavigationMemory } from "../lib/viewMemory";
 
 export type PlayerState = {
   activePage: PageId;
@@ -30,19 +31,21 @@ export type PlayerState = {
   libraryTab: "roots" | "scan" | "migration" | "cache" | "backend";
   commandError: string | null;
   pendingLocateTrackId: string | null;
+  pendingResumePositionMs: number | null;
 };
 
 const e2eState =
   typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("e2e");
 const nativeRuntime =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in (window as unknown as object);
+const navigationMemory = loadNavigationMemory();
 
-export const EMPTY_TRACK_ID = "foobaka:empty";
+export const EMPTY_TRACK_ID = "phoobarium:empty";
 export const emptyTrack: Track = {
   id: EMPTY_TRACK_ID,
   title: "未在播放",
   artist: "添加媒体目录后开始播放",
-  album: "Foobaka",
+  album: "Phoobarium",
   duration: "0:00",
   seconds: 0,
   year: 0,
@@ -53,7 +56,7 @@ export const emptyTrack: Track = {
 };
 
 const initialState: PlayerState = {
-  activePage: "home",
+  activePage: navigationMemory?.activePage ?? "home",
   currentTrack: nativeRuntime ? emptyTrack : tracks[0],
   playing: nativeRuntime ? false : true,
   shuffle: false,
@@ -62,7 +65,7 @@ const initialState: PlayerState = {
   volume: 0.72,
   queueOpen: e2eState === "queue",
   lyricsOpen: e2eState === "lyrics",
-  searchQuery: "",
+  searchQuery: navigationMemory?.searchQuery ?? "",
   queue: nativeRuntime ? [] : dailyTracks,
   queueRevision: 0,
   queueTotal: nativeRuntime ? 0 : dailyTracks.length,
@@ -76,12 +79,13 @@ const initialState: PlayerState = {
     { id: "repeat-all", name: "全部循环" },
     { id: "repeat-one", name: "单曲循环" },
   ],
-  activeAlbum: null,
-  activeArtist: null,
-  activePlaylistId: null,
-  libraryTab: "roots",
+  activeAlbum: navigationMemory?.activeAlbum ?? null,
+  activeArtist: navigationMemory?.activeArtist ?? null,
+  activePlaylistId: navigationMemory?.activePlaylistId ?? null,
+  libraryTab: navigationMemory?.libraryTab ?? "roots",
   commandError: null,
   pendingLocateTrackId: null,
+  pendingResumePositionMs: null,
 };
 
 export const selectCurrentTrack = (snapshot: PlayerState) => snapshot.currentTrack;
@@ -94,6 +98,27 @@ const setState = (patch: Partial<PlayerState>) => {
   playerStore.setState(patch);
 };
 
+const persistNavigationState = () => {
+  const state = playerStore.getState();
+  saveNavigationMemory({
+    activePage: state.activePage,
+    searchQuery: state.searchQuery,
+    activeAlbum: state.activeAlbum,
+    activeArtist: state.activeArtist,
+    activePlaylistId: state.activePlaylistId,
+    libraryTab: state.libraryTab,
+  });
+};
+
+const setNavigationState = (patch: Partial<PlayerState>) => {
+  setState(patch);
+  persistNavigationState();
+};
+
+const emitPlaybackFlush = () => {
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("phoobarium:playback-flush"));
+};
+
 let commandErrorTimer: ReturnType<typeof setTimeout> | null = null;
 const reportCommandError = (error: unknown) => {
   if (commandErrorTimer !== null) clearTimeout(commandErrorTimer);
@@ -104,9 +129,52 @@ const reportCommandError = (error: unknown) => {
   }, 3_200);
 };
 
+const isStartTrackSourceMismatch = (error: unknown) =>
+  /startTrackId is not in the playback source/i.test(describeBackendError(error));
+
+const explicitRecoverySource = (trackId: string): PlaybackSource => {
+  const queueIds = playerStore.getState().queue.map((track) => track.id);
+  return {
+    type: "explicit",
+    trackIds: queueIds.includes(trackId) ? queueIds : [trackId],
+  };
+};
+
+const playContextWithSourceRecovery = async (source: PlaybackSource, trackId: string) => {
+  try {
+    return await backend.playerPlayContext({ source, startTrackId: trackId });
+  } catch (error) {
+    if (!isStartTrackSourceMismatch(error)) throw error;
+    // Persisted contexts from older builds can outlive a queue mutation. Retry
+    // exactly once with the managed queue (or the single track if hydration has
+    // not completed yet) rather than leaving playback permanently wedged.
+    const fallback = explicitRecoverySource(trackId);
+    setState({ source: fallback });
+    return backend.playerPlayContext({ source: fallback, startTrackId: trackId });
+  }
+};
+
+const seekAfterPlaybackStart = async (positionMs: number) => {
+  if (positionMs <= 0) return;
+  let firstError: unknown;
+  // The Bridge can acknowledge the queue start before foobar exposes a
+  // seekable now-playing handle. Use a short, bounded backoff only for this
+  // explicit recovery action; normal playback still has no polling timer.
+  for (const delayMs of [0, 120, 240, 480]) {
+    if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    try {
+      await backend.playerCommand({ type: "seek", position: positionMs });
+      return;
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  throw firstError;
+};
+
 const dispatch = (request: ReturnType<typeof backend.playerCommand>) => {
   void request.catch((error) => {
-    console.error("Foobaka player command failed", error);
+    console.error("Phoobarium player command failed", error);
     reportCommandError(error);
   });
 };
@@ -142,7 +210,7 @@ const flushVolumeCommand = async () => {
   try {
     await backend.playerCommand({ type: "volume", value: volume });
   } catch (error) {
-    console.error("Foobaka volume command failed", error);
+    console.error("Phoobarium volume command failed", error);
     if (queuedVolume === null && playerStore.getState().volume === volume) {
       setState({ volume: confirmedVolume });
     }
@@ -168,7 +236,7 @@ const scheduleVolumeCommand = () => {
 
 export const playerActions = {
   navigate(activePage: PageId) {
-    setState({
+    setNavigationState({
       activePage,
       queueOpen: false,
       lyricsOpen: false,
@@ -178,38 +246,39 @@ export const playerActions = {
     });
   },
   requestLocateTrack(trackId: string) {
-    setState({ activePage: "songs", queueOpen: false, lyricsOpen: false, pendingLocateTrackId: trackId });
+    setNavigationState({ activePage: "songs", queueOpen: false, lyricsOpen: false, pendingLocateTrackId: trackId });
   },
   consumeLocateTrack(trackId: string) {
     if (playerStore.getState().pendingLocateTrackId === trackId) setState({ pendingLocateTrackId: null });
   },
   openLibraryTab(libraryTab: PlayerState["libraryTab"]) {
-    setState({ activePage: "library", libraryTab, queueOpen: false });
+    setNavigationState({ activePage: "library", libraryTab, queueOpen: false });
   },
   openPlaylist(activePlaylistId: string) {
-    setState({ activePage: "playlists", activePlaylistId, queueOpen: false, lyricsOpen: false });
+    setNavigationState({ activePage: "playlists", activePlaylistId, queueOpen: false, lyricsOpen: false });
   },
   handlePlaylistDeleted(playlistId: string) {
     const state = playerStore.getState();
     const deletedWasOpen = state.activePlaylistId === playlistId;
     const deletedWasSource = state.source?.type === "playlist" && state.source.playlistId === playlistId;
-    setState({
+    setNavigationState({
       activePage: deletedWasOpen ? "playlists" : state.activePage,
       activePlaylistId: deletedWasOpen ? null : state.activePlaylistId,
       source: deletedWasSource ? null : state.source,
     });
   },
   openAlbum(activeAlbum: Album | null) {
-    setState({ activePage: "albums", activeAlbum, queueOpen: false, lyricsOpen: false });
+    setNavigationState({ activePage: "albums", activeAlbum, queueOpen: false, lyricsOpen: false });
   },
   openArtist(activeArtist: Artist | null) {
-    setState({ activePage: "artists", activeArtist, queueOpen: false, lyricsOpen: false });
+    setNavigationState({ activePage: "artists", activeArtist, queueOpen: false, lyricsOpen: false });
   },
   playTrack(currentTrack: Track, queue = playerStore.getState().queue, source?: PlaybackSource) {
     if (currentTrack.id === EMPTY_TRACK_ID) return;
     const context = source ?? { type: "explicit", trackIds: queue.map((track) => track.id) } as PlaybackSource;
     const previous = playerStore.getState();
-    setState({ currentTrack, queue, queueTotal: queue.length, source: context, playing: true, progress: 0 });
+    emitPlaybackFlush();
+    setState({ currentTrack, queue, queueTotal: queue.length, source: context, playing: true, progress: 0, pendingResumePositionMs: null });
     void backend.playerPlayContext({ source: context, startTrackId: currentTrack.id }).catch((error) => {
       const current = playerStore.getState();
       if (current.currentTrack.id === currentTrack.id && current.source === context) {
@@ -222,14 +291,15 @@ export const playerActions = {
           progress: previous.progress,
         });
       }
-      console.error("Foobaka playback context failed", error);
+      console.error("Phoobarium playback context failed", error);
       reportCommandError(error);
     });
   },
   playSource(source: PlaybackSource, startTrack?: Track, startTrackId?: string) {
     const previous = playerStore.getState();
-    if (startTrack) setState({ currentTrack: startTrack, playing: true, progress: 0, source });
-    else setState({ playing: true, source });
+    emitPlaybackFlush();
+    if (startTrack) setState({ currentTrack: startTrack, playing: true, progress: 0, source, pendingResumePositionMs: null });
+    else setState({ playing: true, source, pendingResumePositionMs: null });
     void backend.playerPlayContext({ source, startTrackId: startTrack?.id ?? startTrackId }).catch((error) => {
       const current = playerStore.getState();
       if (current.source === source) {
@@ -240,7 +310,7 @@ export const playerActions = {
           source: previous.source,
         });
       }
-      console.error("Foobaka playback context failed", error);
+      console.error("Phoobarium playback context failed", error);
       reportCommandError(error);
     });
   },
@@ -316,12 +386,117 @@ export const playerActions = {
       activePlaybackOrder: nextActivePlaybackOrder,
       availablePlaybackOrders: nextAvailablePlaybackOrders,
       autoplaySimilar: snapshot.autoplaySimilar ?? current.autoplaySimilar,
+      // A same-track Bridge snapshot can arrive before the post-start seek is
+      // accepted. Keep the pending position in that case so a later explicit
+      // resume can still recover it; a real track switch clears it.
+      pendingResumePositionMs: snapshot.track && snapshot.track.id !== current.currentTrack.id
+        ? null
+        : current.pendingResumePositionMs,
     });
+  },
+  restoreLastSession(
+    track: Track,
+    positionMs: number,
+    durationMs: number,
+    playbackSource?: PlaybackSource | null,
+  ) {
+    const safeDurationMs = Math.max(0, durationMs || Math.round(track.seconds * 1_000));
+    const safePositionMs = safeDurationMs > 0 ? Math.min(Math.max(0, positionMs), safeDurationMs) : 0;
+    const current = playerStore.getState();
+    const source = playbackSource ?? { type: "explicit", trackIds: [track.id] } as PlaybackSource;
+    const queuedIndex = current.queue.findIndex((item) => item.id === track.id);
+    setState({
+      currentTrack: track,
+      ...(playbackSource
+        ? { currentIndex: queuedIndex >= 0 ? queuedIndex : null }
+        : { queue: [track], queueTotal: 1, currentIndex: 0 }),
+      source,
+      playing: false,
+      progress: safeDurationMs > 0 ? safePositionMs / safeDurationMs : 0,
+      pendingResumePositionMs: safePositionMs,
+    });
+  },
+  resumePlayback(
+    track: Track,
+    positionMs: number,
+    durationMs: number,
+    playbackSource?: PlaybackSource | null,
+  ) {
+    if (track.id === EMPTY_TRACK_ID) return;
+    const previous = playerStore.getState();
+    const safeDurationMs = Math.max(0, durationMs || Math.round(track.seconds * 1_000));
+    const safePositionMs = safeDurationMs > 0 ? Math.min(Math.max(0, positionMs), safeDurationMs) : 0;
+    const source = playbackSource ?? { type: "explicit", trackIds: [track.id] } as PlaybackSource;
+    emitPlaybackFlush();
+    setState({
+      currentTrack: track,
+      source,
+      playing: true,
+      progress: safeDurationMs > 0 ? safePositionMs / safeDurationMs : 0,
+      pendingResumePositionMs: null,
+      ...(playbackSource ? {} : { queue: [track], queueTotal: 1, currentIndex: 0 }),
+    });
+    void (async () => {
+      try {
+        await playContextWithSourceRecovery(source, track.id);
+      } catch (error) {
+        if (playerStore.getState().currentTrack.id === track.id) {
+          setState({
+            currentTrack: previous.currentTrack,
+            queue: previous.queue,
+            queueTotal: previous.queueTotal,
+            currentIndex: previous.currentIndex,
+            source: previous.source,
+            playing: previous.playing,
+            progress: previous.progress,
+          });
+        }
+        reportCommandError(error);
+        return;
+      }
+      try {
+        await seekAfterPlaybackStart(safePositionMs);
+      } catch (error) {
+        // Playback itself is already live. Keep the optimistic/canonical track
+        // instead of rolling the UI back to "未在播放" merely because the
+        // initial seek raced foobar's now-playing handle.
+        if (playerStore.getState().currentTrack.id === track.id) {
+          setState({ pendingResumePositionMs: safePositionMs });
+        }
+        reportCommandError(error);
+      }
+    })();
   },
   togglePlaying() {
     if (playerStore.getState().currentTrack.id === EMPTY_TRACK_ID) return;
     const previous = playerStore.getState();
     const playing = !previous.playing;
+    if (!playing) emitPlaybackFlush();
+    if (playing && previous.pendingResumePositionMs !== null && previous.source) {
+      const resumePositionMs = previous.pendingResumePositionMs;
+      const source = previous.source;
+      setState({ playing: true, pendingResumePositionMs: null });
+      void (async () => {
+        try {
+          await playContextWithSourceRecovery(source, previous.currentTrack.id);
+        } catch (error) {
+          if (playerStore.getState().currentTrack.id === previous.currentTrack.id) {
+            setState({ playing: false, pendingResumePositionMs: resumePositionMs });
+          }
+          reportCommandError(error);
+          return;
+        }
+        try {
+          await seekAfterPlaybackStart(resumePositionMs);
+        } catch (error) {
+          if (playerStore.getState().currentTrack.id === previous.currentTrack.id) {
+            setState({ pendingResumePositionMs: resumePositionMs });
+          }
+          reportCommandError(error);
+        }
+      })();
+      return;
+    }
     setState({ playing });
     void backend.playerCommand({ type: playing ? "play" : "pause" }).catch((error) => {
       if (playerStore.getState().playing === playing) setState({ playing: previous.playing });
@@ -374,7 +549,7 @@ export const playerActions = {
     playbackOrderRequestChain = request.catch(() => undefined);
     void request.catch((error) => {
       if (generation === playbackOrderRequestGeneration) setState(confirmedPlaybackOrder);
-      console.error("Foobaka playback order failed", error);
+      console.error("Phoobarium playback order failed", error);
       reportCommandError(error);
     });
   },
@@ -429,7 +604,7 @@ export const playerActions = {
     if (state.queueOpen || state.lyricsOpen) setState({ queueOpen: false, lyricsOpen: false });
   },
   setSearchQuery(searchQuery: string) {
-    setState({ searchQuery, activePage: "search" });
+    setNavigationState({ searchQuery, activePage: "search" });
   },
   updateTrackFavorite(trackId: string, favorite: boolean) {
     const state = playerStore.getState();
@@ -467,7 +642,7 @@ export const playerActions = {
             queueOpen: true,
             lyricsOpen: false,
           });
-          window.dispatchEvent(new Event("foobaka:queue-changed"));
+          window.dispatchEvent(new Event("phoobarium:queue-changed"));
           return page.changedCount ?? 0;
         }
       }
@@ -478,7 +653,7 @@ export const playerActions = {
           await backend.queueSetAutoplay(previous);
           setState({ autoplaySimilar: previous });
         } catch (rollbackError) {
-          console.error("Foobaka heartbeat setting rollback failed", rollbackError);
+          console.error("Phoobarium heartbeat setting rollback failed", rollbackError);
           reportCommandError(rollbackError);
         }
       }
@@ -500,12 +675,13 @@ export const playerActions = {
       queueOpen: true,
       lyricsOpen: false,
     });
-    window.dispatchEvent(new Event("foobaka:queue-changed"));
+    window.dispatchEvent(new Event("phoobarium:queue-changed"));
     return page.changedCount ?? 0;
   },
   async playQueueItem(position: number, currentTrack: Track) {
     const previous = playerStore.getState();
-    setState({ currentTrack, currentIndex: position, playing: true, progress: 0 });
+    emitPlaybackFlush();
+    setState({ currentTrack, currentIndex: position, playing: true, progress: 0, pendingResumePositionMs: null });
     try {
       await backend.queuePlayIndex(position, previous.queueRevision, currentTrack.id);
     } catch (error) {

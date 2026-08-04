@@ -1,11 +1,11 @@
 #pragma once
 
-#include "foo_foobaka_bridge/envelope.hpp"
+#include "foo_phoobarium_bridge/envelope.hpp"
 
 #include <cstdint>
 #include <string_view>
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 
 // Thread-safe response/event surface implemented by BridgeRuntime.
 class IBridgeHost {
@@ -36,4 +36,4 @@ class IBridgeAdapter {
   virtual void handle_request(RequestEnvelope request) = 0;
 };
 
-}  // namespace foobaka::bridge
+}  // namespace phoobarium::bridge

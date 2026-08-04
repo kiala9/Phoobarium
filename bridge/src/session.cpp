@@ -1,8 +1,8 @@
-#include "foo_foobaka_bridge/session.hpp"
+#include "foo_phoobarium_bridge/session.hpp"
 
-#include "foo_foobaka_bridge/envelope.hpp"
-#include "foo_foobaka_bridge/protocol.hpp"
-#include "foo_foobaka_bridge/transport.hpp"
+#include "foo_phoobarium_bridge/envelope.hpp"
+#include "foo_phoobarium_bridge/protocol.hpp"
+#include "foo_phoobarium_bridge/transport.hpp"
 
 #include <charconv>
 #include <cstdlib>
@@ -16,12 +16,12 @@
 #include <Windows.h>
 #endif
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 namespace {
 
 inline constexpr std::size_t kMaxSessionFileBytes = 64U * 1024U;
 inline constexpr std::string_view kPipePrefix =
-    R"(\\.\pipe\foobaka-next-)";
+    R"(\\.\pipe\phoobarium-next-)";
 
 [[nodiscard]] bool is_space(char value) noexcept {
   return value == ' ' || value == '\t' || value == '\r' || value == '\n';
@@ -225,19 +225,19 @@ inline constexpr std::string_view kPipePrefix =
 [[nodiscard]] std::string required_backend_instance_environment() {
 #ifdef _WIN32
   const auto needed = GetEnvironmentVariableW(
-      L"FOOBAKA_BACKEND_INSTANCE_ID", nullptr, 0);
+      L"PHOOBARIUM_BACKEND_INSTANCE_ID", nullptr, 0);
   if (needed <= 1) {
     throw ProtocolError(
         ErrorCode::AuthenticationFailed,
-        "FOOBAKA_BACKEND_INSTANCE_ID is not available");
+        "PHOOBARIUM_BACKEND_INSTANCE_ID is not available");
   }
   std::wstring wide(needed, L'\0');
   const auto written = GetEnvironmentVariableW(
-      L"FOOBAKA_BACKEND_INSTANCE_ID", wide.data(), needed);
+      L"PHOOBARIUM_BACKEND_INSTANCE_ID", wide.data(), needed);
   if (written == 0 || written >= needed) {
     throw ProtocolError(
         ErrorCode::AuthenticationFailed,
-        "failed to read FOOBAKA_BACKEND_INSTANCE_ID");
+        "failed to read PHOOBARIUM_BACKEND_INSTANCE_ID");
   }
   wide.resize(written);
   const auto utf8_size = WideCharToMultiByte(
@@ -254,11 +254,11 @@ inline constexpr std::string_view kPipePrefix =
       static_cast<int>(wide.size()), utf8.data(), utf8_size, nullptr, nullptr);
   return utf8;
 #else
-  const char* value = std::getenv("FOOBAKA_BACKEND_INSTANCE_ID");
+  const char* value = std::getenv("PHOOBARIUM_BACKEND_INSTANCE_ID");
   if (value == nullptr || *value == '\0') {
     throw ProtocolError(
         ErrorCode::AuthenticationFailed,
-        "FOOBAKA_BACKEND_INSTANCE_ID is not available");
+        "PHOOBARIUM_BACKEND_INSTANCE_ID is not available");
   }
   return value;
 #endif
@@ -294,18 +294,18 @@ std::filesystem::path default_run_directory() {
 std::filesystem::path default_session_file() {
 #ifdef _WIN32
   const auto needed =
-      GetEnvironmentVariableW(L"FOOBAKA_SESSION_FILE", nullptr, 0);
+      GetEnvironmentVariableW(L"PHOOBARIUM_SESSION_FILE", nullptr, 0);
   if (needed > 1) {
     std::wstring value(needed, L'\0');
     const auto written = GetEnvironmentVariableW(
-        L"FOOBAKA_SESSION_FILE", value.data(), needed);
+        L"PHOOBARIUM_SESSION_FILE", value.data(), needed);
     if (written > 0 && written < needed) {
       value.resize(written);
       return std::filesystem::path(value);
     }
   }
 #else
-  if (const char* value = std::getenv("FOOBAKA_SESSION_FILE");
+  if (const char* value = std::getenv("PHOOBARIUM_SESSION_FILE");
       value != nullptr && *value != '\0') {
     return std::filesystem::path(value);
   }
@@ -356,7 +356,7 @@ SessionInfo discover_session(const std::filesystem::path& session_file) {
   if (!session.endpoint.starts_with(kPipePrefix)) {
     throw ProtocolError(
         ErrorCode::InvalidEnvelope,
-        "session pipeName is outside the foobaka-next namespace");
+        "session pipeName is outside the phoobarium-next namespace");
   }
   if (session.token.size() < 32) {
     throw ProtocolError(
@@ -377,4 +377,4 @@ SessionInfo discover_session(const std::filesystem::path& session_file) {
   return session;
 }
 
-}  // namespace foobaka::bridge
+}  // namespace phoobarium::bridge

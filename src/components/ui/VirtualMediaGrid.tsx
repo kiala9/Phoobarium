@@ -1,6 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ForwardedRef, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { clampScrollOffset, getViewMemory, saveViewMemory, type ViewMemorySnapshot } from "../../lib/viewMemory";
+import { clampScrollOffset, flushViewMemory, getViewMemory, saveViewMemory, type ViewMemorySnapshot } from "../../lib/viewMemory";
 
 type VirtualMediaGridProps<T> = {
   items: T[];
@@ -10,6 +10,7 @@ type VirtualMediaGridProps<T> = {
   hasMore?: boolean;
   loading?: boolean;
   onEndReached?: () => void;
+  ensureLoadedThrough?: (index: number) => Promise<boolean>;
   viewKey?: string;
   returnLocation?: ViewMemorySnapshot | null;
 };
@@ -38,11 +39,13 @@ function VirtualMediaGridInner<T>({
   hasMore = false,
   loading = false,
   onEndReached,
+  ensureLoadedThrough,
   viewKey,
   returnLocation,
 }: VirtualMediaGridProps<T>, ref: ForwardedRef<VirtualMediaGridHandle>) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const restoredViewKey = useRef<string | null>(null);
+  const restoringViewKey = useRef<string | null>(null);
   const minimumCellWidth = variant === "artist" ? 136 : 148;
   const metadataHeight = variant === "artist" ? 68 : 64;
   const [layout, setLayout] = useState({ columns: 1, width: 0 });
@@ -122,6 +125,7 @@ function VirtualMediaGridInner<T>({
     return saveViewMemory({
       viewKey,
       anchorItemId: anchor?.dataset.viewItemId ?? anchorItemId ?? null,
+      anchorItemIndex: anchor?.dataset.viewItemIndex ? Number(anchor.dataset.viewItemIndex) : null,
       anchorOffsetPx: anchorRect ? anchorRect.top - containerRect.top : 0,
       scrollOffsetPx: container.scrollTop,
       focusedItemId: active?.dataset.viewItemId ?? null,
@@ -134,6 +138,7 @@ function VirtualMediaGridInner<T>({
     if (!container || !viewKey) return;
     let saveFrame: number | undefined;
     const saveAfterScroll = () => {
+      if (restoringViewKey.current === viewKey) return;
       if (saveFrame !== undefined) return;
       saveFrame = window.requestAnimationFrame(() => {
         saveFrame = undefined;
@@ -145,19 +150,50 @@ function VirtualMediaGridInner<T>({
       container.removeEventListener("scroll", saveAfterScroll);
       if (saveFrame !== undefined) window.cancelAnimationFrame(saveFrame);
       snapshot();
+      flushViewMemory();
     };
   }, [snapshot, viewKey]);
 
   useEffect(() => {
     restoredViewKey.current = null;
+    restoringViewKey.current = null;
   }, [viewKey]);
 
   useEffect(() => {
     if (!viewKey || restoredViewKey.current === viewKey || items.length === 0) return;
     const exactReturn = returnLocation?.viewKey === viewKey ? returnLocation : null;
     const memory = exactReturn ?? getViewMemory(viewKey);
+    if (!memory) {
+      restoredViewKey.current = viewKey;
+      restoringViewKey.current = null;
+      return;
+    }
+    if (
+      memory.anchorItemIndex !== null &&
+      memory.anchorItemIndex >= items.length &&
+      ensureLoadedThrough
+    ) {
+      restoringViewKey.current = viewKey;
+      let cancelled = false;
+      void ensureLoadedThrough(memory.anchorItemIndex).then((ready) => {
+        if (cancelled) return;
+        if (ready) return;
+        const current = scrollRef.current;
+        if (current) {
+          current.scrollTop = clampScrollOffset(
+            memory.scrollOffsetPx,
+            current.scrollHeight - current.clientHeight,
+          );
+        }
+        restoredViewKey.current = viewKey;
+        restoringViewKey.current = null;
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
     restoredViewKey.current = viewKey;
-    if (!memory) return;
+    restoringViewKey.current = viewKey;
     let cancelled = false;
     const container = scrollRef.current;
     if (!container) return;
@@ -168,16 +204,29 @@ function VirtualMediaGridInner<T>({
           if (cancelled) return;
           const currentContainer = scrollRef.current;
           if (!currentContainer) return;
-          currentContainer.scrollTop = clampScrollOffset(
-            memory.scrollOffsetPx,
-            currentContainer.scrollHeight - currentContainer.clientHeight,
-          );
+          const currentAnchor = memory.anchorItemId
+            ? currentContainer.querySelector<HTMLElement>(`[data-view-item-id="${CSS.escape(memory.anchorItemId)}"]`)
+            : null;
+          if (currentAnchor) {
+            const currentRect = currentAnchor.getBoundingClientRect();
+            const containerRect = currentContainer.getBoundingClientRect();
+            currentContainer.scrollTop = clampScrollOffset(
+              currentContainer.scrollTop + currentRect.top - containerRect.top - memory.anchorOffsetPx,
+              currentContainer.scrollHeight - currentContainer.clientHeight,
+            );
+          } else {
+            currentContainer.scrollTop = clampScrollOffset(
+              memory.scrollOffsetPx,
+              currentContainer.scrollHeight - currentContainer.clientHeight,
+            );
+          }
           const focusId = exactReturn?.focusedItemId ?? exactReturn?.anchorItemId ?? memory.focusedItemId;
           if (focusId) {
             currentContainer
               .querySelector<HTMLElement>(`[data-view-item-id="${CSS.escape(focusId)}"] button`)
               ?.focus({ preventScroll: true });
           }
+          restoringViewKey.current = null;
         });
       });
     };
@@ -185,7 +234,7 @@ function VirtualMediaGridInner<T>({
     return () => {
       cancelled = true;
     };
-  }, [items, returnLocation, viewKey]);
+  }, [ensureLoadedThrough, items, returnLocation, viewKey]);
 
   useEffect(() => {
     if (hasMore && !loading && visibleRows[visibleRows.length - 1]?.index === rowCount - 1) onEndReached?.();
@@ -207,8 +256,8 @@ function VirtualMediaGridInner<T>({
               transform: `translateY(${virtualRow.start}px)`,
             }}
           >
-            {rows[virtualRow.index].map((item) => (
-              <div className="virtual-media-grid__cell" data-view-item-id={itemKey(item)} key={itemKey(item)}>
+            {rows[virtualRow.index].map((item, columnIndex) => (
+              <div className="virtual-media-grid__cell" data-view-item-id={itemKey(item)} data-view-item-index={virtualRow.index * columns + columnIndex} key={itemKey(item)}>
                 {renderItem(item)}
               </div>
             ))}

@@ -44,28 +44,45 @@ struct MemoryUsage {
     backend_mb: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowMemoryMode {
+    Visible,
+    SoftMinimized,
+    DeepParked,
+}
+
+fn window_memory_mode(is_visible: bool, is_minimized: bool) -> WindowMemoryMode {
+    if !is_visible {
+        WindowMemoryMode::DeepParked
+    } else if is_minimized {
+        WindowMemoryMode::SoftMinimized
+    } else {
+        WindowMemoryMode::Visible
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if let Err(error) = state::initialize_process_logging() {
-        eprintln!("Foobaka logging initialization failed: {error}");
+        eprintln!("Phoobarium logging initialization failed: {error}");
     }
     // Hard-cap WebView2's appetite before the loader reads its environment:
     // a single renderer process, a fixed GPU memory budget so the compositor
     // cache cannot balloon, no site isolation (this is a single-origin app),
     // and no HTTP disk cache (artwork is served no-store from our own cache).
-    // FOOBAKA_WEBVIEW_ARGS overrides the set for live bisection/profiling.
-    let webview_args = std::env::var("FOOBAKA_WEBVIEW_ARGS").unwrap_or_else(|_| {
+    // PHOOBARIUM_WEBVIEW_ARGS overrides the set for live bisection/profiling.
+    let webview_args = std::env::var("PHOOBARIUM_WEBVIEW_ARGS").unwrap_or_else(|_| {
         "--renderer-process-limit=1 --force-gpu-mem-available-mb=256 --disable-site-isolation-trials --disk-cache-size=1".to_string()
     });
     std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", webview_args);
     let builder = tauri::Builder::default()
-        .register_uri_scheme_protocol("foobaka-art", |_context, request| {
+        .register_uri_scheme_protocol("phoobarium-art", |_context, request| {
             artwork::protocol_response(&request)
         });
     // The isolated live harness runs beside the installed app. The bypass is
     // compiled into debug builds only; release builds always stay single-instance.
     let builder = if cfg!(debug_assertions)
-        && std::env::var_os("FOOBAKA_TEST_ISOLATED").as_deref() == Some("1".as_ref())
+        && std::env::var_os("PHOOBARIUM_TEST_ISOLATED").as_deref() == Some("1".as_ref())
     {
         builder
     } else {
@@ -91,19 +108,20 @@ pub fn run() {
                 }
             }
             tauri::WindowEvent::Resized(_) => {
-                // Minimize and restore both surface here. A minimized window
-                // deserves the same sleep as a tray-parked one; trimming the
-                // working set without suspending just re-faults the pages on
-                // the still-awake renderer, which is why idle hovered high.
-                let webview_window = window.app_handle().get_webview_window(window.label());
-                if window.is_minimized().unwrap_or(false) {
-                    if !MAIN_WEBVIEW_SUSPENDED.swap(true, Ordering::SeqCst) {
-                        if let Some(webview_window) = webview_window {
-                            set_main_webview_sleep(&webview_window, true);
-                        }
-                    }
-                } else if MAIN_WEBVIEW_SUSPENDED.swap(false, Ordering::SeqCst) {
-                    if let Some(webview_window) = webview_window {
+                // Ordinary minimize is intentionally a soft background state:
+                // Chromium may throttle the hidden document, but its renderer,
+                // DOM and decoded visible surfaces stay resident so restore does
+                // not resemble a full frontend reload. Only an explicitly hidden
+                // tray window uses the sleeping-tab path below.
+                let visible = window.is_visible().unwrap_or(true);
+                let minimized = window.is_minimized().unwrap_or(false);
+                if visible
+                    && !minimized
+                    && MAIN_WEBVIEW_SUSPENDED.swap(false, Ordering::SeqCst)
+                {
+                    if let Some(webview_window) =
+                        window.app_handle().get_webview_window(window.label())
+                    {
                         set_main_webview_sleep(&webview_window, false);
                     }
                 }
@@ -186,6 +204,7 @@ pub fn run() {
             commands::library_set_favorite,
             commands::playback_record_progress,
             commands::playback_list_resume,
+            commands::playback_get_last_session,
             commands::playback_clear_resume,
             commands::playback_list_top_artists,
             commands::search_library,
@@ -223,7 +242,7 @@ pub fn run() {
 
     let app = builder
         .build(tauri::generate_context!())
-        .expect("error while building Foobaka Next");
+        .expect("error while building Phoobarium");
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             app_handle.state::<AppState>().cleanup();
@@ -232,13 +251,13 @@ pub fn run() {
 }
 
 fn setup_tray(app: &tauri::App, theme: tauri::Theme) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Show Foobaka Next", true, None::<&str>)?;
-    let hide = MenuItem::with_id(app, "hide", "Hide Foobaka Next", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", "Show Phoobarium", true, None::<&str>)?;
+    let hide = MenuItem::with_id(app, "hide", "Hide Phoobarium", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &hide, &quit])?;
     let builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
         .icon(tray_icon_for_theme(theme))
-        .tooltip("Foobaka Next")
+        .tooltip("Phoobarium")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -366,16 +385,18 @@ fn reveal_main_window(app: &tauri::AppHandle) {
 /// blind spot) and emits the breakdown to the frontend memory governor.
 /// WebView2 processes share the app's user-data folder, so the command-line
 /// marker isolates them from other apps' WebView2 instances. While the window
-/// is parked the renderer is suspended, so the monitor stays purely native —
-/// no events, no JS — and only pages the working sets out on a 60 s cadence.
+/// is hidden in the tray the renderer is suspended, so the monitor stays purely
+/// native — no events, no JS — and only pages the working sets out on a 60 s
+/// cadence. An ordinary minimized window keeps its working set intact to make
+/// restore immediate, while frontend visibility handlers still pause animation
+/// and trim their bounded request caches.
 /// While visible, it emits the usage breakdown every pass and reclaims once
 /// usage crosses the governor's critical line, because active scrolling
 /// decodes covers faster than the caches drain.
 fn spawn_memory_monitor(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut system = sysinfo::System::new();
-        let mut last_reclaim =
-            std::time::Instant::now() - std::time::Duration::from_secs(60);
+        let mut last_reclaim = std::time::Instant::now() - std::time::Duration::from_secs(60);
         loop {
             system.refresh_processes();
             let own_pid = sysinfo::Pid::from_u32(std::process::id());
@@ -385,10 +406,13 @@ fn spawn_memory_monitor(app: tauri::AppHandle) {
             let mut webview_pids = Vec::new();
             for process in system.processes().values() {
                 let is_webview = process.name().eq_ignore_ascii_case("msedgewebview2.exe")
-                    && process
-                        .cmd()
-                        .iter()
-                        .any(|arg| arg.to_lowercase().contains("foobaka"));
+                    && process.cmd().iter().any(|arg| {
+                        let lower = arg.to_lowercase();
+                        // Installed builds carry the Phoobarium product marker;
+                        // debug builds still use the Cargo target name until
+                        // the package rename is explicitly approved.
+                        lower.contains("phoobarium") || lower.contains(env!("CARGO_PKG_NAME"))
+                    });
                 if is_webview {
                     total_bytes += process.memory();
                     webview_pids.push(process.pid().as_u32());
@@ -408,30 +432,40 @@ fn spawn_memory_monitor(app: tauri::AppHandle) {
                 backend_mb: backend_bytes as f64 / (1024.0 * 1024.0),
             };
             if let Some(window) = app.get_webview_window("main") {
-                let parked = !window.is_visible().unwrap_or(true)
-                    || window.is_minimized().unwrap_or(false);
-                if parked {
-                    // Pure-native reclaim only. The renderer is suspended
-                    // while parked; emitting events or evaluating JS would
-                    // wake it and defeat the sleep this loop asked for.
-                    if last_reclaim.elapsed() >= std::time::Duration::from_secs(60) {
-                        trim_webview_working_sets(&webview_pids);
-                        last_reclaim = std::time::Instant::now();
-                    }
-                } else {
-                    let _ = window.emit("memory-usage", &usage);
-                    // Clamp the working set to a sawtooth plateau: past the
-                    // elevated line every pass reclaims, so scrolling growth
-                    // keeps getting pushed back instead of ratcheting up.
-                    if usage.webview_mb >= ELEVATED_WEBVIEW_MB
-                        && last_reclaim.elapsed() >= std::time::Duration::from_secs(10)
-                    {
-                        if usage.webview_mb >= CRITICAL_WEBVIEW_MB {
-                            let _ = window
-                                .eval("window.dispatchEvent(new CustomEvent('foobaka:memory-trim'))");
+                match window_memory_mode(
+                    window.is_visible().unwrap_or(true),
+                    window.is_minimized().unwrap_or(false),
+                ) {
+                    WindowMemoryMode::DeepParked => {
+                        // Pure-native reclaim only. The renderer is suspended
+                        // while tray-parked; emitting events or evaluating JS
+                        // would wake it and defeat the sleep this loop asked for.
+                        if last_reclaim.elapsed() >= std::time::Duration::from_secs(60) {
+                            trim_webview_working_sets(&webview_pids);
+                            last_reclaim = std::time::Instant::now();
                         }
-                        trim_webview_working_sets(&webview_pids);
-                        last_reclaim = std::time::Instant::now();
+                    }
+                    WindowMemoryMode::SoftMinimized => {
+                        // Keep the current page resident. In particular, do not
+                        // call EmptyWorkingSet here: faulting all of those pages
+                        // back in is the visible "reload" users felt on restore.
+                    }
+                    WindowMemoryMode::Visible => {
+                        let _ = window.emit("memory-usage", &usage);
+                        // Clamp the working set to a sawtooth plateau: past the
+                        // elevated line every pass reclaims, so scrolling growth
+                        // keeps getting pushed back instead of ratcheting up.
+                        if usage.webview_mb >= ELEVATED_WEBVIEW_MB
+                            && last_reclaim.elapsed() >= std::time::Duration::from_secs(10)
+                        {
+                            if usage.webview_mb >= CRITICAL_WEBVIEW_MB {
+                                let _ = window.eval(
+                                    "window.dispatchEvent(new CustomEvent('phoobarium:memory-trim'))",
+                                );
+                            }
+                            trim_webview_working_sets(&webview_pids);
+                            last_reclaim = std::time::Instant::now();
+                        }
                     }
                 }
             }
@@ -454,8 +488,11 @@ fn trim_webview_working_sets(pids: &[u32]) {
     };
     for &pid in pids {
         unsafe {
-            let handle =
-                OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let handle = OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
             if handle.is_null() {
                 continue;
             }
@@ -468,6 +505,28 @@ fn trim_webview_working_sets(pids: &[u32]) {
 #[cfg(not(windows))]
 fn trim_webview_working_sets(_pids: &[u32]) {}
 
+#[cfg(test)]
+mod window_memory_tests {
+    use super::{window_memory_mode, WindowMemoryMode};
+
+    #[test]
+    fn minimize_is_soft_but_tray_hide_keeps_deep_reclaim() {
+        assert_eq!(window_memory_mode(true, false), WindowMemoryMode::Visible);
+        assert_eq!(
+            window_memory_mode(true, true),
+            WindowMemoryMode::SoftMinimized
+        );
+        assert_eq!(
+            window_memory_mode(false, false),
+            WindowMemoryMode::DeepParked
+        );
+        assert_eq!(
+            window_memory_mode(false, true),
+            WindowMemoryMode::DeepParked
+        );
+    }
+}
+
 /// Lets the frontend force a working-set reclaim (e.g. on every page switch)
 /// instead of waiting for the monitor's next pass.
 #[tauri::command]
@@ -479,10 +538,10 @@ async fn memory_reclaim() {
         .values()
         .filter(|process| {
             process.name().eq_ignore_ascii_case("msedgewebview2.exe")
-                && process
-                    .cmd()
-                    .iter()
-                    .any(|arg| arg.to_lowercase().contains("foobaka"))
+                && process.cmd().iter().any(|arg| {
+                    let lower = arg.to_lowercase();
+                    lower.contains("phoobarium") || lower.contains(env!("CARGO_PKG_NAME"))
+                })
         })
         .map(|process| process.pid().as_u32())
         .collect();

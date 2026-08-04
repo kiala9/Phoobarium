@@ -4,5 +4,17 @@
     "created_at": "2026-08-03T22:05:18+08:00",
     "topic": "内存治理收口（生产构建实测达标）与底栏封面修复",
     "path": "cadence/.handoff/20260803T220518+0800.md"
+  },
+  {
+    "handoff_id": "20260804T012325+0800",
+    "created_at": "2026-08-04T01:23:25+08:00",
+    "topic": "浏览播放记忆与 Phoobarium 品牌收口",
+    "path": "cadence/.handoff/20260804T012325+0800.md"
+  },
+  {
+    "handoff_id": "20260804T151045+0800",
+    "created_at": "2026-08-04T15:10:45+08:00",
+    "topic": "Phoobarium Bridge 改名链路审计与防回归收口",
+    "path": "cadence/.handoff/20260804T151045+0800.md"
   }
 ]

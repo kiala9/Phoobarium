@@ -1,11 +1,11 @@
-#include "foo_foobaka_bridge/protocol.hpp"
+#include "foo_phoobarium_bridge/protocol.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
 #include <string_view>
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 namespace {
 
 [[nodiscard]] std::uint32_t read_u32_le(
@@ -180,4 +180,4 @@ void StreamDecoder::compact_if_needed() {
   }
 }
 
-}  // namespace foobaka::bridge
+}  // namespace phoobarium::bridge

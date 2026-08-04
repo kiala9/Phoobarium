@@ -7,9 +7,10 @@ use crate::{
         BackendInstallResult, BackendRepairResult, BackendStatus, BootstrapPayload, BridgeStatus,
         FoobarDiscovery, HomeSection, LibraryPage, LibraryRoot, LibraryScanResult, LibrarySummary,
         LibraryTrackLocation, LyricsPayload, MigrationInspection, MigrationStatus, Palette,
-        PlaybackContext, PlaybackProgressRecord, PlaybackResumeItem, PlaybackResumeRecord,
-        PlaybackSource, PlaybackStatus, PlayerCommand, PlayerState, PlaylistItemsPage,
-        PlaylistSummary, QueuePage, QueuePayload, QueueSettings, TopArtistItem, Track,
+        PlaybackContext, PlaybackLastSession, PlaybackProgressRecord, PlaybackResumeItem,
+        PlaybackResumeRecord, PlaybackSource, PlaybackStatus, PlayerCommand, PlayerState,
+        PlaylistItemsPage, PlaylistSummary, QueuePage, QueuePayload, QueueSettings, TopArtistItem,
+        Track,
     },
     scanner,
     state::AppState,
@@ -697,6 +698,13 @@ pub fn playback_list_resume(
 }
 
 #[tauri::command]
+pub fn playback_get_last_session(
+    state: State<'_, AppState>,
+) -> ApiResult<Option<PlaybackLastSession>> {
+    db::get_last_playback_session(&state.database.lock())
+}
+
+#[tauri::command]
 pub fn playback_clear_resume(state: State<'_, AppState>) -> ApiResult<()> {
     db::clear_playback_resume(&state.database.lock())
 }
@@ -1163,7 +1171,7 @@ pub async fn queue_maybe_extend(
     if db::get_track(&state.database.lock(), &current_track_id)?.is_none() {
         return Err(ApiError::new(
             "NOT_FOUND",
-            "当前歌曲不在 Foobaka 媒体库中，无法生成心动列表",
+            "当前歌曲不在 Phoobarium 媒体库中，无法生成心动列表",
         ));
     }
     let (seeded_track_ids, current_index) = heartbeat_seed_queue(&track_ids, &current_track_id);
@@ -1323,7 +1331,7 @@ fn heartbeat_seed_queue(track_ids: &[String], current_track_id: &str) -> (Vec<St
     match track_ids.iter().position(|id| id == current_track_id) {
         Some(index) => (track_ids.to_vec(), index),
         // A track may have been started directly by foobar or restored across a
-        // dev restart while Foobaka's persisted queue is older. Heartbeat mode
+        // dev restart while Phoobarium's persisted queue is older. Heartbeat mode
         // treats that canonical playing track as a fresh radio seed instead of
         // rejecting the request because the two queue snapshots drifted.
         None => (vec![current_track_id.to_owned()], 0),
@@ -1428,11 +1436,22 @@ pub async fn player_play_context(
     player.queue_revision = page.revision;
     player.queue_total = page.total;
     player.current_index = Some(start_index);
-    player.source = Some(source);
+    player.source = Some(source.clone());
     player.active = true;
     player.mock = !state.rpc.is_connected();
     let snapshot = player.clone();
     drop(player);
+    if let Err(error) = db::replace_playback_resume_context(
+        &state.database.lock(),
+        &track.id,
+        0,
+        track.duration_ms,
+        Some(source),
+    ) {
+        // Playback has already been established in the Bridge. A persistence
+        // failure must not roll the live queue back after audio has started.
+        tracing::warn!(%error, track_id = %track.id, "playback context checkpoint failed");
+    }
     let _ = app.emit("player-state", snapshot.clone());
     Ok(snapshot)
 }
@@ -1476,7 +1495,7 @@ pub async fn player_set_playback_order(
         local
     };
     // Bridge snapshots identify the playing handle from its path/subsong. The
-    // frontend and Foobaka's SQLite use the stable UUID derived from that same
+    // frontend and Phoobarium's SQLite use the stable UUID derived from that same
     // location. Playback-order changes must cross the same canonicalization
     // boundary as ordinary player events, otherwise the emitted snapshot leaves
     // the dock holding an ID that cannot be used by library-backed actions such
@@ -1500,7 +1519,7 @@ pub fn library_list_roots(state: State<'_, AppState>) -> ApiResult<Vec<LibraryRo
 #[tauri::command]
 pub async fn library_add_root(state: State<'_, AppState>) -> ApiResult<Option<LibraryRoot>> {
     let Some(path) = rfd::AsyncFileDialog::new()
-        .set_title("选择 Foobaka 媒体目录")
+        .set_title("选择 Phoobarium 媒体目录")
         .pick_folder()
         .await
         .map(|handle| handle.path().to_path_buf())
@@ -1774,7 +1793,7 @@ pub(crate) async fn replace_bridge_queue_reconciled(
         Ok(revision) => Ok(revision),
         Err(error) if is_queue_revision_conflict(&error) => {
             // A native foobar action can still advance the managed playlist
-            // outside Foobaka's mutex. Re-read the Bridge truth and retry the
+            // outside Phoobarium's mutex. Re-read the Bridge truth and retry the
             // whole atomic replacement once; never retry individual chunks.
             let refreshed_revision = bridge_queue_revision(rpc).await?;
             replace_bridge_queue(rpc, locations, refreshed_revision).await

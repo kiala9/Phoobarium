@@ -91,7 +91,7 @@ export function LibraryPage() {
   };
 
   const installBackend = async () => {
-    if (!(await confirmDialog("Foobaka 将下载并校验官方 x64 安装器，然后自动建立私有后端。", "一键安装 foobar2000", "安装"))) return;
+    if (!(await confirmDialog("Phoobarium 将下载并校验官方 x64 安装器，然后自动建立私有后端。", "一键安装 foobar2000", "安装"))) return;
     void run("install", async () => {
       const result = await backend.backendInstall(true);
       setNotice(result.message);
@@ -108,9 +108,9 @@ export function LibraryPage() {
     <div className="page page-library" data-testid="page-library">
       <header className="library-page__header">
         <div>
-          <span className="eyebrow">FOOBAKA OWNED</span>
+          <span className="eyebrow">PHOOBARIUM OWNED</span>
           <h1>媒体库</h1>
-          <p>{totalTracks.toLocaleString("zh-CN")} 首曲目 · {roots.length} 个目录 · Foobaka 管理索引与歌单</p>
+          <p>{totalTracks.toLocaleString("zh-CN")} 首曲目 · {roots.length} 个目录 · Phoobarium 管理索引与歌单</p>
         </div>
         <div className="library-page__header-actions">
           <span className={`health-chip health-chip--${status?.state ?? "unknown"}`}><i /> {status?.state === "ready" ? "私有后端已连接" : status?.state ?? "状态未知"}</span>
@@ -135,12 +135,12 @@ export function LibraryPage() {
         <main className="library-page__content">
           {(activeTab === "roots" || activeTab === "scan") && <section className="library-panel library-roots-panel">
             <div className="library-panel__heading">
-              <div><span className="eyebrow">LIBRARY ROOTS</span><h2>媒体目录</h2><p>添加或管理媒体文件夹。Foobaka 扫描并索引目录中的音频文件。</p></div>
+              <div><span className="eyebrow">LIBRARY ROOTS</span><h2>媒体目录</h2><p>添加或管理媒体文件夹。Phoobarium 扫描并索引目录中的音频文件。</p></div>
               <span className="panel-count">{roots.length} 个目录</span>
             </div>
             <div className="library-root-table" role="table" aria-label="媒体目录">
               <div className="library-root-row library-root-row--head" role="row"><span>目录名称</span><span>状态</span><span>曲目数</span><span>上次扫描</span><span>操作</span></div>
-              {roots.length === 0 && <div className="library-empty">还没有媒体目录。添加目录后，Foobaka 会在后台扫描并持续监控变化。</div>}
+              {roots.length === 0 && <div className="library-empty">还没有媒体目录。添加目录后，Phoobarium 会在后台扫描并持续监控变化。</div>}
               {roots.map((root) => (
                 <div className="library-root-row" key={root.id} role="row">
                   <span className="library-root-row__name"><Icon name="music" size={19} /><b>{root.displayName}</b><small>{root.id === "browser-music" ? "本地媒体目录" : root.id}</small></span>
@@ -150,7 +150,7 @@ export function LibraryPage() {
                   <span className="library-root-row__actions">
                     <button disabled={busy !== null} onClick={() => void run(`scan-${root.id}`, () => backend.libraryRescan(root.id), undefined, true)}>扫描</button>
                     <button aria-label={`更多操作：${root.displayName}`} className="icon-button icon-button--quiet" disabled={busy !== null} onClick={async () => {
-                      if (await confirmDialog(`移除“${root.displayName}”及其 Foobaka 缓存条目？原文件不会删除。`, "移除媒体目录", "移除")) {
+                      if (await confirmDialog(`移除“${root.displayName}”及其 Phoobarium 缓存条目？原文件不会删除。`, "移除媒体目录", "移除")) {
                         void run(`remove-${root.id}`, () => backend.libraryRemoveRoot(root.id), undefined, true);
                       }
                     }}><Icon name="more" size={16} /></button>
@@ -176,7 +176,7 @@ export function LibraryPage() {
             <div className="migration-options">
               <label><input checked readOnly type="checkbox" />媒体目录<small>导入旧 foobar 的媒体文件夹</small></label>
               <label><input checked readOnly type="checkbox" />曲目 / subsong<small>保留曲目信息、subsong 索引与标签</small></label>
-              <label><input checked readOnly type="checkbox" />播放列表顺序<small>合并到现有 Foobaka 歌单</small></label>
+                      <label><input checked readOnly type="checkbox" />播放列表顺序<small>合并到现有 Phoobarium 歌单</small></label>
             </div>
             {activeMigration && migration && (
               <div className="migration-status-row"><span><b>{migrationLabel[migration.state]}</b><small>{migration.phase}</small></span><div className="progress-track"><i style={{ width: `${migrationProgress * 100}%` }} /></div><span>{migration.importedTracks.toLocaleString("zh-CN")} / {migration.discoveredTracks.toLocaleString("zh-CN")} 首</span>{migration.cancellable && migration.id && <button className="secondary-button" onClick={() => void run("cancel-migration", () => backend.migrationCancel(migration.id!))}>取消</button>}</div>
@@ -187,8 +187,8 @@ export function LibraryPage() {
           {activeTab === "cache" && <section className="library-panel"><div className="library-panel__heading"><div><span className="eyebrow">LOCAL CACHE</span><h2>封面与歌词缓存</h2><p>缓存按需生成；播放和浏览时会自动更新，无需手动维护。</p></div></div><div className="library-empty">当前没有需要处理的缓存任务。</div></section>}
 
           {activeTab === "backend" && <section className="library-panel backend-health-panel">
-            <div className="library-panel__heading"><div><span className="eyebrow">PRIVATE PLAYBACK ENGINE</span><h2>后端健康状态</h2><p>Foobaka 管理媒体库、歌单、队列、搜索、封面和歌词；foobar 仅作为隐藏播放内核。</p></div><span className={`health-chip health-chip--${status?.state ?? "unknown"}`}><i /> {status?.state ?? "unknown"}</span></div>
-            <div className="backend-health__details"><span><b>Foobaka Core</b><small>Bridge {status?.bridgeConnected ? "已连接" : "等待连接"}</small></span><span><b>版本</b><small>{status?.version ? `foobar ${status.version}` : "等待后端"}</small></span><span><b>进程</b><small>{status?.processId ?? "—"}</small></span><span><b>所有权</b><small>{status?.ownedProcess ? "Foobaka 管理" : "外部启动"}</small></span></div>
+            <div className="library-panel__heading"><div><span className="eyebrow">PRIVATE PLAYBACK ENGINE</span><h2>后端健康状态</h2><p>Phoobarium 管理媒体库、歌单、队列、搜索、封面和歌词；foobar 仅作为隐藏播放内核。</p></div><span className={`health-chip health-chip--${status?.state ?? "unknown"}`}><i /> {status?.state ?? "unknown"}</span></div>
+            <div className="backend-health__details"><span><b>Phoobarium Core</b><small>Bridge {status?.bridgeConnected ? "已连接" : "等待连接"}</small></span><span><b>版本</b><small>{status?.version ? `foobar ${status.version}` : "等待后端"}</small></span><span><b>进程</b><small>{status?.processId ?? "—"}</small></span><span><b>所有权</b><small>{status?.ownedProcess ? "Phoobarium 管理" : "外部启动"}</small></span></div>
             <div className="backend-health__actions">
               {status?.state === "uninstalled" ? (
                 <button className="primary-button primary-button--compact" disabled={busy !== null} onClick={installBackend}>{busy === "install" ? "正在安装…" : "一键安装后端"}</button>

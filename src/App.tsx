@@ -1,5 +1,5 @@
 import "./App.css";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AnimatePresence, motion } from "motion/react";
 import { LyricsDrawer } from "./components/drawers/LyricsDrawer";
@@ -21,6 +21,8 @@ import { backend } from "./services/backend";
 import { memoryGovernor } from "./services/memoryGovernor";
 import { AppContextMenu } from "./components/ui/ItemActions";
 import { DialogHost } from "./components/ui/DialogSurface";
+import { useScrollViewMemory } from "./hooks/useScrollViewMemory";
+import { makeViewKey } from "./lib/viewMemory";
 
 const pages = {
   home: HomePage,
@@ -35,14 +37,34 @@ const pages = {
 
 export default function App() {
   const activePage = usePlayerStore((state) => state.activePage);
+  const searchQuery = usePlayerStore((state) => state.searchQuery);
+  const activeAlbum = usePlayerStore((state) => state.activeAlbum);
+  const activeArtist = usePlayerStore((state) => state.activeArtist);
+  const activePlaylistId = usePlayerStore((state) => state.activePlaylistId);
   const playing = usePlayerStore((state) => state.playing);
   const currentTrack = usePlayerStore((state) => state.currentTrack);
   const duration = currentTrack.seconds;
   const queueOpen = usePlayerStore((state) => state.queueOpen);
   const lyricsOpen = usePlayerStore((state) => state.lyricsOpen);
+  const contentScrollRef = useRef<HTMLDivElement>(null);
+  const pageMemoryItems = useMemo(() => [activePage], [activePage]);
+  const pageMemoryKey = makeViewKey([
+    "page",
+    activePage,
+    activePage === "search" ? searchQuery : "",
+    activeAlbum?.id ?? "",
+    activeArtist?.id ?? "",
+    activePlaylistId ?? "",
+  ]);
+  useScrollViewMemory({
+    viewKey: pageMemoryKey,
+    ref: contentScrollRef,
+    items: pageMemoryItems,
+    itemKey: (page) => page,
+    selector: "[data-context-id]",
+  });
   const ActivePage = pages[activePage];
   const autoplayExtensionKey = useRef<string | null>(null);
-  const resumeSuppressedTrackId = useRef<string | null>(null);
   const playbackHistoryRef = useRef({
     trackId: "",
     durationMs: 0,
@@ -50,6 +72,7 @@ export default function App() {
     lastTickMs: 0,
     listenedMs: 0,
     lastResumeBucket: "",
+    lastSourceKey: "",
   });
 
   useEffect(() => {
@@ -153,13 +176,13 @@ export default function App() {
       if ((event.ctrlKey || event.metaKey) && event.key === ",") {
         event.preventDefault();
         playerActions.navigate("audio");
-        window.setTimeout(() => window.dispatchEvent(new Event("foobaka:audio-overview")), 0);
+        window.setTimeout(() => window.dispatchEvent(new Event("phoobarium:audio-overview")), 0);
       }
     };
-    window.addEventListener("foobaka:open-backend-manager", openBackend);
+    window.addEventListener("phoobarium:open-backend-manager", openBackend);
     window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("foobaka:open-backend-manager", openBackend);
+      window.removeEventListener("phoobarium:open-backend-manager", openBackend);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, []);
@@ -200,14 +223,21 @@ export default function App() {
     let disposed = false;
     let liveSnapshotRevision = 0;
     let refreshInFlight: Promise<void> | null = null;
+    let databaseFallbackActive = false;
     const apply = (snapshot: Awaited<ReturnType<typeof backend.getAppBootstrap>>["player"]) => {
+      if (snapshot.track) databaseFallbackActive = false;
+      const preserveDatabaseFallback = databaseFallbackActive
+        && !snapshot.track
+        && snapshot.status === "stopped";
       playerActions.applySnapshot({
         // A connected Bridge can briefly report a playing/paused state before
         // its now-playing handle is available. That incomplete snapshot must
-        // not erase the last canonical track shown by the UI.
+        // not erase the last canonical track shown by the UI. Likewise, the
+        // Bridge's trackless startup "stopped" event is not a valid current
+        // track and must not erase the database last-session fallback.
         track: snapshot.track
           ? toLibraryTrack(snapshot.track)
-          : snapshot.status === "stopped"
+          : snapshot.status === "stopped" && !preserveDatabaseFallback
             ? null
             : undefined,
         playing: snapshot.status === "playing",
@@ -220,8 +250,8 @@ export default function App() {
         repeat: snapshot.repeatMode,
         queueRevision: snapshot.queueRevision,
         queueTotal: snapshot.queueTotal,
-        currentIndex: snapshot.currentIndex,
-        source: snapshot.source,
+        currentIndex: preserveDatabaseFallback ? undefined : snapshot.currentIndex,
+        source: preserveDatabaseFallback ? undefined : snapshot.source,
         activePlaybackOrder: snapshot.activePlaybackOrder?.id,
         availablePlaybackOrders: snapshot.availablePlaybackOrders,
         autoplaySimilar: snapshot.autoplaySimilar,
@@ -240,7 +270,7 @@ export default function App() {
           playerStore.setState({ queueRevision: page.revision, queueTotal: page.total, autoplaySimilar: page.autoplaySimilar });
         }).catch((error) => {
           autoplayExtensionKey.current = null;
-          console.error("Foobaka similar-track radio could not extend the queue", error);
+          console.error("Phoobarium similar-track radio could not extend the queue", error);
         });
       }
     };
@@ -254,7 +284,7 @@ export default function App() {
           if (!disposed && revisionAtRequest === liveSnapshotRevision) apply(snapshot);
         })
         .catch(async (error) => {
-          console.warn("Foobaka canonical player refresh failed; using cached bootstrap", error);
+          console.warn("Phoobarium canonical player refresh failed; using cached bootstrap", error);
           const payload = await backend.getAppBootstrap();
           if (!disposed && revisionAtRequest === liveSnapshotRevision) apply(payload.player);
         })
@@ -262,6 +292,18 @@ export default function App() {
           refreshInFlight = null;
         });
       return refreshInFlight;
+    };
+    const restoreDatabaseSession = async () => {
+      if (disposed || playerStore.getState().currentTrack.id !== EMPTY_TRACK_ID) return;
+      const session = await backend.playbackGetLastSession();
+      if (disposed || !session || playerStore.getState().currentTrack.id !== EMPTY_TRACK_ID) return;
+      playerActions.restoreLastSession(
+        toLibraryTrack(session.track),
+        session.positionMs,
+        session.durationMs,
+        session.source,
+      );
+      databaseFallbackActive = true;
     };
     void (async () => {
       const stop = await backend.onPlayerState((snapshot) => {
@@ -274,8 +316,9 @@ export default function App() {
       }
       unlisten = stop;
       await refreshCanonicalPlayer();
+      await restoreDatabaseSession();
     })().catch((error) => {
-      console.error("Foobaka player bootstrap failed", error);
+      console.error("Phoobarium player bootstrap failed", error);
     });
     const onPageVisible = () => {
       if (document.visibilityState === "visible") void refreshCanonicalPlayer();
@@ -301,7 +344,7 @@ export default function App() {
         currentIndex: page.currentIndex,
         autoplaySimilar: page.autoplaySimilar,
       });
-      window.dispatchEvent(new Event("foobaka:queue-changed"));
+      window.dispatchEvent(new Event("phoobarium:queue-changed"));
     }).then((stop) => {
       if (disposed) {
         stop();
@@ -328,22 +371,12 @@ export default function App() {
       }
       unlisten = stop;
     }).catch((error) => {
-      console.error("Foobaka library summary listener failed", error);
+      console.error("Phoobarium library summary listener failed", error);
     });
     return () => {
       disposed = true;
       unlisten?.();
     };
-  }, []);
-
-  useEffect(() => {
-    const suppressCurrentResume = () => {
-      const trackId = playerStore.getState().currentTrack.id;
-      resumeSuppressedTrackId.current = trackId === EMPTY_TRACK_ID ? null : trackId;
-      playbackHistoryRef.current.lastResumeBucket = "";
-    };
-    window.addEventListener("foobaka:playback-resume-cleared", suppressCurrentResume);
-    return () => window.removeEventListener("foobaka:playback-resume-cleared", suppressCurrentResume);
   }, []);
 
   useEffect(() => {
@@ -377,10 +410,6 @@ export default function App() {
 
   useEffect(() => {
     if (currentTrack.id === EMPTY_TRACK_ID || duration <= 0) return;
-    if (resumeSuppressedTrackId.current && resumeSuppressedTrackId.current !== currentTrack.id) {
-      resumeSuppressedTrackId.current = null;
-    }
-    if (resumeSuppressedTrackId.current === currentTrack.id) return;
     // Poll on a slow interval instead of subscribing to `progress`: subscribing
     // re-rendered the whole App tree at the 10 Hz playback tick.
     const record = () => {
@@ -391,10 +420,21 @@ export default function App() {
       const bucket = `${currentTrack.id}:${Math.floor(positionMs / 5_000)}`;
       if (playbackHistoryRef.current.lastResumeBucket === bucket) return;
       playbackHistoryRef.current.lastResumeBucket = bucket;
-      void backend.playbackRecordProgress({ trackId: currentTrack.id, positionMs, durationMs })
-        .then(() => window.dispatchEvent(new Event("foobaka:playback-history-changed")))
+      const source = state.source ?? { type: "explicit", trackIds: [currentTrack.id] } as const;
+      const sourceKey = `${currentTrack.id}:${JSON.stringify(source)}`;
+      const shouldRecordSource = playbackHistoryRef.current.lastSourceKey !== sourceKey;
+      void backend.playbackRecordProgress({
+        trackId: currentTrack.id,
+        positionMs,
+        durationMs,
+        ...(shouldRecordSource ? { source } : {}),
+      })
+        .then(() => {
+          if (shouldRecordSource) playbackHistoryRef.current.lastSourceKey = sourceKey;
+          window.dispatchEvent(new Event("phoobarium:playback-history-changed"));
+        })
         .catch((error) => {
-          console.error("Foobaka playback resume snapshot failed", error);
+          console.error("Phoobarium playback resume snapshot failed", error);
         });
     };
     record();
@@ -404,18 +444,19 @@ export default function App() {
 
   useEffect(() => {
     if (currentTrack.id === EMPTY_TRACK_ID || duration <= 0) return;
+    const initialPlayback = playerStore.getState();
     playbackHistoryRef.current = {
       trackId: currentTrack.id,
       durationMs: Math.round(duration * 1_000),
-      lastPositionMs: Math.round(duration * playerStore.getState().progress * 1_000),
+      lastPositionMs: Math.round(duration * initialPlayback.progress * 1_000),
       lastTickMs: performance.now(),
       listenedMs: 0,
       lastResumeBucket: playbackHistoryRef.current.lastResumeBucket,
+      lastSourceKey: playbackHistoryRef.current.lastSourceKey,
     };
     const flush = () => {
       const ref = playbackHistoryRef.current;
       if (!ref.trackId || ref.trackId === EMPTY_TRACK_ID) return;
-      if (resumeSuppressedTrackId.current === ref.trackId) return;
       const durationMs = ref.durationMs;
       const positionMs = Math.min(ref.lastPositionMs, durationMs);
       const listenedMs = Math.round(ref.listenedMs);
@@ -425,9 +466,9 @@ export default function App() {
         positionMs,
         durationMs,
         listenedMs,
-      }).then(() => window.dispatchEvent(new Event("foobaka:playback-history-changed")))
+      }).then(() => window.dispatchEvent(new Event("phoobarium:playback-history-changed")))
         .catch((error) => {
-          console.error("Foobaka playback history flush failed", error);
+          console.error("Phoobarium playback history flush failed", error);
         });
     };
     const timer = window.setInterval(() => {
@@ -435,9 +476,6 @@ export default function App() {
       const ref = playbackHistoryRef.current;
       if (state.currentTrack.id !== ref.trackId) {
         flush();
-        if (resumeSuppressedTrackId.current && resumeSuppressedTrackId.current !== state.currentTrack.id) {
-          resumeSuppressedTrackId.current = null;
-        }
         ref.trackId = state.currentTrack.id;
         ref.durationMs = Math.round(state.currentTrack.seconds * 1_000);
         ref.lastPositionMs = Math.round(state.currentTrack.seconds * state.progress * 1_000);
@@ -456,9 +494,12 @@ export default function App() {
       ref.lastTickMs = now;
       if (ref.listenedMs >= 5_000) flush();
     }, 1_000);
+    const onPlaybackFlush = () => flush();
+    window.addEventListener("phoobarium:playback-flush", onPlaybackFlush);
     window.addEventListener("beforeunload", flush);
     return () => {
       window.clearInterval(timer);
+      window.removeEventListener("phoobarium:playback-flush", onPlaybackFlush);
       window.removeEventListener("beforeunload", flush);
       flush();
     };
@@ -472,7 +513,7 @@ export default function App() {
       <TitleBar />
       <Sidebar />
       <main className="content-stage">
-        <div className="content-scroll">
+        <div className="content-scroll" ref={contentScrollRef}>
           <AnimatePresence mode="wait">
             <motion.div
               animate={{ opacity: 1, y: 0 }}

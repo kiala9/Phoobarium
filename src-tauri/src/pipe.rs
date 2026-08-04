@@ -40,6 +40,10 @@ mod windows {
 
     const WRITER_QUEUE_CAPACITY: usize = 128;
     const PLAYER_REFRESH_SETTLE: Duration = Duration::from_millis(72);
+    const EXPECTED_BRIDGE_CLIENT: &str = "foo_phoobarium_bridge";
+    const EXPECTED_BRIDGE_VERSION: &str = "0.4.2";
+    const EXPECTED_BRIDGE_ARCHITECTURE: &str = "x64";
+    const REQUIRED_BRIDGE_CAPABILITIES: &[&str] = &["bridge.core", "bridge.v2"];
     static PLAYER_REFRESH_REVISION: AtomicU64 = AtomicU64::new(0);
 
     fn should_retain_previous_position(status: &PlaybackStatus) -> bool {
@@ -72,6 +76,47 @@ mod windows {
         "host.openPreferences",
         "host.lifecycle",
     ];
+
+    fn validate_bridge_identity(
+        client: &str,
+        bridge_version: &str,
+        architecture: &str,
+        capabilities: &[String],
+    ) -> Result<(), (&'static str, String)> {
+        if client != EXPECTED_BRIDGE_CLIENT {
+            return Err((
+                "CLIENT_MISMATCH",
+                format!("expected Bridge client {EXPECTED_BRIDGE_CLIENT}, received {client}"),
+            ));
+        }
+        if bridge_version != EXPECTED_BRIDGE_VERSION {
+            return Err((
+                "BRIDGE_VERSION_MISMATCH",
+                format!(
+                    "expected Bridge version {EXPECTED_BRIDGE_VERSION}, received {bridge_version}"
+                ),
+            ));
+        }
+        if architecture != EXPECTED_BRIDGE_ARCHITECTURE {
+            return Err((
+                "ARCHITECTURE_MISMATCH",
+                format!(
+                    "expected Bridge architecture {EXPECTED_BRIDGE_ARCHITECTURE}, received {architecture}"
+                ),
+            ));
+        }
+        if let Some(missing) = REQUIRED_BRIDGE_CAPABILITIES.iter().find(|required| {
+            !capabilities
+                .iter()
+                .any(|capability| capability == **required)
+        }) {
+            return Err((
+                "CAPABILITY_MISMATCH",
+                format!("Bridge is missing required capability {missing}"),
+            ));
+        }
+        Ok(())
+    }
 
     pub fn spawn(
         app: AppHandle,
@@ -324,6 +369,21 @@ mod windows {
                         "backend instance id mismatch",
                     ));
                 }
+                if let Err((code, message)) =
+                    validate_bridge_identity(&client, &bridge_version, &architecture, &capabilities)
+                {
+                    write_server_frame(
+                        &mut server,
+                        &ServerFrame::Error {
+                            id: None,
+                            code: code.into(),
+                            message: message.clone(),
+                            details: Value::Null,
+                        },
+                    )
+                    .await?;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+                }
                 (
                     client,
                     capabilities,
@@ -364,7 +424,7 @@ mod windows {
         write_server_frame(
             &mut server,
             &ServerFrame::Welcome {
-                session: format!("foobaka-next-{}", descriptor.pid),
+                session: format!("phoobarium-next-{}", descriptor.pid),
                 backend_instance_id: descriptor.backend_instance_id.clone(),
                 capabilities: capabilities.clone(),
             },
@@ -494,7 +554,7 @@ mod windows {
             "library.changed" | "library.snapshot" | "library.snapshotPage" => tracing::debug!(
                 sequence,
                 event,
-                "ignored backend library event; Foobaka owns the media library"
+                "ignored backend library event; Phoobarium owns the media library"
             ),
             "artwork.ready" => {
                 // No frontend listener consumes this event; forwarding it only
@@ -634,12 +694,12 @@ mod windows {
                     tracing::info!(
                         revision = snapshot.queue_revision,
                         total = snapshot.queue_total,
-                        "restored the Foobaka queue after Bridge connection"
+                        "restored the Phoobarium queue after Bridge connection"
                     );
                     let _ = app.emit("player-state", snapshot);
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "could not restore the Foobaka queue after Bridge connection");
+                    tracing::warn!(%error, "could not restore the Phoobarium queue after Bridge connection");
                 }
             }
             request_player_refresh(app, player, rpc, PLAYER_REFRESH_SETTLE);
@@ -721,7 +781,7 @@ mod windows {
         write_server_frame(
             &mut server,
             &ServerFrame::Welcome {
-                session: format!("foobaka-migration-{}", descriptor.pid),
+                session: format!("phoobarium-migration-{}", descriptor.pid),
                 backend_instance_id: descriptor.backend_instance_id.clone(),
                 capabilities,
             },
@@ -806,7 +866,10 @@ mod windows {
 
     #[cfg(test)]
     mod tests {
-        use super::{should_retain_previous_position, PlaybackStatus, SERVER_CAPABILITIES};
+        use super::{
+            should_retain_previous_position, validate_bridge_identity, PlaybackStatus,
+            SERVER_CAPABILITIES,
+        };
 
         #[test]
         fn stopped_snapshot_resets_position_instead_of_reusing_the_previous_frame() {
@@ -818,6 +881,32 @@ mod windows {
         #[test]
         fn handshake_accepts_current_preserving_queue_replacement() {
             assert!(SERVER_CAPABILITIES.contains(&"player.queue.current-preserving-replace"));
+        }
+
+        #[test]
+        fn handshake_rejects_legacy_or_incomplete_bridge_identity() {
+            let complete = vec!["bridge.core".to_string(), "bridge.v2".to_string()];
+            assert!(
+                validate_bridge_identity("foo_phoobarium_bridge", "0.4.2", "x64", &complete,)
+                    .is_ok()
+            );
+            assert_eq!(
+                validate_bridge_identity("foo_foobaka_bridge", "0.4.2", "x64", &complete)
+                    .unwrap_err()
+                    .0,
+                "CLIENT_MISMATCH",
+            );
+            assert_eq!(
+                validate_bridge_identity(
+                    "foo_phoobarium_bridge",
+                    "0.4.2",
+                    "x64",
+                    &["bridge.core".to_string()],
+                )
+                .unwrap_err()
+                .0,
+                "CAPABILITY_MISMATCH",
+            );
         }
     }
 }

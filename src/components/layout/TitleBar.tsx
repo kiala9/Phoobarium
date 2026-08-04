@@ -75,8 +75,8 @@ export function TitleBar() {
 
   return (
     <header className="titlebar" data-tauri-drag-region>
-      <div className="titlebar-brand" aria-label={`Foobaka / ${pageNames[activePage]}`}>
-        <span>Foobaka</span>
+      <div className="titlebar-brand" aria-label={`Phoobarium / ${pageNames[activePage]}`}>
+        <span>Phoobarium</span>
         <span aria-hidden="true" className="titlebar-brand__divider">/</span>
         <span className="titlebar-brand__current">{pageNames[activePage]}</span>
       </div>
@@ -102,7 +102,7 @@ export function TitleBar() {
       </label>
       <button aria-label="打开音频引擎" className="native-ui-button" onClick={() => playerActions.navigate("audio")}>
         <span className="native-ui-button__pulse" />
-        foobar
+        Phoobarium
       </button>
       <div className="window-controls" aria-label="窗口控制">
         <button aria-label="最小化" className="window-control window-control--minimize" onClick={() => controlWindow("minimize")}>

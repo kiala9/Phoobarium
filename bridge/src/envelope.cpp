@@ -1,4 +1,4 @@
-#include "foo_foobaka_bridge/envelope.hpp"
+#include "foo_phoobarium_bridge/envelope.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 namespace {
 
 [[nodiscard]] bool is_space(char value) noexcept {
@@ -544,4 +544,4 @@ bool constant_time_equal(
   return difference == 0;
 }
 
-}  // namespace foobaka::bridge
+}  // namespace phoobarium::bridge

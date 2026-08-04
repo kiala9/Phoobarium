@@ -6,7 +6,7 @@ import { toLibraryTrack, useLibraryStore } from "../store/libraryStore";
 import { toLibraryArtist, usePagedAlbums, usePagedArtists } from "../hooks/usePagedLibrary";
 import { CoverArt } from "../components/ui/CoverArt";
 import { Icon } from "../components/ui/Icon";
-import { AlbumCard, ArtistCard, SectionHeader } from "../components/ui/MediaCards";
+import { AlbumCard, ArtistCard, PlaylistArtwork, SectionHeader } from "../components/ui/MediaCards";
 import { setTrackFavorite, TrackMoreButton } from "../components/ui/ItemActions";
 import { RealtimeSpectrum } from "../components/ui/RealtimeSpectrum";
 import { backend, type PlaybackResumeItem } from "../services/backend";
@@ -24,6 +24,8 @@ export function HomePage() {
   const playing = usePlayerStore((state) => state.playing);
   const progress = usePlayerStore((state) => state.progress);
   const source = usePlayerStore((state) => state.source);
+  const queue = usePlayerStore((state) => state.queue);
+  const queueTotal = usePlayerStore((state) => state.queueTotal);
   const albums = usePagedAlbums({ sort: "recent:desc" }, 6);
   const artists = usePagedArtists({ sort: "name:asc" }, 4);
   const recentAlbums = albums.items.slice(0, 6);
@@ -38,7 +40,7 @@ export function HomePage() {
   const loadHistory = useCallback(() => {
     let active = true;
     void Promise.all([
-      backend.playbackListResume(5),
+      backend.playbackListResume(1),
       backend.playbackListTopArtists(4),
     ]).then(([resume, rankedArtists]) => {
       if (!active) return;
@@ -54,7 +56,7 @@ export function HomePage() {
       })));
       setHistoryError(false);
     }).catch((error) => {
-      console.error("Foobaka home history load failed", error);
+      console.error("Phoobarium home history load failed", error);
       if (active) {
         setResumeRows([]);
         setTopArtists([]);
@@ -69,27 +71,58 @@ export function HomePage() {
   useEffect(() => {
     const cancel = loadHistory();
     const refresh = () => loadHistory();
-    window.addEventListener("foobaka:playback-history-changed", refresh);
+    window.addEventListener("phoobarium:playback-history-changed", refresh);
     return () => {
       cancel();
-      window.removeEventListener("foobaka:playback-history-changed", refresh);
+      window.removeEventListener("phoobarium:playback-history-changed", refresh);
     };
   }, [loadHistory]);
 
   const clearResume = async () => {
     await backend.playbackClearResume();
     setResumeRows([]);
-    window.dispatchEvent(new Event("foobaka:playback-resume-cleared"));
-    window.dispatchEvent(new Event("foobaka:playback-history-changed"));
+    window.dispatchEvent(new Event("phoobarium:playback-history-changed"));
   };
 
   const playResume = (item: PlaybackResumeItem & { viewTrack: Track }) => {
-    const queue = resumeRows.map((row) => row.viewTrack);
     const selected = item.viewTrack.id === currentTrack.id;
-    if (!selected) playerActions.playTrack(item.viewTrack, queue);
-    else if (!playing) playerActions.togglePlaying();
-    const targetProgress = item.durationMs > 0 ? item.positionMs / item.durationMs : 0;
-    window.setTimeout(() => playerActions.setProgress(targetProgress), 0);
+    if (selected && playing) return;
+    playerActions.resumePlayback(
+      item.viewTrack,
+      item.positionMs,
+      item.durationMs,
+      item.source,
+    );
+  };
+
+  const resumeContext = (item: PlaybackResumeItem & { viewTrack: Track }) => {
+    const track = item.viewTrack;
+    const playbackSource = item.source;
+    const sourcePlaylist = playbackSource?.type === "playlist"
+      ? playlists.find((playlist) => playlist.id === playbackSource.playlistId)
+      : undefined;
+    const queueIndex = queue.findIndex((candidate) => candidate.id === track.id);
+    const stackTracks = queueIndex >= 0 ? queue.slice(queueIndex, queueIndex + 3) : [track];
+    const distinctStackTracks = stackTracks.filter(
+      (candidate, index, candidates) => candidates.findIndex((item) => item.id === candidate.id) === index,
+    );
+    const sourceCount = playbackSource?.type === "explicit"
+      ? playbackSource.trackIds.length
+      : playbackSource?.type === "playlist"
+        ? sourcePlaylist?.count ?? queueTotal
+        : queueTotal;
+    const title = playbackSource?.type === "playlist"
+      ? sourcePlaylist?.name ?? "上次播放队列"
+      : playbackSource?.type === "album"
+        ? track.album
+        : playbackSource?.type === "search"
+          ? `搜索“${playbackSource.query}”`
+          : "上次播放队列";
+    return {
+      count: Math.max(1, sourceCount || distinctStackTracks.length),
+      stackTracks: distinctStackTracks,
+      title,
+    };
   };
 
   const fallbackArtists = artists.items.slice(0, 4);
@@ -218,6 +251,7 @@ export function HomePage() {
               {resumeRows.map((item) => {
                 const track = item.viewTrack;
                 const selected = track.id === currentTrack.id;
+                const context = resumeContext(item);
                 return (
                   <button
                     aria-current={selected ? "true" : undefined}
@@ -227,8 +261,12 @@ export function HomePage() {
                     onClick={() => playResume(item)}
                   >
                     <span className="continue-row__play">{selected && playing ? <Icon name="pause" size={13} /> : <Icon name="play" size={13} />}</span>
-                    <CoverArt albumId={track.albumId} artworkTrackIds={track.albumArtworkTrackIds} artworkUrl={track.artworkUrl} hue={track.hue} size="tiny" title={track.title} trackId={track.id} />
-                    <span className="continue-row__meta"><strong>{track.title}</strong><small>{track.artist} · {track.album}</small></span>
+                    <span aria-hidden="true" className="continue-cover-stack">
+                      {context.stackTracks.map((stackTrack) => (
+                        <CoverArt albumId={stackTrack.albumId} artworkTrackIds={stackTrack.albumArtworkTrackIds} artworkUrl={stackTrack.artworkUrl} hue={stackTrack.hue} key={stackTrack.id} size="tiny" title={stackTrack.title} trackId={stackTrack.id} />
+                      ))}
+                    </span>
+                    <span className="continue-row__meta"><strong>{context.title}</strong><small>从「{track.title}」继续 · {context.count} 首</small></span>
                     <span className="continue-row__duration">{track.duration}</span>
                   </button>
                 );
@@ -241,8 +279,8 @@ export function HomePage() {
           <div className="curated-shelf__grid">
             {playlists.slice(0, 4).map((playlist) => (
               <button className={`curated-item ${source?.type === "playlist" && source.playlistId === playlist.id ? "is-selected" : ""}`} data-context-id={playlist.id} data-context-title={playlist.name} data-context-type="playlist" key={playlist.id} onClick={() => playerActions.playSource({ type: "playlist", playlistId: playlist.id })}>
-                <CoverArt hue={playlist.hue} size="small" title={playlist.name} />
-                <span><strong>{playlist.name}</strong><small>{playlist.count} 首曲目</small></span>
+                <PlaylistArtwork playlist={playlist} showPlayCount={false} size="small" />
+                <span className="curated-item__meta"><strong>{playlist.name}</strong><small>{playlist.count} 首曲目</small></span>
                 <Icon name="play" size={15} />
               </button>
             ))}

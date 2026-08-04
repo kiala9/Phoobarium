@@ -1,19 +1,19 @@
-# Foobaka local Bridge protocol v2
+# Phoobarium local Bridge protocol v2
 
 This is the interoperability contract between the Tauri process and
-`foo_foobaka_bridge`. v1 is accepted only as a legacy migration compatibility
+`foo_phoobarium_bridge`. v1 is accepted only as a legacy migration compatibility
 concept; the managed daily backend requires v2 capabilities and instance
 identity.
 
 ## Discovery and identity
 
-Tauri creates a random pipe under `\\.\pipe\foobaka-next-...` and atomically
+Tauri creates a random pipe under `\\.\pipe\phoobarium-next-...` and atomically
 writes a current-user-only session descriptor:
 
 ```json
 {
   "protocolVersion": 2,
-  "pipeName": "\\\\.\\pipe\\foobaka-next-<random>",
+  "pipeName": "\\\\.\\pipe\\phoobarium-next-<random>",
   "token": "<cryptographically random capability>",
   "backendInstanceId": "<random managed instance identity>",
   "pid": 1234,
@@ -23,8 +23,8 @@ writes a current-user-only session descriptor:
 }
 ```
 
-The managed process receives `FOOBAKA_SESSION_FILE` and
-`FOOBAKA_BACKEND_INSTANCE_ID`. The Bridge reads only that descriptor and sends
+The managed process receives `PHOOBARIUM_SESSION_FILE` and
+`PHOOBARIUM_BACKEND_INSTANCE_ID`. The Bridge reads only that descriptor and sends
 the same identity in `HELLO`. Tauri rejects a wrong token, expired session,
 wrong identity, unsupported version, or pipe outside the reserved prefix.
 
@@ -63,7 +63,7 @@ The Bridge's first frame is:
   "type": "hello",
   "token": "<session token>",
   "backendInstanceId": "<managed identity>",
-  "client": "foo_foobaka_bridge",
+  "client": "foo_phoobarium_bridge",
   "bridgeVersion": "0.4.2",
   "foobarVersion": "2.25.10",
   "architecture": "x64",
@@ -142,7 +142,7 @@ Playback:
   `queueRevision`/`queueIndex`. A valid pair starts that item in the existing
   `Foobaka Playback` playlist; the legacy one-item fallback is used only when
   there is no valid queue reference.
-- `player.replaceQueue` with the complete ordered locations and Foobaka queue
+- `player.replaceQueue` with the complete ordered locations and Phoobarium queue
   revision. `player.appendQueue` takes `paths`/`subsongs` and an optional
   `baseRevision`; `player.playQueueIndex` takes `queueRevision`/`queueIndex`.
 - With `player.queue.chunked`, a replacement is staged without changing the
@@ -160,7 +160,7 @@ Playback:
   requires this capability so repeated future-tail replacement cannot make a
   Random/Shuffle cursor replay the current or first row.
 
-Foobaka library adapters:
+Phoobarium library adapters:
 
 - `media.inspectPaths` — returns only files/subsongs the foobar SDK can parse,
   with duration, tags, and embedded lyrics.

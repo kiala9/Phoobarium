@@ -1,8 +1,8 @@
 #pragma once
 
-#include "foo_foobaka_bridge/adapter.hpp"
-#include "foo_foobaka_bridge/session.hpp"
-#include "foo_foobaka_bridge/transport.hpp"
+#include "foo_phoobarium_bridge/adapter.hpp"
+#include "foo_phoobarium_bridge/session.hpp"
+#include "foo_phoobarium_bridge/transport.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -14,12 +14,12 @@
 #include <thread>
 #include <vector>
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 
 struct BridgeRuntimeOptions {
   std::vector<std::string> capabilities;
   std::filesystem::path session_file;
-  std::string client_name{"foo_foobaka_bridge"};
+  std::string client_name{"foo_phoobarium_bridge"};
   std::string bridge_version{"0.3.0"};
   std::string foobar_version{"unknown"};
   std::string architecture{"x64"};
@@ -71,4 +71,4 @@ private:
   std::atomic_uint64_t sequence_{0};
 };
 
-} // namespace foobaka::bridge
+} // namespace phoobarium::bridge

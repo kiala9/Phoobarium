@@ -1,7 +1,7 @@
-# foo_foobaka_bridge
+# foo_phoobarium_bridge
 
 This directory contains the C++20 x64 protocol/runtime and foobar2000 SDK
-adapter for Foobaka Next. The standalone core and tests do not require the SDK.
+adapter for Phoobarium. The standalone core and tests do not require the SDK.
 
 ## Standalone verification
 
@@ -9,7 +9,7 @@ adapter for Foobaka Next. The standalone core and tests do not require the SDK.
 pnpm check:bridge
 ```
 
-This builds and runs `foobaka_bridge_tests`, covering framing, the 8 MiB limit,
+This builds and runs `phoobarium_bridge_tests`, covering framing, the 8 MiB limit,
 session discovery, rich envelopes, reconnecting transport, and locked errors.
 
 ## SDK component
@@ -20,7 +20,7 @@ pnpm build:bridge-sdk
 
 The command downloads the official 2025-03-07 SDK into the ignored project
 cache, compiles its PFC, SDK, and component-client libraries, builds
-`foo_foobaka_bridge.dll`, runs CTest, and copies the result into Tauri's bundled
+`foo_phoobarium_bridge.dll`, runs CTest, and copies the result into Tauri's bundled
 resources. An existing SDK checkout can be supplied instead:
 
 ```powershell

@@ -44,7 +44,7 @@ export function Sidebar() {
           <span />
         </div>
         <div>
-          <div className="brand__name">Foobaka</div>
+          <div className="brand__name">Phoobarium</div>
           <div className="brand__edition">NEXT</div>
         </div>
       </div>
@@ -82,7 +82,9 @@ export function Sidebar() {
             key={playlist.id}
             onClick={() => playerActions.openPlaylist(playlist.id)}
           >
-            <span className="sidebar-playlist__dot" style={{ backgroundColor: `hsl(${playlist.hue} 80% 70%)` }} />
+            {playlist.systemView
+              ? <Icon aria-hidden="true" className="sidebar-playlist__heart" fill="currentColor" name="heart" size={12} />
+              : <span className="sidebar-playlist__dot" style={{ backgroundColor: `hsl(${playlist.hue} 80% 70%)` }} />}
             <span>{playlist.name}</span>
           </button>
         ))}

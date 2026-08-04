@@ -65,7 +65,7 @@ fn hide_process_windows(process_id: u32) {
 fn hide_process_windows(_process_id: u32) {}
 
 #[cfg(windows)]
-fn managed_process_ids(executable: &Path) -> Vec<u32> {
+pub(crate) fn managed_process_ids(executable: &Path) -> Vec<u32> {
     use std::mem::{size_of, zeroed};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
@@ -125,7 +125,7 @@ fn managed_process_ids(executable: &Path) -> Vec<u32> {
 }
 
 #[cfg(not(windows))]
-fn managed_process_ids(_executable: &Path) -> Vec<u32> {
+pub(crate) fn managed_process_ids(_executable: &Path) -> Vec<u32> {
     Vec::new()
 }
 
@@ -338,8 +338,8 @@ impl BackendManager {
         command
             .arg("/hide")
             .current_dir(&self.paths.backend_foobar_dir)
-            .env("FOOBAKA_SESSION_FILE", session_file)
-            .env("FOOBAKA_BACKEND_INSTANCE_ID", backend_instance_id);
+            .env("PHOOBARIUM_SESSION_FILE", session_file)
+            .env("PHOOBARIUM_BACKEND_INSTANCE_ID", backend_instance_id);
         configure_hidden_gui_command(&mut command);
         let child = command.spawn().map_err(|error| {
             ApiError::new(
@@ -554,6 +554,27 @@ impl BackendManager {
             }
         }
         *child = None;
+        let managed_exit_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < managed_exit_deadline && !managed_process_ids(&executable).is_empty()
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let remaining_processes = managed_process_ids(&executable);
+        if !remaining_processes.is_empty() {
+            let error = ApiError::new(
+                "backend_stop_blocked",
+                format!(
+                    "The private foobar2000 backend did not exit; refusing to replace a loaded Bridge (processes: {})",
+                    remaining_processes
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+            self.mark_degraded(error.to_string());
+            return Err(error);
+        }
         let installed = executable.is_file();
         let mut status = self.status.write();
         status.state = if installed {
@@ -695,7 +716,7 @@ impl BackendManager {
                 installer_verified: true,
                 installer_path: installer.to_string_lossy().into_owned(),
                 requires_user_action: false,
-                message: "私有 foobar2000 与 Foobaka Bridge 已一键安装完成。".into(),
+                message: "私有 foobar2000 与 Phoobarium Bridge 已一键安装完成。".into(),
             })
         })();
         if let Err(error) = &finish {
@@ -710,8 +731,8 @@ impl BackendManager {
         session: &SessionDescriptor,
     ) -> ApiResult<BackendRepairResult> {
         let executable = self.validate_installation()?;
+        self.stop()?;
         let install = foobar::install_bridge_at(app, &executable, true)?;
-        let _ = self.stop();
         let status = self.start(app, session)?;
         Ok(BackendRepairResult {
             repaired: true,
@@ -981,7 +1002,7 @@ mod tests {
     use super::*;
 
     fn test_paths() -> AppPaths {
-        let root = std::env::temp_dir().join("foobaka-backend-state-tests");
+        let root = std::env::temp_dir().join("phoobarium-backend-state-tests");
         AppPaths {
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),

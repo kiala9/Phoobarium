@@ -5,7 +5,7 @@
 #include <span>
 #include <string>
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 
 struct SessionInfo {
   std::uint32_t protocol_version{2};
@@ -24,8 +24,8 @@ struct SessionInfo {
 [[nodiscard]] std::filesystem::path default_session_file();
 
 // Reads the Tauri-owned session.json, validates protocol v2 and rejects pipe
-// endpoints outside the reserved \\.\pipe\foobaka-next-* namespace.
+// endpoints outside the reserved \\.\pipe\phoobarium-next-* namespace.
 [[nodiscard]] SessionInfo discover_session(
     const std::filesystem::path& session_file);
 
-}  // namespace foobaka::bridge
+}  // namespace phoobarium::bridge

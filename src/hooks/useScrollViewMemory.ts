@@ -1,11 +1,12 @@
-import { useEffect, type RefObject } from "react";
-import { clampScrollOffset, getViewMemory, saveViewMemory } from "../lib/viewMemory";
+import { useEffect, useRef, type RefObject } from "react";
+import { clampScrollOffset, flushViewMemory, getViewMemory, saveViewMemory } from "../lib/viewMemory";
 
 type UseScrollViewMemoryOptions<T> = {
   viewKey: string;
   ref: RefObject<HTMLElement | null>;
   items: T[];
   itemKey: (item: T) => string;
+  ensureLoadedThrough?: (index: number) => Promise<boolean>;
   selector?: string;
 };
 
@@ -13,27 +14,76 @@ export function useScrollViewMemory<T>({
   viewKey,
   ref,
   items,
+  itemKey,
+  ensureLoadedThrough,
   selector = "[data-view-item-id]",
 }: UseScrollViewMemoryOptions<T>) {
+  const restoringViewKey = useRef<string | null>(null);
+  const restoredViewKey = useRef<string | null>(null);
   useEffect(() => {
     const element = ref.current;
+    if (restoredViewKey.current && restoredViewKey.current !== viewKey) {
+      restoredViewKey.current = null;
+      restoringViewKey.current = null;
+    }
+    if (!element || items.length === 0 || restoredViewKey.current === viewKey) return;
     const memory = getViewMemory(viewKey);
-    if (!element || !memory || items.length === 0) return;
+    if (!memory) {
+      restoredViewKey.current = viewKey;
+      restoringViewKey.current = null;
+      return;
+    }
+    if (memory.anchorItemIndex !== null && memory.anchorItemIndex >= items.length && ensureLoadedThrough) {
+      restoringViewKey.current = viewKey;
+      let cancelled = false;
+      void ensureLoadedThrough(memory.anchorItemIndex).then((ready) => {
+        if (cancelled) return;
+        if (!ready) {
+          const current = ref.current;
+          if (current) current.scrollTop = clampScrollOffset(memory.scrollOffsetPx, current.scrollHeight - current.clientHeight);
+          restoredViewKey.current = viewKey;
+          restoringViewKey.current = null;
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    restoredViewKey.current = viewKey;
+    restoringViewKey.current = viewKey;
     element.scrollTop = clampScrollOffset(memory.scrollOffsetPx, element.scrollHeight - element.clientHeight);
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
         const current = ref.current;
         if (!current) return;
-        current.scrollTop = clampScrollOffset(
-          memory.scrollOffsetPx,
-          current.scrollHeight - current.clientHeight,
-        );
+        const anchor = memory.anchorItemId
+          ? current.querySelector<HTMLElement>(`[data-view-item-id="${CSS.escape(memory.anchorItemId)}"]`)
+          : null;
+        if (anchor) {
+          const anchorRect = anchor.getBoundingClientRect();
+          const containerRect = current.getBoundingClientRect();
+          current.scrollTop = clampScrollOffset(
+            current.scrollTop + anchorRect.top - containerRect.top - memory.anchorOffsetPx,
+            current.scrollHeight - current.clientHeight,
+          );
+        } else {
+          current.scrollTop = clampScrollOffset(
+            memory.scrollOffsetPx,
+            current.scrollHeight - current.clientHeight,
+          );
+        }
         if (memory.focusedItemId) {
           current.querySelector<HTMLElement>(`[data-view-item-id="${CSS.escape(memory.focusedItemId)}"] button`)?.focus({ preventScroll: true });
         }
+        restoringViewKey.current = null;
       });
     });
-  }, [items, ref, viewKey]);
+  }, [ensureLoadedThrough, itemKey, items, ref, viewKey]);
+
+  useEffect(() => {
+    restoredViewKey.current = null;
+    restoringViewKey.current = null;
+  }, [viewKey]);
 
   useEffect(() => {
     const element = ref.current;
@@ -52,15 +102,22 @@ export function useScrollViewMemory<T>({
         return rect.bottom > containerRect.top && rect.top >= containerRect.top;
       }) ?? cells[0] ?? null;
       const anchorRect = anchor?.getBoundingClientRect();
+      const anchorIndex = anchor?.dataset.viewItemIndex
+        ? Number(anchor.dataset.viewItemIndex)
+        : anchor
+          ? items.findIndex((item) => itemKey(item) === anchor.dataset.viewItemId)
+          : -1;
       saveViewMemory({
         viewKey,
         anchorItemId: anchor?.dataset.viewItemId ?? null,
+        anchorItemIndex: anchorIndex >= 0 ? anchorIndex : null,
         anchorOffsetPx: anchorRect ? anchorRect.top - containerRect.top : 0,
         scrollOffsetPx: current.scrollTop,
         focusedItemId: active?.dataset.viewItemId ?? null,
       });
     };
     const saveAfterScroll = () => {
+      if (restoringViewKey.current === viewKey) return;
       if (saveFrame !== undefined) return;
       saveFrame = window.requestAnimationFrame(() => {
         saveFrame = undefined;
@@ -72,6 +129,7 @@ export function useScrollViewMemory<T>({
       element.removeEventListener("scroll", saveAfterScroll);
       if (saveFrame !== undefined) window.cancelAnimationFrame(saveFrame);
       save();
+      flushViewMemory();
     };
-  }, [ref, selector, viewKey]);
+  }, [items, itemKey, ref, selector, viewKey]);
 }

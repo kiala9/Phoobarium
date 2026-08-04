@@ -405,6 +405,7 @@ export type PlaylistSummary = {
   trackCount: number;
   durationMs: number;
   artworkUrls: string[];
+  playCount: number;
   updatedAt: string;
 };
 
@@ -426,6 +427,9 @@ export type LibrarySummary = {
   playlistItemCount: number;
   playlistDurationMs: number;
   favoriteCount: number;
+  favoriteArtworkUrl: string | null;
+  favoriteArtworkTrackId: string | null;
+  favoritePlayCount: number;
 };
 
 export type BackendAlbum = {
@@ -480,7 +484,10 @@ export type PlaylistItem = QueueItem & { playlistItemId?: string | null };
 
 export type PlaybackResumeItem = PlaybackResumeRecord & {
   track: BackendTrack;
+  source: PlaybackSource | null;
 };
+
+export type PlaybackLastSession = PlaybackResumeItem;
 
 export type PlaybackProgressRecord = {
   trackId: string;
@@ -489,6 +496,7 @@ export type PlaybackProgressRecord = {
   listenedMs?: number;
   playedAt?: string;
   completed?: boolean;
+  source?: PlaybackSource | null;
 };
 
 export type TopArtistItem = {
@@ -503,7 +511,7 @@ export type TopArtistItem = {
 
 const browserBridge: BridgeStatus = {
   state: "connected",
-  pipeName: "\\\\.\\pipe\\foobaka-browser-preview",
+  pipeName: "\\\\.\\pipe\\phoobarium-browser-preview",
   protocolVersion: 2,
   backendInstanceId: "browser-preview",
   bridgeVersion: "0.3.0",
@@ -1080,7 +1088,8 @@ let browserQueue = tracks.slice(0, 8).map(toBackendTrack);
 let browserQueueRevision = 1;
 let browserAutoplaySimilar = true;
 const browserTrackById = new Map(tracks.map((track) => [track.id, track]));
-const browserPlaybackResume = new Map<string, PlaybackResumeRecord>();
+const browserPlaybackResume = new Map<string, PlaybackResumeRecord & { source: PlaybackSource | null }>();
+let browserPlaybackResumeSuppressed = false;
 const browserListeningDaily = new Map<string, ListeningDailyRecord>();
 const browserPlaylistItems = new Map<string, BackendTrack[]>(
   playlists.map((playlist, index) => [playlist.id, tracks.slice(index * 8, index * 8 + Math.min(playlist.count, 40)).map(toBackendTrack)]),
@@ -1092,8 +1101,10 @@ let browserPlaylists: PlaylistSummary[] = playlists.map((playlist) => ({
   trackCount: browserPlaylistItems.get(playlist.id)?.length ?? playlist.count,
   durationMs: (browserPlaylistItems.get(playlist.id) ?? []).reduce((sum, track) => sum + track.durationMs, 0),
   artworkUrls: [],
+  playCount: 0,
   updatedAt: new Date(0).toISOString(),
 }));
+let browserPlaybackLastSession: PlaybackLastSession | null = null;
 
 const browserRecordPlaybackProgress = (record: PlaybackProgressRecord) => {
   const track = browserTrackById.get(record.trackId);
@@ -1109,8 +1120,11 @@ const browserRecordPlaybackProgress = (record: PlaybackProgressRecord) => {
     updatedAt: playedAt,
     completed,
   };
-  if (completed) browserPlaybackResume.delete(record.trackId);
-  else browserPlaybackResume.set(record.trackId, resumeRecord);
+  browserPlaybackLastSession = {
+    ...resumeRecord,
+    source: record.source ?? browserPlaybackLastSession?.source ?? null,
+    track: toBackendTrack(track),
+  };
 
   const listenedMs = Math.max(0, Math.round(record.listenedMs ?? 0));
   if (listenedMs > 0) {
@@ -1149,6 +1163,28 @@ const browserTracksForSource = (source: PlaybackSource): BackendTrack[] => {
     if (source.type === "library" && source.view === "favorites") items = items.filter((track) => track.liked);
   }
   return items.map(toBackendTrack);
+};
+
+const browserReplacePlaybackResumeContext = (source: PlaybackSource, startTrackId?: string) => {
+  const sourceTracks = browserTracksForSource(source);
+  if (sourceTracks.length === 0) throw new Error("the playback source is empty");
+  const startTrack = startTrackId
+    ? sourceTracks.find((track) => track.id === startTrackId)
+    : sourceTracks[0];
+  if (!startTrack) throw new Error("startTrackId is not in the playback source");
+
+  browserPlaybackResumeSuppressed = false;
+  browserPlaybackResume.clear();
+  browserPlaybackResume.set(startTrack.id, {
+    trackId: startTrack.id,
+    positionMs: 0,
+    durationMs: startTrack.durationMs,
+    updatedAt: new Date().toISOString(),
+    completed: false,
+    source,
+  });
+  browserQueue = sourceTracks;
+  browserQueueRevision += 1;
 };
 
 const browserTrackHaystack = (track: BrowserTrack) => {
@@ -1192,13 +1228,16 @@ const normalizeSummary = (value: Partial<LibrarySummary> | AppBootstrap["library
   playlistItemCount: "playlistItemCount" in value ? value.playlistItemCount ?? 0 : 0,
   playlistDurationMs: "playlistDurationMs" in value ? value.playlistDurationMs ?? 0 : 0,
   favoriteCount: "favoriteCount" in value ? value.favoriteCount ?? 0 : 0,
+  favoriteArtworkUrl: "favoriteArtworkUrl" in value ? value.favoriteArtworkUrl ?? null : null,
+  favoriteArtworkTrackId: "favoriteArtworkTrackId" in value ? value.favoriteArtworkTrackId ?? null : null,
+  favoritePlayCount: "favoritePlayCount" in value ? value.favoritePlayCount ?? 0 : 0,
 });
 
 export const backend = {
   getAppBootstrap: () =>
     call<AppBootstrap>("get_app_bootstrap", undefined, () => ({
       app: {
-        name: "Foobaka",
+        name: "Phoobarium",
         version: "0.1.0",
         platform: "browser",
         arch: "preview",
@@ -1449,6 +1488,9 @@ export const backend = {
         playlistItemCount: [...browserPlaylistItems.values()].reduce((sum, items) => sum + items.length, 0),
         playlistDurationMs: [...browserPlaylistItems.values()].flat().reduce((sum, track) => sum + track.durationMs, 0),
         favoriteCount: tracks.filter((track) => track.liked).length,
+        favoriteArtworkUrl: tracks.find((track) => track.liked)?.artworkUrl ?? null,
+        favoriteArtworkTrackId: tracks.find((track) => track.liked)?.id ?? null,
+        favoritePlayCount: 0,
       }),
       async () => normalizeSummary((await invoke<AppBootstrap>("get_app_bootstrap")).library),
     ).then(normalizeSummary),
@@ -1552,7 +1594,7 @@ export const backend = {
   playbackRecordProgress: (request: PlaybackProgressRecord) =>
     callCompat<PlaybackResumeRecord>(
       "playback_record_progress",
-      request,
+      { record: request },
       () => browserRecordPlaybackProgress(request),
     ),
 
@@ -1560,14 +1602,35 @@ export const backend = {
     callCompat<PlaybackResumeItem[]>(
       "playback_list_resume",
       { limit },
-      () => [...browserPlaybackResume.values()]
-        .filter(isResumeEligible)
-        .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-        .slice(0, Math.max(0, limit))
-        .flatMap((record) => {
-          const track = browserTrackById.get(record.trackId);
-          return track ? [{ ...record, track: toBackendTrack(track) }] : [];
-        }),
+      () => {
+        if (browserPlaybackResumeSuppressed) return [];
+        return [...browserPlaybackResume.values()]
+          .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+          .flatMap((record) => {
+            const sourceTracks = record.source ? browserTracksForSource(record.source) : [];
+            const lastSession = browserPlaybackLastSession
+              && sourceTracks.some((track) => track.id === browserPlaybackLastSession?.trackId)
+              ? browserPlaybackLastSession
+              : null;
+            const anchored = lastSession
+              ? { ...record, ...lastSession, source: record.source }
+              : record;
+            const contextual = record.source?.type !== "explicit"
+              ? record.source != null
+              : record.source.trackIds.length > 1;
+            if (!contextual && !isResumeEligible(anchored)) return [];
+            const track = browserTrackById.get(anchored.trackId);
+            return track ? [{ ...anchored, track: toBackendTrack(track) }] : [];
+          })
+          .slice(0, Math.max(0, limit));
+      },
+    ),
+
+  playbackGetLastSession: () =>
+    callCompat<PlaybackLastSession | null>(
+      "playback_get_last_session",
+      undefined,
+      () => browserPlaybackLastSession,
     ),
 
   playbackClearResume: () =>
@@ -1576,6 +1639,7 @@ export const backend = {
       undefined,
       () => {
         browserPlaybackResume.clear();
+        browserPlaybackResumeSuppressed = true;
       },
     ),
 
@@ -1623,7 +1687,9 @@ export const backend = {
     callCompat<PlayerSnapshot | void>(
       "player_play_context",
       { context: request },
-      () => undefined,
+      () => {
+        browserReplacePlaybackResumeContext(request.source, request.startTrackId);
+      },
     ),
 
   playerSetPlaybackOrder: (orderId: string) =>
@@ -1689,7 +1755,7 @@ export const backend = {
   playlistCreate: (request: { name: string; description?: string }) =>
     callCompat<PlaylistSummary>("playlist_create", request, () => {
       const id = `browser-playlist-${Date.now()}`;
-      const playlist: PlaylistSummary = { id, name: request.name, description: request.description ?? null, trackCount: 0, durationMs: 0, artworkUrls: [], updatedAt: new Date().toISOString() };
+      const playlist: PlaylistSummary = { id, name: request.name, description: request.description ?? null, trackCount: 0, durationMs: 0, artworkUrls: [], playCount: 0, updatedAt: new Date().toISOString() };
       browserPlaylists = [...browserPlaylists, playlist];
       browserPlaylistItems.set(id, []);
       return playlist;

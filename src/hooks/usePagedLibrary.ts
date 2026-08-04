@@ -49,6 +49,7 @@ type PagedState<T> = {
   error: string | null;
   hasMore: boolean;
   loadMore: () => void;
+  ensureLoadedThrough: (index: number) => Promise<boolean>;
   reload: () => void;
 };
 
@@ -64,34 +65,64 @@ function usePagedResource<TWire, TView>(
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
   const nextOffset = useRef(0);
-  const inFlight = useRef(false);
+  const loadedCount = useRef(0);
+  const totalCount = useRef(0);
+  const inFlight = useRef<Promise<boolean> | null>(null);
 
-  const request = useCallback(async (reset = false) => {
-    if (inFlight.current) return;
-    inFlight.current = true;
+  const request = useCallback((reset = false, requestedLimit = pageSize): Promise<boolean> => {
+    if (inFlight.current) return inFlight.current;
     const token = generation.current;
     const offset = reset ? 0 : nextOffset.current;
+    const limit = Math.min(500, Math.max(1, requestedLimit));
     setLoading(true);
     setError(null);
-    try {
-      const page = await fetchPage(offset, pageSize);
-      if (token !== generation.current) return;
-      const mapped = page.items.map(map);
-      setItems((current) => reset ? mapped : [...current, ...mapped]);
-      setTotal(page.total);
-      nextOffset.current = page.offset + page.items.length;
-    } catch (cause) {
-      if (token === generation.current) setError(describeBackendError(cause));
-    } finally {
-      if (token === generation.current) setLoading(false);
-      inFlight.current = false;
-    }
+    const promise = (async () => {
+      try {
+        const page = await fetchPage(offset, limit);
+        if (token !== generation.current) return false;
+        const mapped = page.items.map(map);
+        const nextLength = reset ? mapped.length : loadedCount.current + mapped.length;
+        setItems((current) => reset ? mapped : [...current, ...mapped]);
+        setTotal(page.total);
+        loadedCount.current = nextLength;
+        totalCount.current = page.total;
+        nextOffset.current = page.offset + page.items.length;
+        return true;
+      } catch (cause) {
+        if (token === generation.current) setError(describeBackendError(cause));
+        return false;
+      } finally {
+        if (token === generation.current) setLoading(false);
+      }
+    })();
+    inFlight.current = promise;
+    void promise.finally(() => {
+      if (inFlight.current === promise) inFlight.current = null;
+    });
+    return promise;
   }, [fetchPage, map, pageSize]);
+
+  const ensureLoadedThrough = useCallback(async (index: number): Promise<boolean> => {
+    const target = Math.max(0, Math.floor(index));
+    let attempts = 0;
+    while (loadedCount.current <= target && attempts < 32) {
+      if (totalCount.current > 0 && loadedCount.current >= totalCount.current) break;
+      const before = loadedCount.current;
+      const remaining = target + 1 - loadedCount.current;
+      const loaded = await request(false, Math.max(pageSize, Math.min(500, remaining)));
+      attempts += 1;
+      if (!loaded) break;
+      if (loadedCount.current === before) break;
+    }
+    return loadedCount.current > target || (totalCount.current > 0 && loadedCount.current >= totalCount.current);
+  }, [pageSize, request]);
 
   useEffect(() => {
     generation.current += 1;
     nextOffset.current = 0;
-    inFlight.current = false;
+    loadedCount.current = 0;
+    totalCount.current = 0;
+    inFlight.current = null;
     setItems([]);
     setTotal(0);
     void request(true);
@@ -104,10 +135,13 @@ function usePagedResource<TWire, TView>(
     error,
     hasMore: items.length < total,
     loadMore: () => void request(false),
+    ensureLoadedThrough,
     reload: () => {
       generation.current += 1;
       nextOffset.current = 0;
-      inFlight.current = false;
+      loadedCount.current = 0;
+      totalCount.current = 0;
+      inFlight.current = null;
       setItems([]);
       void request(true);
     },

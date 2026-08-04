@@ -11,7 +11,8 @@ $cacheRoot = Join-Path $repositoryRoot ".cache\foobar-sdk-2025-03-07"
 $archivePath = Join-Path $repositoryRoot ".cache\SDK-2025-03-07.7z"
 $buildRoot = Join-Path $bridgeRoot "build-sdk"
 $resourceRoot = Join-Path $repositoryRoot "src-tauri\resources\bridge"
-$resourceDll = Join-Path $resourceRoot "foo_foobaka_bridge.dll"
+$resourceDll = Join-Path $resourceRoot "foo_phoobarium_bridge.dll"
+$verifyBridge = Join-Path $PSScriptRoot "verify-bridge-binary.ps1"
 $sdkUrl = "https://www.foobar2000.org/downloads/SDK-2025-03-07.7z"
 
 function Resolve-CMake {
@@ -25,6 +26,16 @@ function Resolve-CMake {
         Select-Object -First 1 -ExpandProperty FullName
     if (-not $candidate) { throw "CMake was not found on PATH or in Visual Studio." }
     return $candidate
+}
+
+function Get-Sha256Hex([string]$Path) {
+    $provider = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        return [BitConverter]::ToString($provider.ComputeHash($bytes)).Replace("-", "")
+    } finally {
+        $provider.Dispose()
+    }
 }
 
 if (-not $SdkDir) {
@@ -51,24 +62,36 @@ $cmake = Resolve-CMake
 
 & $cmake -S $bridgeRoot -B $buildRoot -A x64 `
     "-DFOOBAR_SDK_DIR=$resolvedSdk" `
-    -DFOOBAKA_BUILD_TESTS=ON `
-    -DFOOBAKA_SDK_ENABLE_PLAYBACK_ADAPTER=ON `
-    -DFOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER=ON `
-    -DFOOBAKA_SDK_ENABLE_PLAYLIST_ADAPTER=ON `
-    -DFOOBAKA_SDK_ENABLE_ARTWORK_ADAPTER=ON `
-    -DFOOBAKA_SDK_ENABLE_AUDIO_ADAPTER=ON
+    -DPHOOBARIUM_BUILD_TESTS=ON `
+    -DPHOOBARIUM_SDK_ENABLE_PLAYBACK_ADAPTER=ON `
+    -DPHOOBARIUM_SDK_ENABLE_LIBRARY_ADAPTER=ON `
+    -DPHOOBARIUM_SDK_ENABLE_PLAYLIST_ADAPTER=ON `
+    -DPHOOBARIUM_SDK_ENABLE_ARTWORK_ADAPTER=ON `
+    -DPHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER=ON
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $cmake --build $buildRoot --config Release --target foo_foobaka_bridge foobaka_bridge_tests --parallel
+& $cmake --build $buildRoot --config Release --target foo_phoobarium_bridge phoobarium_bridge_tests --parallel
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $ctest = Join-Path (Split-Path -Parent $cmake) "ctest.exe"
 & $ctest --test-dir $buildRoot -C Release --output-on-failure
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$builtDll = Join-Path $buildRoot "Release\foo_foobaka_bridge.dll"
+$builtDll = Join-Path $buildRoot "Release\foo_phoobarium_bridge.dll"
 if (-not (Test-Path -LiteralPath $builtDll)) {
     throw "The SDK build did not produce $builtDll."
 }
+& $verifyBridge -Path $builtDll
+$builtHash = Get-Sha256Hex $builtDll
 New-Item -ItemType Directory -Force -Path $resourceRoot | Out-Null
-Copy-Item -LiteralPath $builtDll -Destination $resourceDll -Force
+$stagingDll = "$resourceDll.new"
+try {
+    Copy-Item -LiteralPath $builtDll -Destination $stagingDll -Force
+    & $verifyBridge -Path $stagingDll -ExpectedSha256 $builtHash
+    Move-Item -LiteralPath $stagingDll -Destination $resourceDll -Force
+} finally {
+    if (Test-Path -LiteralPath $stagingDll) {
+        Remove-Item -LiteralPath $stagingDll -Force
+    }
+}
+& $verifyBridge -Path $resourceDll -ExpectedSha256 $builtHash
 Write-Host "Bridge resource ready: $resourceDll"

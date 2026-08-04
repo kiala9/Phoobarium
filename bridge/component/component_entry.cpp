@@ -1,7 +1,7 @@
 #include "foobar_adapter.hpp"
 
-#include "foo_foobaka_bridge/bridge_runtime.hpp"
-#include "foo_foobaka_bridge/transport.hpp"
+#include "foo_phoobarium_bridge/bridge_runtime.hpp"
+#include "foo_phoobarium_bridge/transport.hpp"
 
 #include <winsock2.h>
 #include <windows.h>
@@ -13,22 +13,22 @@
 #include <memory>
 #include <utility>
 
-#ifndef FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER
-#define FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER 0
+#ifndef PHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER
+#define PHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER 0
 #endif
 
 DECLARE_COMPONENT_VERSION(
-    "Foobaka Bridge", "0.4.2",
-    "Local named-pipe bridge for the Foobaka desktop application.");
+    "Phoobarium Bridge", "0.4.2",
+    "Local named-pipe bridge for the Phoobarium desktop application.");
 
-VALIDATE_COMPONENT_FILENAME("foo_foobaka_bridge.dll");
+VALIDATE_COMPONENT_FILENAME("foo_phoobarium_bridge.dll");
 
 namespace {
 
-class FoobakaBridgeLifecycle : public initquit {
+class PhoobariumBridgeLifecycle : public initquit {
  public:
   void on_init() override {
-    foobaka::bridge::BridgeRuntimeOptions options;
+    phoobarium::bridge::BridgeRuntimeOptions options;
     options.capabilities.push_back("bridge.core");
     options.capabilities.push_back("bridge.v2");
     options.capabilities.push_back("host.lifecycle");
@@ -43,7 +43,7 @@ class FoobakaBridgeLifecycle : public initquit {
 #else
     options.architecture = "unknown";
 #endif
-#if FOOBAKA_SDK_ENABLE_PLAYBACK_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_PLAYBACK_ADAPTER
     options.capabilities.push_back("player.read");
     options.capabilities.push_back("player.control");
     options.capabilities.push_back("player.queue");
@@ -51,20 +51,20 @@ class FoobakaBridgeLifecycle : public initquit {
     options.capabilities.push_back("player.queue.current-preserving-replace");
     options.capabilities.push_back("player.playback-order");
 #endif
-#if FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_LIBRARY_ADAPTER
     options.capabilities.push_back("library.read");
     options.capabilities.push_back("library.events");
     options.capabilities.push_back("library.roots");
     options.capabilities.push_back("media.inspect");
 #endif
-#if FOOBAKA_SDK_ENABLE_PLAYLIST_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_PLAYLIST_ADAPTER
     options.capabilities.push_back("playlist.read");
     options.capabilities.push_back("queue.read");
 #endif
-#if FOOBAKA_SDK_ENABLE_ARTWORK_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_ARTWORK_ADAPTER
     options.capabilities.push_back("artwork.read");
 #endif
-#if FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER
     options.capabilities.push_back("audio.read");
     options.capabilities.push_back("audio.write");
     options.capabilities.push_back("audio.settings.read");
@@ -78,8 +78,8 @@ class FoobakaBridgeLifecycle : public initquit {
     options.capabilities.push_back("audio.spectrum");
     options.capabilities.push_back("host.openPreferences");
 #endif
-    runtime_ = std::make_unique<foobaka::bridge::BridgeRuntime>(
-        foobaka::bridge::make_named_pipe_client_transport(), adapter_,
+    runtime_ = std::make_unique<phoobarium::bridge::BridgeRuntime>(
+        phoobarium::bridge::make_named_pipe_client_transport(), adapter_,
         std::move(options));
     runtime_->start();
   }
@@ -92,10 +92,10 @@ class FoobakaBridgeLifecycle : public initquit {
   }
 
  private:
-  foobaka::bridge::component::FoobarAdapter adapter_;
-  std::unique_ptr<foobaka::bridge::BridgeRuntime> runtime_;
+  phoobarium::bridge::component::FoobarAdapter adapter_;
+  std::unique_ptr<phoobarium::bridge::BridgeRuntime> runtime_;
 };
 
-initquit_factory_t<FoobakaBridgeLifecycle> g_foobaka_bridge_lifecycle;
+initquit_factory_t<PhoobariumBridgeLifecycle> g_phoobarium_bridge_lifecycle;
 
 }  // namespace

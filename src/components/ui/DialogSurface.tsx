@@ -19,7 +19,7 @@ type DialogRequest =
     };
 
 const requestDialog = (request: DialogRequest) => {
-  window.dispatchEvent(new CustomEvent<DialogRequest>("foobaka:dialog", { detail: request }));
+  window.dispatchEvent(new CustomEvent<DialogRequest>("phoobarium:dialog", { detail: request }));
 };
 
 export const confirmDialog = (message: string, title = "请确认", confirmLabel = "确认") =>
@@ -51,8 +51,8 @@ export function DialogHost() {
       });
       setValue(next.kind === "prompt" ? next.initialValue : "");
     };
-    window.addEventListener("foobaka:dialog", onRequest);
-    return () => window.removeEventListener("foobaka:dialog", onRequest);
+    window.addEventListener("phoobarium:dialog", onRequest);
+    return () => window.removeEventListener("phoobarium:dialog", onRequest);
   }, []);
 
   useEffect(() => {
@@ -127,7 +127,7 @@ export function DialogHost() {
   return createPortal(
     <div className="dialog-scrim" onMouseDown={() => close(false)} role="presentation">
       <form
-        aria-labelledby="foobaka-dialog-title"
+        aria-labelledby="phoobarium-dialog-title"
         aria-modal="true"
         className="dialog-surface"
         onMouseDown={(event) => event.stopPropagation()}
@@ -135,7 +135,7 @@ export function DialogHost() {
         ref={dialogRef}
         role="dialog"
       >
-        <h2 id="foobaka-dialog-title">{request.title}</h2>
+        <h2 id="phoobarium-dialog-title">{request.title}</h2>
         <p>{request.message}</p>
         {request.kind === "prompt" && (
           <input onChange={(event) => setValue(event.target.value)} ref={inputRef} value={value} />

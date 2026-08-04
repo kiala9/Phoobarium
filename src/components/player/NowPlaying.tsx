@@ -14,12 +14,6 @@ const formatSeconds = (seconds: number) => {
 export function NowPlaying() {
   const track = usePlayerStore((state) => state.currentTrack);
   const playing = usePlayerStore((state) => state.playing);
-  const source = usePlayerStore((state) => state.source);
-  // When playback started from an album context, the source carries the real
-  // album id whose artwork entry the detail page already resolved; the
-  // synthetic per-title key would start an empty candidate chain and render
-  // the placeholder instead of the album cover.
-  const coverAlbumId = source?.type === "album" ? source.albumId : track.albumId;
   const shuffle = usePlayerStore((state) => state.shuffle);
   const repeat = usePlayerStore((state) => state.repeat);
   const progress = usePlayerStore((state) => state.progress);
@@ -86,7 +80,7 @@ export function NowPlaying() {
       {heartbeatNotice && <div className={`page-notice ${heartbeatNotice.error ? "is-error" : ""}`} role={heartbeatNotice.error ? "alert" : "status"}>{heartbeatNotice.message}</div>}
       {!heartbeatNotice && commandError && <div className="page-notice is-error" role="alert">{commandError}</div>}
       <div className="now-playing__track" key={track.id}>
-        <CoverArt albumId={coverAlbumId} artworkTrackIds={track.albumArtworkTrackIds} artworkUrl={track.artworkUrl} hue={track.hue} size="small" title={track.title} trackId={track.id} />
+        <CoverArt albumId={track.albumId} artworkTrackIds={track.albumArtworkTrackIds} artworkUrl={track.artworkUrl} hue={track.hue} size="small" title={track.title} trackId={track.id} />
         <div className="now-playing__meta">
           <strong>{track.title}</strong>
           <span>{track.artist}</span>

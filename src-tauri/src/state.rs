@@ -22,7 +22,7 @@ static OPERATIONAL_LOG_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 
 pub struct AppState {
     pub database: Arc<Mutex<Connection>>,
-    /// Serializes every mutation of Foobaka's managed playback queue. The
+    /// Serializes every mutation of Phoobarium's managed playback queue. The
     /// Bridge revision is optimistic-concurrency state, so two otherwise valid
     /// writers must never stage replacements against the same base revision.
     pub queue_mutation: Arc<tokio::sync::Mutex<()>>,
@@ -79,7 +79,7 @@ impl AppState {
             cache_dir = %paths.cache_dir.display(),
             log_dir = %paths.log_dir.display(),
             session_file = %paths.session_file.display(),
-            "Foobaka core initialized"
+            "Phoobarium core initialized"
         );
         append_operational_log("core initialized");
 
@@ -100,7 +100,7 @@ impl AppState {
 
     pub fn app_info(&self) -> AppInfo {
         AppInfo {
-            name: "Foobaka Next".into(),
+            name: "Phoobarium".into(),
             version: self.session.app_version.clone(),
             platform: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
@@ -110,6 +110,18 @@ impl AppState {
     }
 
     pub fn cleanup(&self) {
+        let player = self.player.lock().clone();
+        if let Some(track) = player.track.as_ref() {
+            if let Err(error) = db::checkpoint_playback_resume_on_exit(
+                &self.database.lock(),
+                &track.id,
+                player.position_ms,
+                player.duration_ms.max(track.duration_ms),
+                player.source.clone(),
+            ) {
+                tracing::warn!(%error, track_id = %track.id, "could not checkpoint playback context on exit");
+            }
+        }
         if let Err(error) = self.backend.stop() {
             tracing::warn!(%error, "could not stop managed foobar2000 backend");
         }
@@ -181,7 +193,7 @@ pub fn initialize_process_logging() -> ApiResult<()> {
         .ok_or_else(|| ApiError::new("logging_error", "LOCALAPPDATA is not available"))?;
     let log_dir = local_app_data.join("Foobaka").join("logs");
     std::fs::create_dir_all(&log_dir)?;
-    let appender = tracing_appender::rolling::daily(&log_dir, "foobaka.log");
+    let appender = tracing_appender::rolling::daily(&log_dir, "phoobarium.log");
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("foobaka_next_lib=info,warn"));

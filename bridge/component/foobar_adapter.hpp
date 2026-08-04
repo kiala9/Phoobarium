@@ -1,6 +1,6 @@
 #pragma once
 
-#include "foo_foobaka_bridge/adapter.hpp"
+#include "foo_phoobarium_bridge/adapter.hpp"
 
 #include <functional>
 #include <cstdint>
@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace foobaka::bridge::component {
+namespace phoobarium::bridge::component {
 
 // SDK boundary only. No foobar service may be called from BridgeRuntime's IO
 // thread. Complete the TODOs in the .cpp against the vendored SDK version.
@@ -69,4 +69,4 @@ class FoobarAdapter final : public IBridgeAdapter {
   bool artwork_worker_running_{false};
 };
 
-}  // namespace foobaka::bridge::component
+}  // namespace phoobarium::bridge::component

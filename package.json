@@ -1,5 +1,5 @@
 {
-  "name": "foobaka-next",
+  "name": "phoobarium",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -17,6 +17,7 @@
     "test:visual:update": "playwright test --grep @visual --update-snapshots",
     "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml",
     "check:bridge": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-bridge.ps1",
+    "check:bridge-resource": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-bridge-binary.ps1 -Path src-tauri/resources/bridge/foo_phoobarium_bridge.dll",
     "build:icons": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-icons.ps1",
     "build:bridge-sdk": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-bridge-sdk.ps1",
     "test:bridge-live": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-live-bridge.ps1",

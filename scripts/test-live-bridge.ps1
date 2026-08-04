@@ -13,9 +13,10 @@ if (-not $TauriExe) {
     $TauriExe = Join-Path $repositoryRoot "src-tauri\target\debug\foobaka-next.exe"
 }
 if (-not $BridgeDll) {
-    $BridgeDll = Join-Path $repositoryRoot "src-tauri\resources\bridge\foo_foobaka_bridge.dll"
+    $BridgeDll = Join-Path $repositoryRoot "src-tauri\resources\bridge\foo_phoobarium_bridge.dll"
 }
 $cacheRoot = Join-Path $repositoryRoot ".cache"
+$verifyBridge = Join-Path $PSScriptRoot "verify-bridge-binary.ps1"
 $testLocalAppData = Join-Path $cacheRoot "live-localappdata"
 $testRoot = Join-Path $testLocalAppData "Foobaka\backend\foobar2000"
 
@@ -29,6 +30,7 @@ foreach ($required in @(
         throw "Required live-test file is missing: $required"
     }
 }
+& $verifyBridge -Path $BridgeDll
 
 $resolvedCache = [System.IO.Path]::GetFullPath($cacheRoot).TrimEnd('\')
 $resolvedTarget = [System.IO.Path]::GetFullPath($testLocalAppData)
@@ -57,26 +59,39 @@ if (Test-Path -LiteralPath (Join-Path $modernProfile "config.sqlite")) {
     New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
 }
 
-$componentRoot = Join-Path $profileRoot "user-components-x64\foo_foobaka_bridge"
+# The source fixture intentionally keeps the legacy Foobaka component for
+# migration coverage. A managed Phoobarium smoke must load exactly the new
+# component, otherwise a successful handshake would not prove which DLL won.
+$legacyComponentRoots = @(
+    (Join-Path $profileRoot "user-components-x64\foo_foobaka_bridge"),
+    (Join-Path $profileRoot "user-components\foo_foobaka_bridge")
+)
+foreach ($legacyComponentRoot in $legacyComponentRoots) {
+    if (Test-Path -LiteralPath $legacyComponentRoot) {
+        Remove-Item -LiteralPath $legacyComponentRoot -Recurse -Force
+    }
+}
+
+$componentRoot = Join-Path $profileRoot "user-components-x64\foo_phoobarium_bridge"
 New-Item -ItemType Directory -Force -Path $componentRoot | Out-Null
-Copy-Item -LiteralPath $BridgeDll -Destination (Join-Path $componentRoot "foo_foobaka_bridge.dll")
+Copy-Item -LiteralPath $BridgeDll -Destination (Join-Path $componentRoot "foo_phoobarium_bridge.dll")
 
 $previousLocalAppData = $env:LOCALAPPDATA
-$previousIsolatedTest = $env:FOOBAKA_TEST_ISOLATED
+$previousIsolatedTest = $env:PHOOBARIUM_TEST_ISOLATED
 $desktopProcess = $null
 $passed = $false
 $desktopStdout = Join-Path $testLocalAppData "Foobaka\logs\live-desktop.stdout.log"
 $desktopStderr = Join-Path $testLocalAppData "Foobaka\logs\live-desktop.stderr.log"
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $desktopStdout) | Out-Null
 
-if (-not ("FoobakaLiveWindowProbe" -as [type])) {
+if (-not ("PhoobariumLiveWindowProbe" -as [type])) {
     Add-Type @"
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
-public static class FoobakaLiveWindowProbe {
+public static class PhoobariumLiveWindowProbe {
     public sealed class WindowInfo {
         public uint ProcessId { get; set; }
         public string Title { get; set; }
@@ -131,7 +146,7 @@ function Read-SharedTextFile([string]$Path) {
 
 try {
     $env:LOCALAPPDATA = $testLocalAppData
-    $env:FOOBAKA_TEST_ISOLATED = "1"
+    $env:PHOOBARIUM_TEST_ISOLATED = "1"
     $desktopProcess = Start-Process -FilePath $TauriExe -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $desktopStdout -RedirectStandardError $desktopStderr
 
@@ -165,13 +180,13 @@ try {
     $stabilityDeadline = [DateTime]::UtcNow.AddSeconds(8)
     do {
         if ($desktopProcess.HasExited) {
-            throw "Foobaka desktop host exited during live acceptance (exit code $($desktopProcess.ExitCode)); inspect $desktopStderr."
+            throw "Phoobarium desktop host exited during live acceptance (exit code $($desktopProcess.ExitCode)); inspect $desktopStderr."
         }
         if (-not (Get-Process -Id $managedProcessId -ErrorAction SilentlyContinue)) {
             throw "Managed foobar exited or restarted during the hidden-window stability check while the desktop host remained alive."
         }
         $visibleBackendWindows = @(
-            [FoobakaLiveWindowProbe]::VisibleForProcess($managedProcessId)
+            [PhoobariumLiveWindowProbe]::VisibleForProcess($managedProcessId)
         )
         if ($visibleBackendWindows.Count -ne 0) {
             $windowTitles = ($visibleBackendWindows | ForEach-Object {
@@ -203,7 +218,7 @@ finally {
         } catch {}
     }
     $env:LOCALAPPDATA = $previousLocalAppData
-    $env:FOOBAKA_TEST_ISOLATED = $previousIsolatedTest
+    $env:PHOOBARIUM_TEST_ISOLATED = $previousIsolatedTest
 
     if ($passed -and -not $KeepArtifacts) {
         foreach ($target in @($testLocalAppData)) {

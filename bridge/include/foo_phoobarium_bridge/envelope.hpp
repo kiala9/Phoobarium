@@ -1,6 +1,6 @@
 #pragma once
 
-#include "foo_foobaka_bridge/protocol.hpp"
+#include "foo_phoobarium_bridge/protocol.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 
 struct HandshakeRequest {
   std::uint32_t protocol{};
@@ -55,4 +55,4 @@ void validate_welcome(std::string_view json);
 [[nodiscard]] bool constant_time_equal(
     std::string_view left, std::string_view right) noexcept;
 
-}  // namespace foobaka::bridge
+}  // namespace phoobarium::bridge

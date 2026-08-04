@@ -64,6 +64,35 @@ export function ArtistCard({ artist, onOpen }: { artist: Artist; onOpen?: (artis
   );
 }
 
+export function PlaylistArtwork({
+  playlist,
+  size = "medium",
+  showPlayCount = true,
+}: {
+  playlist: Playlist;
+  size?: "tiny" | "small" | "medium" | "large" | "hero";
+  showPlayCount?: boolean;
+}) {
+  return (
+    <span className={`playlist-artwork playlist-artwork--${size}`}>
+      <CoverArt
+        artworkUrl={playlist.artworkUrl}
+        hue={playlist.hue}
+        label={playlist.name.slice(0, 4)}
+        size={size}
+        title={playlist.name}
+        trackId={playlist.artworkTrackId ?? undefined}
+      />
+      {playlist.systemView && (
+        <span aria-hidden="true" className="playlist-card__favorite-overlay"><Icon fill="currentColor" name="heart" size={size === "small" || size === "tiny" ? 18 : 44} /></span>
+      )}
+      {showPlayCount && playlist.playCount !== undefined && playlist.playCount > 0 && (
+        <span className="playlist-card__play-count"><Icon name="headphones" size={12} />{formatCompactCount(playlist.playCount)}</span>
+      )}
+    </span>
+  );
+}
+
 export function PlaylistCard({ playlist, onOpen }: { playlist: Playlist; onOpen?: (playlist: Playlist) => void }) {
   const source = usePlayerStore((state) => state.source);
   const playbackSource = playlist.systemView
@@ -74,14 +103,22 @@ export function PlaylistCard({ playlist, onOpen }: { playlist: Playlist; onOpen?
     : source?.type === "playlist" && source.playlistId === playlist.id;
   return (
     <article aria-current={selected ? "true" : undefined} className={`media-card playlist-card ${playlist.systemView ? "is-system-playlist" : ""} ${selected ? "is-selected" : ""}`} data-context-id={playlist.id} data-context-title={playlist.name} data-context-type={playlist.systemView ? "system-playlist" : "playlist"}>
-      <button aria-label={`播放歌单 ${playlist.name}`} className="media-card__cover-wrap" onClick={() => playerActions.playSource(playbackSource)}>
-        <CoverArt hue={playlist.hue} label={playlist.name.slice(0, 4)} size="medium" title={playlist.name} />
-        <span className="media-card__play"><Icon name="play" size={18} /></span>
-      </button>
+      <div className="media-card__cover-wrap">
+        <button aria-label={`打开歌单 ${playlist.name}`} className="media-card__open-cover" onClick={() => { onOpen?.(playlist); playerActions.openPlaylist(playlist.id); }}>
+          <PlaylistArtwork playlist={playlist} />
+        </button>
+        <button aria-label={`播放歌单 ${playlist.name}`} className="media-card__play" onClick={() => playerActions.playSource(playbackSource)}><Icon name="play" size={18} /></button>
+      </div>
       <div className="media-card__title-row"><button className="media-card__open" onClick={() => { onOpen?.(playlist); playerActions.openPlaylist(playlist.id); }}>{playlist.name}</button>{!playlist.systemView && <MenuButton ariaLabel={`歌单操作：${playlist.name}`} items={playlistMenuItems(playlist)}><Icon name="more" size={16} /></MenuButton>}</div>
-      <span>{playlist.subtitle}</span><small>{playlist.count} 首歌曲</small>
+      <span>{playlist.subtitle}</span><small>{playlist.count} 首歌曲{playlist.playCount ? ` · 播放 ${formatCompactCount(playlist.playCount)}` : ""}</small>
     </article>
   );
+}
+
+function formatCompactCount(value: number): string {
+  if (value >= 10_000) return `${(value / 10_000).toFixed(value >= 100_000 ? 0 : 1)}万`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}千`;
+  return String(Math.max(0, Math.round(value)));
 }
 
 export function CompactTrack({ index, queue, track, source }: { index: number; queue: Track[]; track: Track; source?: Parameters<typeof playerActions.playSource>[0] }) {

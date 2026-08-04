@@ -1,4 +1,4 @@
-# Testing Foobaka Next
+# Testing Phoobarium
 
 The automated baseline is intentionally split from live foobar2000 acceptance.
 Pull requests must be testable on a clean Windows runner without signing
@@ -51,13 +51,13 @@ tests. Browser diagnostics are retained on failure. If
 `bridge/CMakeLists.txt` exists, CI also runs the standalone bridge target:
 
 ```powershell
-cmake -S bridge -B bridge/out/build/ci -A x64 -DFOOBAKA_BUILD_TESTS=ON
-cmake --build bridge/out/build/ci --config Debug --target foobaka_bridge_tests
+cmake -S bridge -B bridge/out/build/ci -A x64 -DPHOOBARIUM_BUILD_TESTS=ON
+cmake --build bridge/out/build/ci --config Debug --target phoobarium_bridge_tests
 ctest --test-dir bridge/out/build/ci -C Debug --output-on-failure
 ```
 
 That target must not resolve or link `FOOBAR_SDK_DIR`. Building the actual
-`foo_foobaka_bridge` component is a separate SDK-enabled integration step.
+`foo_phoobarium_bridge` component is a separate SDK-enabled integration step.
 
 ## Live SDK Bridge smoke
 
@@ -148,7 +148,7 @@ result for every release-candidate run.
 
 ### Managed installation and isolation
 
-1. Start Foobaka without a managed backend. The shell must remain usable and
+1. Start Phoobarium without a managed backend. The shell must remain usable and
    show `uninstalled`; it must not attach to or launch an unrelated foobar.
 2. Exercise offline, interrupted, wrong-hash, wrong-signature, wrong-architecture,
    cancelled, wrong-directory, and repeated installation. Only the pinned
@@ -160,8 +160,8 @@ result for every release-candidate run.
    current-user-only and include the running desktop PID, expiry, and random
    `backendInstanceId`.
 5. Keep another foobar instance running. A Bridge with the wrong identity/token
-   must be rejected and must not alter Foobaka's player state.
-6. Close the Foobaka window and restore it from the tray. Explicit Quit must
+   must be rejected and must not alter Phoobarium's player state.
+6. Close the Phoobarium window and restore it from the tray. Explicit Quit must
    request `/exit`, wait up to five seconds, and terminate only its owned child
    if graceful exit fails.
 7. Kill the managed backend and verify retries at 1, 2, and 5 seconds, followed
@@ -170,8 +170,8 @@ result for every release-candidate run.
 ### Playback and state convergence
 
 1. Exercise play, pause, previous, next, seek, volume, mute if exposed, shuffle,
-   and every repeat mode from Foobaka.
-2. Repeat supported actions with a media key. Foobaka state must converge
+   and every repeat mode from Phoobarium.
+2. Repeat supported actions with a media key. Phoobarium state must converge
    without requiring focus or a page reload.
 3. Issue rapid next/previous and seek changes for 30 seconds. Request/response
    IDs must not cross, stale responses must not overwrite newer events, and
@@ -206,22 +206,22 @@ result for every release-candidate run.
 
 1. Test empty libraries, duplicate playlist names, external existing tracks,
    missing files, Unicode paths, and subsongs.
-2. Cancel during inspection and staging. No source setting or committed Foobaka
+2. Cancel during inspection and staging. No source setting or committed Phoobarium
    row may change.
 3. Test a source with no Bridge. After explicit confirmation, the temporary
    component must be backed up, installed, used, removed, and the exact previous
    component state restored.
 4. Verify staging commit is atomic and duplicate names become ` (2)`, ` (3)`.
-5. Restart both products after migration. Foobaka must use its SQLite/scanned
+5. Restart both products after migration. Phoobarium must use its SQLite/scanned
    data only; changes in the old foobar must not synchronize.
 
 ### Failure recovery and security
 
-1. Kill the managed foobar during playback. Foobaka must fail in-flight commands
+1. Kill the managed foobar during playback. Phoobarium must fail in-flight commands
    cleanly, remain responsive, supervise retries, and keep the durable queue.
-2. Repair or restart after degraded state. The Bridge must reconnect and Foobaka
+2. Repair or restart after degraded state. The Bridge must reconnect and Phoobarium
    must request a canonical player snapshot before trusting partial events.
-3. Crash Foobaka and relaunch. A stale private instance may be retired only by
+3. Crash Phoobarium and relaunch. A stale private instance may be retired only by
    its private executable path; the new process must use a new token/identity.
 4. Suspend/resume Windows, switch users, and sleep beyond the heartbeat timeout.
    Recovery must not require deleting settings or cache files.

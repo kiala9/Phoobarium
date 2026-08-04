@@ -1,6 +1,6 @@
-# Foobaka Next architecture
+# Phoobarium architecture
 
-Foobaka is the product and the durable source of truth. foobar2000 is an
+Phoobarium is the product and the durable source of truth. foobar2000 is an
 isolated implementation detail used for decoding, playback, DSP, output
 selection, and metadata/artwork extraction.
 
@@ -9,7 +9,7 @@ selection, and metadata/artwork extraction.
 ```mermaid
 flowchart LR
     UI["React / WebView2<br/>library, search, queue, lyrics"] <-->|"typed Tauri commands<br/>ordered events"| CORE["Tauri / Rust<br/>BackendManager, SQLite/FTS5,<br/>scanner, migration, caches"]
-    CORE <-->|"authenticated named pipe v2<br/>token + backendInstanceId"| BRIDGE["foo_foobaka_bridge<br/>dedicated I/O thread"]
+    CORE <-->|"authenticated named pipe v2<br/>token + backendInstanceId"| BRIDGE["foo_phoobarium_bridge<br/>dedicated I/O thread"]
     BRIDGE <-->|"foobar main-thread dispatch<br/>and SDK callbacks"| FB["Private portable foobar2000<br/>hidden process"]
     CORE -->|"enumerate and monitor"| MEDIA["User-approved media roots"]
 ```
@@ -43,32 +43,32 @@ become the daily backend accidentally.
   generation-atomic reconciliation, queue revision, playlists, FTS5 search,
   migration staging, lyrics, and WebP artwork thumbnails.
 - Exposes artwork only through the validated cache-only
-  `foobaka-art://localhost/<track-id>/<128|256|512>` protocol.
+  `phoobarium-art://localhost/<track-id>/<128|256|512>` protocol.
 
 ### Bridge
 
 - Uses blocking pipe I/O on a dedicated thread and marshals SDK-required work to
   foobar's main thread.
-- Implements `media.inspectPaths` so Foobaka scanning and the playback engine
+- Implements `media.inspectPaths` so Phoobarium scanning and the playback engine
   agree on supported files, CUE subsongs, duration, and tags.
 - Maintains one hidden internal `Foobaka Playback` playlist as an ephemeral
-  projection of Foobaka's durable queue.
+  projection of Phoobarium's durable queue.
 - Keeps no durable product library and never owns playlist truth.
 
 ## Backend lifecycle
 
 At app startup the pipe server and restricted session descriptor are created
-first. If the private backend is installed, Foobaka starts it with `/hide`.
+first. If the private backend is installed, Phoobarium starts it with `/hide`.
 Bridge connection must complete within 15 seconds. A crash or handshake timeout
 retries after 1, 2, and 5 seconds; a fourth failure stays offline/degraded while
 the Tauri UI remains usable.
 
 Closing the window hides it to the tray. Explicit Quit sends `/exit`, waits up
-to five seconds, and terminates only the child handle Foobaka owns. Backend
+to five seconds, and terminates only the child handle Phoobarium owns. Backend
 Preferences temporarily opens the native settings UI and daily operation keeps
 the native main window hidden.
 
-## Foobaka media library
+## Phoobarium media library
 
 SQLite contains roots, tracks and subsongs, playlists, queue, lyrics, scan
 generations, migration runs, and staging tables. FTS5 indexes title, artist,

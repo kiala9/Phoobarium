@@ -7,7 +7,7 @@ import { VirtualMediaGrid, type VirtualMediaGridHandle } from "../components/ui/
 import { useLibraryStore } from "../store/libraryStore";
 import { usePlayerStore } from "../store/playerStore";
 import { CollectionDetail } from "../components/library/CollectionDetail";
-import { makeViewKey } from "../lib/viewMemory";
+import { getViewControl, makeViewKey, saveViewControl } from "../lib/viewMemory";
 import type { ViewMemorySnapshot } from "../lib/viewMemory";
 
 const options = [
@@ -25,7 +25,7 @@ const formatDuration = (durationMs: number) => {
 };
 
 export function AlbumsPage() {
-  const [sort, setSort] = useState("recent:desc");
+  const [sort, setSort] = useState(() => getViewControl("controls:albums:sort", "recent:desc"));
   const summary = useLibraryStore((state) => state.summary);
   const activeAlbum = usePlayerStore((state) => state.activeAlbum);
   const albums = usePagedAlbums({ sort });
@@ -33,16 +33,20 @@ export function AlbumsPage() {
   const gridRef = useRef<VirtualMediaGridHandle>(null);
   const returnLocationRef = useRef<ViewMemorySnapshot | null>(null);
   const viewKey = makeViewKey(["albums", sort]);
+  const changeSort = (value: string) => {
+    saveViewControl("controls:albums:sort", value);
+    setSort(value);
+  };
   useMotionIn(pageRef, sort, { duration: 140, easing: "cubic-bezier(.16,1,.3,1)", initialOpacity: .72, translateY: 4, scale: .998 });
   if (activeAlbum) return <CollectionDetail item={activeAlbum} kind="album" />;
   return (
     <div className="page page-virtual-library page-library-browser" data-testid="page-albums" ref={pageRef}>
       <div className="library-header">
         <div><span className="eyebrow">资料库</span><h1>专辑</h1><p>{summary.albumCount.toLocaleString("zh-CN")} 张专辑 · {summary.trackCount.toLocaleString("zh-CN")} 首歌曲 · {formatDuration(summary.totalDurationMs)} · {options.find((item) => item.value === sort)?.label}</p></div>
-        <div className="library-actions"><Select ariaLabel="专辑排序" className="sort-button custom-select" onChange={setSort} options={options} value={sort} /></div>
+        <div className="library-actions"><Select ariaLabel="专辑排序" className="sort-button custom-select" onChange={changeSort} options={options} value={sort} /></div>
       </div>
       {albums.error && <div className="library-empty">专辑载入失败：{albums.error}<button onClick={albums.reload}>重试</button></div>}
-      <VirtualMediaGrid ref={gridRef} hasMore={albums.hasMore} itemKey={(album) => album.id} items={albums.items} loading={albums.loading} onEndReached={albums.loadMore} renderItem={(album) => <AlbumCard album={album} onOpen={() => { returnLocationRef.current = gridRef.current?.saveSnapshot(album.id) ?? null; }} />} returnLocation={returnLocationRef.current} viewKey={viewKey} />
+      <VirtualMediaGrid ensureLoadedThrough={albums.ensureLoadedThrough} ref={gridRef} hasMore={albums.hasMore} itemKey={(album) => album.id} items={albums.items} loading={albums.loading} onEndReached={albums.loadMore} renderItem={(album) => <AlbumCard album={album} onOpen={() => { returnLocationRef.current = gridRef.current?.saveSnapshot(album.id) ?? null; }} />} returnLocation={returnLocationRef.current} viewKey={viewKey} />
     </div>
   );
 }

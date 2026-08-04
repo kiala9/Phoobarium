@@ -1,4 +1,5 @@
 use crate::{
+    backend,
     db::{self, IncomingTrack, MigrationPlaylistInput},
     error::{ApiError, ApiResult},
     foobar, lyrics,
@@ -76,7 +77,7 @@ pub async fn inspect(
             requires_temporary_bridge: false,
             estimated_track_count: None,
             playlist_count: None,
-            message: "当前路径是 Foobaka 私有后端，不需要迁移。".into(),
+            message: "当前路径是 Phoobarium 私有后端，不需要迁移。".into(),
         });
     }
     let component = foobar::bridge_component_destination(&source)?;
@@ -174,7 +175,24 @@ async fn run_temporary_legacy(
     migration_id: &str,
 ) -> ApiResult<()> {
     request_legacy_exit(&source);
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    while !backend::managed_process_ids(&source).is_empty() && Instant::now() < exit_deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let remaining_processes = backend::managed_process_ids(&source);
+    if !remaining_processes.is_empty() {
+        return Err(ApiError::new(
+            "migration_source_stop_blocked",
+            format!(
+                "旧 foobar2000 仍在运行，拒绝替换已加载的 Bridge（进程：{}）",
+                remaining_processes
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
     let bridge_install = foobar::install_bridge_at(&app, &source, true)?;
     let descriptor = SessionDescriptor::create_legacy_migration(&app_version);
     let session_file = paths
@@ -290,8 +308,8 @@ fn launch_legacy(
     let mut command = Command::new(executable);
     command
         .arg("/hide")
-        .env("FOOBAKA_SESSION_FILE", session_file)
-        .env("FOOBAKA_BACKEND_INSTANCE_ID", backend_instance_id);
+        .env("PHOOBARIUM_SESSION_FILE", session_file)
+        .env("PHOOBARIUM_BACKEND_INSTANCE_ID", backend_instance_id);
     if let Some(parent) = executable.parent() {
         command.current_dir(parent);
     }

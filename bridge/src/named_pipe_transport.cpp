@@ -1,4 +1,4 @@
-#include "foo_foobaka_bridge/transport.hpp"
+#include "foo_phoobarium_bridge/transport.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -11,7 +11,7 @@
 #include <Windows.h>
 #endif
 
-namespace foobaka::bridge {
+namespace phoobarium::bridge {
 
 #ifdef _WIN32
 namespace {
@@ -257,4 +257,4 @@ std::unique_ptr<ITransport> make_named_pipe_client_transport() {
 
 #endif
 
-} // namespace foobaka::bridge
+} // namespace phoobarium::bridge

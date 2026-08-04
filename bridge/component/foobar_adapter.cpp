@@ -1,5 +1,5 @@
 #include "foobar_adapter.hpp"
-#include "foo_foobaka_bridge/session.hpp"
+#include "foo_phoobarium_bridge/session.hpp"
 
 #include <winsock2.h>
 #include <windows.h>
@@ -26,27 +26,27 @@
 #include <utility>
 #include <vector>
 
-#ifndef FOOBAKA_SDK_ENABLE_PLAYBACK_ADAPTER
-#define FOOBAKA_SDK_ENABLE_PLAYBACK_ADAPTER 0
+#ifndef PHOOBARIUM_SDK_ENABLE_PLAYBACK_ADAPTER
+#define PHOOBARIUM_SDK_ENABLE_PLAYBACK_ADAPTER 0
 #endif
 
-#ifndef FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER
-#define FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER 0
+#ifndef PHOOBARIUM_SDK_ENABLE_LIBRARY_ADAPTER
+#define PHOOBARIUM_SDK_ENABLE_LIBRARY_ADAPTER 0
 #endif
 
-#ifndef FOOBAKA_SDK_ENABLE_ARTWORK_ADAPTER
-#define FOOBAKA_SDK_ENABLE_ARTWORK_ADAPTER 0
+#ifndef PHOOBARIUM_SDK_ENABLE_ARTWORK_ADAPTER
+#define PHOOBARIUM_SDK_ENABLE_ARTWORK_ADAPTER 0
 #endif
 
-#ifndef FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER
-#define FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER 0
+#ifndef PHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER
+#define PHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER 0
 #endif
 
-#ifndef FOOBAKA_SDK_ENABLE_PLAYLIST_ADAPTER
-#define FOOBAKA_SDK_ENABLE_PLAYLIST_ADAPTER 0
+#ifndef PHOOBARIUM_SDK_ENABLE_PLAYLIST_ADAPTER
+#define PHOOBARIUM_SDK_ENABLE_PLAYLIST_ADAPTER 0
 #endif
 
-namespace foobaka::bridge::component {
+namespace phoobarium::bridge::component {
 namespace {
 
 void append_adapter_diagnostic(std::string_view message) noexcept {
@@ -1146,7 +1146,7 @@ struct PlaybackOrderCompatibility {
   return complete_track_json(track, duration_seconds);
 }
 
-#if FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_LIBRARY_ADAPTER
 [[nodiscard]] std::string library_delta_json(
     std::string_view operation, metadb_handle_list_cref items) {
   constexpr t_size kPathPreviewLimit = 128;
@@ -1169,7 +1169,7 @@ struct PlaybackOrderCompatibility {
 }  // namespace
 
 struct FoobarAdapter::SdkCallbacks {
-#if FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER
   class Output final : public output_config_change_callback {
    public:
     explicit Output(FoobarAdapter& owner) : owner_(owner) {}
@@ -1215,7 +1215,7 @@ struct FoobarAdapter::SdkCallbacks {
   visualisation_stream::ptr spectrum;
 #endif
 
-#if FOOBAKA_SDK_ENABLE_PLAYBACK_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_PLAYBACK_ADAPTER
   class Playback final : public play_callback_impl_base {
    public:
     explicit Playback(FoobarAdapter& owner)
@@ -1262,7 +1262,7 @@ struct FoobarAdapter::SdkCallbacks {
   std::unique_ptr<Playback> playback;
 #endif
 
-#if FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_LIBRARY_ADAPTER
   class Library final : public library_callback_dynamic_impl_base {
    public:
     explicit Library(FoobarAdapter& owner) : owner_(owner) {}
@@ -1304,7 +1304,7 @@ void FoobarAdapter::attach(IBridgeHost& host) {
 
   // attach() runs during initquit::on_init on foobar's main thread.
   callbacks_ = std::make_unique<SdkCallbacks>();
-#if FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER
   try {
     callbacks_->output = std::make_unique<SdkCallbacks::Output>(*this);
     callbacks_->replay_gain = std::make_unique<SdkCallbacks::ReplayGain>(*this);
@@ -1320,10 +1320,10 @@ void FoobarAdapter::attach(IBridgeHost& host) {
     append_adapter_diagnostic("audio callback registration failed");
   }
 #endif
-#if FOOBAKA_SDK_ENABLE_PLAYBACK_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_PLAYBACK_ADAPTER
   callbacks_->playback = std::make_unique<SdkCallbacks::Playback>(*this);
 #endif
-#if FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_LIBRARY_ADAPTER
   callbacks_->library = std::make_unique<SdkCallbacks::Library>(*this);
 #endif
 }
@@ -1331,7 +1331,7 @@ void FoobarAdapter::attach(IBridgeHost& host) {
 void FoobarAdapter::detach() noexcept {
   // detach() normally runs during initquit::on_quit on foobar's main thread,
   // so dynamic callback helpers unregister before the bridge host is cleared.
-#if FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER
   if (callbacks_) {
     try {
       if (callbacks_->output) {
@@ -1409,7 +1409,7 @@ void FoobarAdapter::handle_playback_request(const RequestEnvelope& request) {
   if (bridge == nullptr) {
     return;
   }
-#if FOOBAKA_SDK_ENABLE_PLAYBACK_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_PLAYBACK_ADAPTER
   try {
     static_api_ptr_t<playback_control> control;
     if (request.method == "player.playTrack") {
@@ -1500,7 +1500,7 @@ void FoobarAdapter::handle_playback_request(const RequestEnvelope& request) {
       }
 
       // Legacy/single-track fallback. This path is used only when the caller
-      // supplied no usable Foobaka queue reference.
+      // supplied no usable Phoobarium queue reference.
       const auto request_id = request.id;
       const auto fallback_base_revision = playback_queue_revision_;
       resolve_paths_async(
@@ -1612,7 +1612,7 @@ void FoobarAdapter::handle_playback_request(const RequestEnvelope& request) {
         if (!replace_playback_playlist(*playlists.get_ptr(), empty, playlist)) {
           bridge->fail(
               request.id, ErrorCode::InternalError,
-              "foobar2000 refused to clear the Foobaka queue");
+              "foobar2000 refused to clear the Phoobarium queue");
           return;
         }
         ++playback_queue_revision_;
@@ -1782,7 +1782,7 @@ void FoobarAdapter::handle_playback_request(const RequestEnvelope& request) {
         return;
       }
 
-      // Foobaka's scanner has already validated every path/subsong pair before
+      // Phoobarium's scanner has already validated every path/subsong pair before
       // it can enter the managed queue. Re-opening hundreds of files here made
       // a full-library context hit the generic RPC timeout and exposed
       // foobar's Processing Files UI. Creating metadb handles directly keeps
@@ -1910,7 +1910,7 @@ void FoobarAdapter::handle_playback_request(const RequestEnvelope& request) {
           *queue_index >= playlists->playlist_get_item_count(playlist)) {
         bridge->fail(
             request.id, ErrorCode::NotFound,
-            "Foobaka queue index was not found");
+            "Phoobarium queue index was not found");
         return;
       }
       playlists->set_playing_playlist(playlist);
@@ -2108,7 +2108,7 @@ void FoobarAdapter::handle_library_request(const RequestEnvelope& request) {
   if (bridge == nullptr) {
     return;
   }
-#if FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_LIBRARY_ADAPTER
   constexpr std::size_t kMaximumPageSize = 500;
   constexpr std::size_t kPageJsonBudget = 7U * 1024U * 1024U;
   const auto make_page =
@@ -2283,7 +2283,7 @@ void FoobarAdapter::handle_media_request(const RequestEnvelope& request) {
   if (bridge == nullptr) {
     return;
   }
-#if FOOBAKA_SDK_ENABLE_LIBRARY_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_LIBRARY_ADAPTER
   if (request.method != "media.inspectPaths") {
     bridge->fail(
         request.id, ErrorCode::UnknownMethod,
@@ -2404,7 +2404,7 @@ void FoobarAdapter::handle_media_request(const RequestEnvelope& request) {
 }
 
 void FoobarAdapter::handle_artwork_request(const RequestEnvelope& request) {
-#if FOOBAKA_SDK_ENABLE_ARTWORK_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_ARTWORK_ADAPTER
   if (request.method != "artwork.get") {
     if (auto* bridge = host()) {
       bridge->fail(
@@ -2648,7 +2648,7 @@ void FoobarAdapter::handle_playlist_request(const RequestEnvelope& request) {
   if (bridge == nullptr) {
     return;
   }
-#if FOOBAKA_SDK_ENABLE_PLAYLIST_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_PLAYLIST_ADAPTER
   try {
     static_api_ptr_t<playlist_manager> playlists;
     if (request.method == "playlist.list") {
@@ -2747,7 +2747,7 @@ void FoobarAdapter::handle_queue_request(const RequestEnvelope& request) {
   if (bridge == nullptr) {
     return;
   }
-#if FOOBAKA_SDK_ENABLE_PLAYLIST_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_PLAYLIST_ADAPTER
   if (request.method != "queue.get") {
     bridge->fail(
         request.id, ErrorCode::UnknownMethod,
@@ -2812,7 +2812,7 @@ std::string FoobarAdapter::audio_settings_json() const {
   std::string replay_gain_json{default_replay_gain_json};
   std::string playback_order_json{default_playback_order_json};
 
-#if FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER
   try {
     static_api_ptr_t<output_manager_v2> manager;
     outputCoreConfig_t config{};
@@ -3037,7 +3037,7 @@ void FoobarAdapter::handle_audio_request(const RequestEnvelope& request) {
   if (bridge == nullptr) {
     return;
   }
-#if FOOBAKA_SDK_ENABLE_AUDIO_ADAPTER
+#if PHOOBARIUM_SDK_ENABLE_AUDIO_ADAPTER
   if (request.method == "audio.getSpectrum") {
     const auto band_count = std::clamp<std::size_t>(
         integer_param(request.params_json, "bands", 48, 96), 16, 96);
@@ -3640,4 +3640,4 @@ IBridgeHost* FoobarAdapter::host() const noexcept {
   return host_;
 }
 
-}  // namespace foobaka::bridge::component
+}  // namespace phoobarium::bridge::component

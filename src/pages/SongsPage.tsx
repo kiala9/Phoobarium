@@ -10,7 +10,7 @@ import { useMotionIn } from "../hooks/useMotionIn";
 import { backend } from "../services/backend";
 import { EMPTY_TRACK_ID, playerActions, usePlayerStore } from "../store/playerStore";
 import { useLibraryStore } from "../store/libraryStore";
-import { makeViewKey } from "../lib/viewMemory";
+import { getViewControl, makeViewKey, saveViewControl } from "../lib/viewMemory";
 import { useScrollViewMemory } from "../hooks/useScrollViewMemory";
 
 const ROW_HEIGHT = 58;
@@ -33,8 +33,8 @@ const formatLongDuration = (durationMs: number) => {
 };
 
 export function SongsPage() {
-  const [query, setQuery] = useState("");
-  const [sort, setSort] = useState("title:asc");
+  const [query, setQuery] = useState(() => getViewControl("controls:songs:query", ""));
+  const [sort, setSort] = useState(() => getViewControl("controls:songs:sort", "title:asc"));
   const [locating, setLocating] = useState(false);
   const [locatingIndex, setLocatingIndex] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -48,7 +48,15 @@ export function SongsPage() {
   useMotionIn(pageRef, "songs");
   const paged = usePagedTracks({ view: "tracks", query: query || undefined, sort });
   const viewKey = makeViewKey(["songs", query, sort]);
-  useScrollViewMemory({ viewKey, ref: listRef, items: paged.items, itemKey: (track) => track.id });
+  const changeQuery = (value: string) => {
+    saveViewControl("controls:songs:query", value);
+    setQuery(value);
+  };
+  const changeSort = (value: string) => {
+    saveViewControl("controls:songs:sort", value);
+    setSort(value);
+  };
+  useScrollViewMemory({ ensureLoadedThrough: paged.ensureLoadedThrough, viewKey, ref: listRef, items: paged.items, itemKey: (track) => track.id });
   const source = { type: "library" as const, view: "tracks", query: query || undefined, sort };
   const virtualizer = useVirtualizer({
     count: paged.items.length + (paged.hasMore ? 1 : 0),
@@ -117,8 +125,8 @@ export function SongsPage() {
       const detail = (event as CustomEvent<{ trackId?: string }>).detail;
       void locate(detail?.trackId);
     };
-    window.addEventListener("foobaka:locate-track", onLocate);
-    return () => window.removeEventListener("foobaka:locate-track", onLocate);
+    window.addEventListener("phoobarium:locate-track", onLocate);
+    return () => window.removeEventListener("phoobarium:locate-track", onLocate);
   }, [locate]);
 
   useEffect(() => {
@@ -132,8 +140,8 @@ export function SongsPage() {
       <div className="library-header songs-header">
         <div><span className="eyebrow">资料库</span><h1>歌曲</h1><p>{(query ? paged.total : summary.trackCount).toLocaleString("zh-CN")} 首歌曲 · {formatLongDuration(summary.totalDurationMs)}</p></div>
         <div className="songs-header__actions">
-          <label className="songs-filter"><Icon name="search" size={15} /><input onChange={(event) => setQuery(event.target.value)} placeholder="在歌曲中筛选" value={query} /></label>
-          <Select ariaLabel="歌曲排序" className="sort-button custom-select" onChange={setSort} options={sortOptions} value={sort} />
+          <label className="songs-filter"><Icon name="search" size={15} /><input onChange={(event) => changeQuery(event.target.value)} placeholder="在歌曲中筛选" value={query} /></label>
+          <Select ariaLabel="歌曲排序" className="sort-button custom-select" onChange={changeSort} options={sortOptions} value={sort} />
           <button className="primary-button" disabled={paged.total === 0} onClick={() => playerActions.playSource(source)}><Icon name="play" size={16} /> 播放全部</button>
         </div>
       </div>
@@ -155,6 +163,7 @@ export function SongsPage() {
                 data-favorite={track.liked}
                 data-track-id={track.id}
                 data-view-item-id={track.id}
+                data-view-item-index={virtualRow.index}
                 key={track.id}
                 onDoubleClick={() => playerActions.playSource(source, track)}
                 role="row"

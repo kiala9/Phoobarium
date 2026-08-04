@@ -59,6 +59,9 @@ export type Playlist = {
   subtitle: string;
   hue: number;
   count: number;
+  artworkUrl?: string | null;
+  artworkTrackId?: string | null;
+  playCount?: number;
   systemView?: "favorites";
 };
 

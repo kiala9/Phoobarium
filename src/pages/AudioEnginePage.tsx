@@ -134,8 +134,8 @@ export function AudioEnginePage() {
 
   useEffect(() => {
     const showOverview = () => setTab("overview");
-    window.addEventListener("foobaka:audio-overview", showOverview);
-    return () => window.removeEventListener("foobaka:audio-overview", showOverview);
+    window.addEventListener("phoobarium:audio-overview", showOverview);
+    return () => window.removeEventListener("phoobarium:audio-overview", showOverview);
   }, []);
 
   useEffect(() => {
@@ -255,7 +255,7 @@ export function AudioEnginePage() {
   const sectionComponents = (
     <section className="audio-section" id="audio-components">
       <div className="audio-section__heading"><div><span className="eyebrow">COMPONENTS</span><h2>组件</h2></div><small>{componentFallback ? "能力待提供" : "Bridge 直连"}</small></div>
-      <p className="audio-components-copy">Foobaka 只管理核心输出、DSP、ReplayGain 与播放字段。第三方组件的专属配置请在 foobar 原生界面完成。</p>
+      <p className="audio-components-copy">Phoobarium 只管理核心输出、DSP、ReplayGain 与播放字段。第三方组件的专属配置请在 foobar 原生界面完成。</p>
       <div className="audio-component-actions"><button className="secondary-button" onClick={() => openNativeSettings("components")}>打开 foobar 原生设置</button><span>{componentFallback ? "当前为安全回退：不会伪造组件设置。" : `已连接 ${bridge?.connectedClient}`}</span></div>
     </section>
   );
@@ -264,7 +264,7 @@ export function AudioEnginePage() {
 
   return (
     <div className="page page-audio" data-testid="page-audio">
-      <header className="audio-page__header"><div><span className="eyebrow">FOOBAKA CORE</span><h1>音频引擎</h1><p>{foobarVersion} · {bridgeVersion} · <span className={`audio-status audio-status--${status}`}><i /> {stateLabel[status]}</span></p></div><span className="audio-page__mock">{bootstrap?.player.mock ? "预览 Bridge" : "Bridge SDK"}</span></header>
+      <header className="audio-page__header"><div><span className="eyebrow">PHOOBARIUM CORE</span><h1>音频引擎</h1><p>{foobarVersion} · {bridgeVersion} · <span className={`audio-status audio-status--${status}`}><i /> {stateLabel[status]}</span></p></div><span className="audio-page__mock">{bootstrap?.player.mock ? "预览 Bridge" : "Bridge SDK"}</span></header>
       <div className="audio-page__body">
         <nav className="audio-tabs" aria-label="音频引擎设置">
           {tabs.map((item) => <button className={tab === item.id ? "is-active" : ""} key={item.id} onClick={() => setTab(item.id)}><Icon name={item.icon} size={16} />{item.label}</button>)}
@@ -273,7 +273,7 @@ export function AudioEnginePage() {
         <main className="audio-content">
           <div className="audio-content__toolbar"><span>{tab === "overview" ? "概览" : tabs.find((item) => item.id === tab)?.label}</span><span>{loading ? "正在读取 Bridge 设置…" : loaded ? `修订 ${settings.revision}` : "等待 Bridge 设置"}</span></div>
           {conflict && <div className="audio-alert audio-alert--conflict">{conflict.message}<button className="secondary-button" onClick={() => audioSettingsActions.refresh()}>重新加载</button><button className="secondary-button" onClick={() => audioSettingsActions.rollback()}>回滚本地修改</button></div>}
-          {!hasAuthoritativeSettings && <section className="audio-settings-state" aria-live="polite"><Icon name="settings" size={24} /><div><h2>{loading ? "正在读取音频设置" : "暂时无法读取音频设置"}</h2><p>{settingsError ?? "Foobaka 正在等待私有 foobar Bridge 返回真实配置。这里不会再显示浏览器预览数据。"}</p></div><button className="secondary-button" disabled={loading} onClick={() => audioSettingsActions.refresh()}>{loading ? "读取中…" : "重试"}</button></section>}
+          {!hasAuthoritativeSettings && <section className="audio-settings-state" aria-live="polite"><Icon name="settings" size={24} /><div><h2>{loading ? "正在读取音频设置" : "暂时无法读取音频设置"}</h2><p>{settingsError ?? "Phoobarium 正在等待私有 foobar Bridge 返回真实配置。这里不会再显示浏览器预览数据。"}</p></div><button className="secondary-button" disabled={loading} onClick={() => audioSettingsActions.refresh()}>{loading ? "读取中…" : "重试"}</button></section>}
           {hasAuthoritativeSettings && settingsError && !conflict && <div className="audio-alert">{settingsError}</div>}
           {hasAuthoritativeSettings && activeSection}
         </main>

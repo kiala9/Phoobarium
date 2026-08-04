@@ -28,7 +28,7 @@ export function LyricsDrawer() {
   const track = usePlayerStore((state) => state.currentTrack);
   const progress = usePlayerStore((state) => state.progress);
   const [lines, setLines] = useState<DisplayLine[]>(() => previewMode ? previewLines : []);
-  const [source, setSource] = useState<string | null>(previewMode ? "Foobaka 预览" : null);
+  const [source, setSource] = useState<string | null>(previewMode ? "Phoobarium 预览" : null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [autoFollow, setAutoFollow] = useState(true);
@@ -49,7 +49,7 @@ export function LyricsDrawer() {
     setLoadError(false);
     if (previewMode) {
       setLines(previewLines);
-      setSource("Foobaka 预览");
+      setSource("Phoobarium 预览");
       setLoading(false);
       // Browser screenshots use deterministic fixture lyrics. Avoid a second
       // async assignment of the same lines, which would retrigger automatic
@@ -71,7 +71,7 @@ export function LyricsDrawer() {
         if (!active || requestSerial.current !== requestId || payload.trackId !== requestedTrackId) return;
         if (payload.source === "browser-preview") {
           setLines(previewLines);
-          setSource("Foobaka 预览");
+          setSource("Phoobarium 预览");
           setLoading(false);
           return;
         }
@@ -98,7 +98,7 @@ export function LyricsDrawer() {
       .catch(() => {
         if (!active || requestSerial.current !== requestId) return;
         setLines(previewMode ? previewLines : []);
-        setSource(previewMode ? "Foobaka 预览" : null);
+      setSource(previewMode ? "Phoobarium 预览" : null);
         setLoadError(!previewMode);
         setLoading(false);
       });
