@@ -3,7 +3,8 @@ import { createStore } from "zustand/vanilla";
 import type { Album, Artist, PageId, Track } from "../data/library";
 import { dailyTracks, tracks } from "../data/library";
 import { backend, describeBackendError } from "../services/backend";
-import type { PlaybackOrder, PlaybackSource } from "../services/backend";
+import type { PlaybackOrder, PlaybackSource, PlayerSnapshot, QueuePage } from "../services/backend";
+import { toLibraryTrack } from "./libraryStore";
 import { loadNavigationMemory, saveNavigationMemory } from "../lib/viewMemory";
 
 export type PlayerState = {
@@ -32,6 +33,8 @@ export type PlayerState = {
   commandError: string | null;
   pendingLocateTrackId: string | null;
   pendingResumePositionMs: number | null;
+  resumeContextId: string | null;
+  resumeConfirmationRevision: number;
 };
 
 const e2eState =
@@ -86,6 +89,8 @@ const initialState: PlayerState = {
   commandError: null,
   pendingLocateTrackId: null,
   pendingResumePositionMs: null,
+  resumeContextId: null,
+  resumeConfirmationRevision: 0,
 };
 
 export const selectCurrentTrack = (snapshot: PlayerState) => snapshot.currentTrack;
@@ -140,9 +145,15 @@ const explicitRecoverySource = (trackId: string): PlaybackSource => {
   };
 };
 
-const playContextWithSourceRecovery = async (source: PlaybackSource, trackId: string) => {
+const playbackContextId = (source: PlaybackSource) => JSON.stringify(source);
+
+const playContextWithSourceRecovery = async (
+  source: PlaybackSource,
+  trackId: string,
+  resumeContextId?: string | null,
+) => {
   try {
-    return await backend.playerPlayContext({ source, startTrackId: trackId });
+    return await backend.playerPlayContext({ source, startTrackId: trackId, resumeContextId: resumeContextId ?? undefined });
   } catch (error) {
     if (!isStartTrackSourceMismatch(error)) throw error;
     // Persisted contexts from older builds can outlive a queue mutation. Retry
@@ -150,7 +161,7 @@ const playContextWithSourceRecovery = async (source: PlaybackSource, trackId: st
     // not completed yet) rather than leaving playback permanently wedged.
     const fallback = explicitRecoverySource(trackId);
     setState({ source: fallback });
-    return backend.playerPlayContext({ source: fallback, startTrackId: trackId });
+    return backend.playerPlayContext({ source: fallback, startTrackId: trackId, resumeContextId: resumeContextId ?? undefined });
   }
 };
 
@@ -170,6 +181,40 @@ const seekAfterPlaybackStart = async (positionMs: number) => {
     }
   }
   throw firstError;
+};
+
+/** Pull the rebuilt queue into the renderer before resume UI is allowed to settle. */
+const hydrateQueueAfterContextSwitch = async (snapshot?: PlayerSnapshot | void): Promise<QueuePage | null> => {
+  try {
+    const page = await backend.queueGetPage({ offset: 0, limit: 200 });
+    const ordered = [...page.items].sort((left, right) => left.position - right.position);
+    const queue = ordered.map((item) => toLibraryTrack(item.track));
+    setState({
+      queue,
+      queueRevision: page.revision,
+      queueTotal: page.total,
+      currentIndex: page.currentIndex,
+      autoplaySimilar: page.autoplaySimilar,
+      ...(snapshot?.source == null ? {} : { source: snapshot.source }),
+      ...(snapshot?.autoplaySimilar === undefined ? {} : { autoplaySimilar: snapshot.autoplaySimilar }),
+    });
+    return page;
+  } catch (error) {
+    // Metadata-only fallback keeps confirmation honest when the page fetch
+    // fails: consumers still learn totals/revision, but must not pretend the
+    // local track list already matches the new context.
+    if (snapshot) {
+      setState({
+        ...(snapshot.queueRevision === undefined ? {} : { queueRevision: snapshot.queueRevision }),
+        ...(snapshot.queueTotal === undefined ? {} : { queueTotal: snapshot.queueTotal }),
+        ...(snapshot.currentIndex === undefined ? {} : { currentIndex: snapshot.currentIndex }),
+        ...(snapshot.source == null ? {} : { source: snapshot.source }),
+        ...(snapshot.autoplaySimilar === undefined ? {} : { autoplaySimilar: snapshot.autoplaySimilar }),
+      });
+    }
+    console.error("Phoobarium queue hydrate after context switch failed", error);
+    return null;
+  }
 };
 
 const dispatch = (request: ReturnType<typeof backend.playerCommand>) => {
@@ -278,8 +323,9 @@ export const playerActions = {
     const context = source ?? { type: "explicit", trackIds: queue.map((track) => track.id) } as PlaybackSource;
     const previous = playerStore.getState();
     emitPlaybackFlush();
-    setState({ currentTrack, queue, queueTotal: queue.length, source: context, playing: true, progress: 0, pendingResumePositionMs: null });
-    void backend.playerPlayContext({ source: context, startTrackId: currentTrack.id }).catch((error) => {
+    const resumeContextId = playbackContextId(context);
+    setState({ currentTrack, queue, queueTotal: queue.length, source: context, playing: true, progress: 0, pendingResumePositionMs: null, resumeContextId });
+    void backend.playerPlayContext({ source: context, startTrackId: currentTrack.id, resumeContextId }).catch((error) => {
       const current = playerStore.getState();
       if (current.currentTrack.id === currentTrack.id && current.source === context) {
         setState({
@@ -287,6 +333,7 @@ export const playerActions = {
           queue: previous.queue,
           queueTotal: previous.queueTotal,
           source: previous.source,
+          resumeContextId: previous.resumeContextId,
           playing: previous.playing,
           progress: previous.progress,
         });
@@ -298,9 +345,10 @@ export const playerActions = {
   playSource(source: PlaybackSource, startTrack?: Track, startTrackId?: string) {
     const previous = playerStore.getState();
     emitPlaybackFlush();
-    if (startTrack) setState({ currentTrack: startTrack, playing: true, progress: 0, source, pendingResumePositionMs: null });
-    else setState({ playing: true, source, pendingResumePositionMs: null });
-    void backend.playerPlayContext({ source, startTrackId: startTrack?.id ?? startTrackId }).catch((error) => {
+    const resumeContextId = playbackContextId(source);
+    if (startTrack) setState({ currentTrack: startTrack, playing: true, progress: 0, source, pendingResumePositionMs: null, resumeContextId });
+    else setState({ playing: true, source, pendingResumePositionMs: null, resumeContextId });
+    void backend.playerPlayContext({ source, startTrackId: startTrack?.id ?? startTrackId, resumeContextId }).catch((error) => {
       const current = playerStore.getState();
       if (current.source === source) {
         setState({
@@ -308,6 +356,7 @@ export const playerActions = {
           playing: previous.playing,
           progress: previous.progress,
           source: previous.source,
+          resumeContextId: previous.resumeContextId,
         });
       }
       console.error("Phoobarium playback context failed", error);
@@ -399,6 +448,7 @@ export const playerActions = {
     positionMs: number,
     durationMs: number,
     playbackSource?: PlaybackSource | null,
+    resumeContextId?: string | null,
   ) {
     const safeDurationMs = Math.max(0, durationMs || Math.round(track.seconds * 1_000));
     const safePositionMs = safeDurationMs > 0 ? Math.min(Math.max(0, positionMs), safeDurationMs) : 0;
@@ -414,6 +464,7 @@ export const playerActions = {
       playing: false,
       progress: safeDurationMs > 0 ? safePositionMs / safeDurationMs : 0,
       pendingResumePositionMs: safePositionMs,
+      resumeContextId: resumeContextId ?? null,
     });
   },
   resumePlayback(
@@ -421,8 +472,9 @@ export const playerActions = {
     positionMs: number,
     durationMs: number,
     playbackSource?: PlaybackSource | null,
-  ) {
-    if (track.id === EMPTY_TRACK_ID) return;
+    resumeContextId?: string | null,
+  ): Promise<boolean> {
+    if (track.id === EMPTY_TRACK_ID) return Promise.resolve(false);
     const previous = playerStore.getState();
     const safeDurationMs = Math.max(0, durationMs || Math.round(track.seconds * 1_000));
     const safePositionMs = safeDurationMs > 0 ? Math.min(Math.max(0, positionMs), safeDurationMs) : 0;
@@ -434,11 +486,13 @@ export const playerActions = {
       playing: true,
       progress: safeDurationMs > 0 ? safePositionMs / safeDurationMs : 0,
       pendingResumePositionMs: null,
+      resumeContextId: resumeContextId ?? null,
       ...(playbackSource ? {} : { queue: [track], queueTotal: 1, currentIndex: 0 }),
     });
-    void (async () => {
+    return (async () => {
+      let confirmedSnapshot: PlayerSnapshot | void;
       try {
-        await playContextWithSourceRecovery(source, track.id);
+        confirmedSnapshot = await playContextWithSourceRecovery(source, track.id, resumeContextId);
       } catch (error) {
         if (playerStore.getState().currentTrack.id === track.id) {
           setState({
@@ -447,12 +501,13 @@ export const playerActions = {
             queueTotal: previous.queueTotal,
             currentIndex: previous.currentIndex,
             source: previous.source,
+            resumeContextId: previous.resumeContextId,
             playing: previous.playing,
             progress: previous.progress,
           });
         }
         reportCommandError(error);
-        return;
+        return false;
       }
       try {
         await seekAfterPlaybackStart(safePositionMs);
@@ -465,6 +520,28 @@ export const playerActions = {
         }
         reportCommandError(error);
       }
+      const current = playerStore.getState();
+      const confirmed = current.currentTrack.id === track.id
+        && current.resumeContextId === (resumeContextId ?? null);
+      if (!confirmed) return false;
+      // playerPlayContext rebuilds the backend queue, but the renderer still
+      // holds the outgoing track list until something replaces it. Transition
+      // UI must not settle on confirmation-revision alone — wait until the
+      // local queue mirrors the rebuilt page (or metadata fallback lands).
+      const hydrated = await hydrateQueueAfterContextSwitch(confirmedSnapshot);
+      if (playerStore.getState().currentTrack.id !== track.id
+        || playerStore.getState().resumeContextId !== (resumeContextId ?? null)) {
+        return false;
+      }
+      if (!hydrated && (confirmedSnapshot?.queueTotal ?? 0) > 0) {
+        // Page hydrate failed while the backend reported a non-empty queue.
+        // Keep pending transition alive rather than claiming the switch is done.
+        return false;
+      }
+      setState({
+        resumeConfirmationRevision: playerStore.getState().resumeConfirmationRevision + 1,
+      });
+      return true;
     })();
   },
   togglePlaying() {
@@ -475,10 +552,11 @@ export const playerActions = {
     if (playing && previous.pendingResumePositionMs !== null && previous.source) {
       const resumePositionMs = previous.pendingResumePositionMs;
       const source = previous.source;
+      const resumeContextId = previous.resumeContextId;
       setState({ playing: true, pendingResumePositionMs: null });
       void (async () => {
         try {
-          await playContextWithSourceRecovery(source, previous.currentTrack.id);
+          await playContextWithSourceRecovery(source, previous.currentTrack.id, resumeContextId);
         } catch (error) {
           if (playerStore.getState().currentTrack.id === previous.currentTrack.id) {
             setState({ playing: false, pendingResumePositionMs: resumePositionMs });

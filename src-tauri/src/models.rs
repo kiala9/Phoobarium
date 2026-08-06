@@ -404,18 +404,23 @@ pub struct PlaybackResumeRecord {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackResumeItem {
+    pub context_id: String,
     pub track_id: String,
     pub position_ms: u64,
     pub duration_ms: u64,
     pub updated_at: String,
     pub completed: bool,
     pub source: Option<PlaybackSource>,
+    pub context_source: Option<PlaybackSource>,
+    pub preview_tracks: Vec<Track>,
+    pub track_count: u64,
     pub track: Track,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackLastSession {
+    pub context_id: Option<String>,
     pub track_id: String,
     pub position_ms: u64,
     pub duration_ms: u64,
@@ -550,6 +555,8 @@ pub struct PlaybackContext {
     pub source: PlaybackSource,
     #[serde(default)]
     pub start_track_id: Option<String>,
+    #[serde(default)]
+    pub resume_context_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

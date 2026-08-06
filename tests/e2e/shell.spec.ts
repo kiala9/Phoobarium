@@ -156,6 +156,19 @@ test.describe("desktop shell smoke", () => {
     await expect(heartbeat).toBeEnabled();
   });
 
+  test("saves the current queue from the drawer", async ({ page }) => {
+    await page.getByTestId("queue-toggle").click();
+    const drawer = page.getByTestId("queue-drawer");
+    const save = drawer.getByRole("button", { name: "保存播放队列为歌单" });
+    await expect(save).toBeEnabled();
+    await save.click();
+
+    const dialog = page.getByRole("dialog", { name: "保存播放队列为歌单" });
+    await dialog.getByRole("textbox").fill("E2E 保存队列");
+    await dialog.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(drawer.getByRole("status")).toContainText("已保存为");
+  });
+
   test("opens album and artist home pages before playback", async ({ page }) => {
     await page.getByTestId("nav-albums").click();
     await page.getByRole("button", { name: /^打开专辑 / }).first().click();
@@ -494,11 +507,96 @@ test.describe("desktop shell smoke", () => {
     expect(geometry.gridWidth).toBeLessThanOrEqual(1041);
     expect(geometry.cardsStayInside).toBe(true);
 
+    const activeResumeRow = rows.first();
+    await page.locator(".home-now-playing__controls .transport__play").click();
+    // The busy window after a same-context resume is intentionally short
+    // (~150 ms); polling for the transient state is racy, so record the
+    // transition timeline with a MutationObserver instead.
+    await activeResumeRow.evaluate((row) => {
+      const probe = window as unknown as {
+        __resumeBusyLog?: Array<{ busy: string | null; loader: boolean; text: string }>;
+      };
+      probe.__resumeBusyLog = [];
+      new MutationObserver(() => {
+        probe.__resumeBusyLog?.push({
+          busy: row.getAttribute("aria-busy"),
+          loader: row.querySelector(".continue-row__loader") !== null,
+          text: row.textContent ?? "",
+        });
+      }).observe(row, { attributes: true, attributeFilter: ["aria-busy"], childList: true, characterData: true, subtree: true });
+    });
+    await activeResumeRow.click();
+    await expect(activeResumeRow).toHaveAttribute("aria-busy", "false");
+    await expect(activeResumeRow.locator(".continue-row__loader")).toHaveCount(0);
+    const busyLog = await activeResumeRow.evaluate(() => (window as unknown as {
+      __resumeBusyLog: Array<{ busy: string | null; loader: boolean; text: string }>;
+    }).__resumeBusyLog);
+    expect(busyLog.some((entry) => entry.busy === "true" && entry.loader && entry.text.includes("正在切换播放队列"))).toBe(true);
+
     const clearButton = page.locator(".section-heading__action--button");
     await expect(clearButton).toBeVisible();
     await clearButton.click();
     await expect(page.locator(".continue-listening__empty")).toBeVisible();
     await expect(rows).toHaveCount(0);
+  });
+
+  test("exposes save and per-context removal on a continue-playing queue", async ({ page }) => {
+    await page.getByTestId("nav-playlists").click();
+    await page.locator(".playlist-card:not(.is-system-playlist) .media-card__open").first().click();
+    await page.locator(".song-row__title").first().click();
+    await page.getByTestId("nav-home").click();
+
+    const row = page.locator(".continue-row").first();
+    await expect(row).toBeVisible();
+    await row.click({ button: "right" });
+    const menu = page.getByTestId("menu-surface");
+    await expect(menu.getByRole("menuitem", { name: "保存为歌单" })).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "从继续播放移除" })).toBeVisible();
+    await menu.getByRole("menuitem", { name: "从继续播放移除" }).click();
+    await expect(page.locator(".continue-listening__empty")).toBeVisible();
+  });
+
+  test("keeps a resume switch busy until the active context is committed to the home list", async ({ page }) => {
+    await page.getByTestId("nav-playlists").click();
+    await page.locator(".playlist-card:not(.is-system-playlist) .media-card__open").first().click();
+    await page.locator(".song-row__title").first().click();
+
+    await page.getByTestId("nav-albums").click();
+    await page.locator(".media-card__open").first().click();
+    await page.locator(".song-row__title").first().click();
+    await page.getByTestId("nav-home").click();
+
+    const rows = page.locator(".continue-row");
+    await expect.poll(() => rows.count()).toBeGreaterThanOrEqual(2);
+    const beforeIds = await rows.evaluateAll((items) =>
+      items.map((item) => item.getAttribute("data-context-id")).filter(Boolean));
+    const selectedBefore = page.locator('.continue-row[data-selected="true"]').first();
+    const outgoingContextId = await selectedBefore.getAttribute("data-context-id");
+    const inactiveRow = page.locator('.continue-row[data-selected="false"]').first();
+    const targetContextId = await inactiveRow.getAttribute("data-context-id");
+    expect(targetContextId).toBeTruthy();
+    expect(outgoingContextId).toBeTruthy();
+    expect(outgoingContextId).not.toBe(targetContextId);
+
+    await inactiveRow.click();
+    await expect.poll(() => rows.first().getAttribute("data-context-id")).toBe(targetContextId);
+    await expect(rows.first()).toHaveAttribute("data-selected", "true");
+    await expect(rows.first()).toHaveAttribute("aria-busy", "false");
+    await expect(rows.first().locator(".continue-row__loader")).toHaveCount(0);
+    await expect.poll(() => rows.evaluateAll((items) => items
+      .filter((item) => item.getAttribute("data-selected") === "true")
+      .map((item) => item.getAttribute("data-context-id")))).toEqual([targetContextId]);
+    // Membership must not collapse to the target alone after a short animation.
+    await expect.poll(() => rows.count()).toBeGreaterThanOrEqual(2);
+    // Context ids are JSON strings containing quotes; escape them before
+    // embedding one in an attribute selector.
+    const outgoingSelector = `.continue-row[data-context-id="${outgoingContextId!.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`;
+    await expect(page.locator(outgoingSelector)).toHaveCount(1);
+    const afterIds = await rows.evaluateAll((items) =>
+      items.map((item) => item.getAttribute("data-context-id")).filter(Boolean));
+    for (const id of beforeIds) {
+      expect(afterIds).toContain(id);
+    }
   });
 
   test("routes settings shortcuts and the legacy backend event to maintained pages", async ({ page }) => {

@@ -7,11 +7,13 @@ import {
   type QueuePage,
 } from "../../services/backend";
 import { toLibraryTrack } from "../../store/libraryStore";
+import { libraryActions } from "../../store/libraryStore";
 import { playerActions, usePlayerStore } from "../../store/playerStore";
 import { CoverArt } from "../ui/CoverArt";
 import { Icon } from "../ui/Icon";
 import { LocateCurrentButton } from "../ui/LocateCurrentButton";
 import { MenuButton } from "../ui/MenuSurface";
+import { promptDialog } from "../ui/DialogSurface";
 
 const PAGE_SIZE = 120;
 
@@ -31,6 +33,7 @@ export function QueueDrawer() {
   const [dragPosition, setDragPosition] = useState<number | null>(null);
   const [dropSlot, setDropSlot] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const itemsRef = useRef<QueueItemsByPosition>(new Map());
   const revisionRef = useRef<number | null>(null);
@@ -108,6 +111,12 @@ export function QueueDrawer() {
     const timer = window.setTimeout(() => setActionError(null), 5_000);
     return () => window.clearTimeout(timer);
   }, [actionError]);
+
+  useEffect(() => {
+    if (!actionNotice) return;
+    const timer = window.setTimeout(() => setActionNotice(null), 3_000);
+    return () => window.clearTimeout(timer);
+  }, [actionNotice]);
 
   useEffect(() => {
     if (!open) return;
@@ -346,6 +355,25 @@ export function QueueDrawer() {
       releaseRefreshSuppression();
     }
   };
+  const saveQueueAsPlaylist = async () => {
+    const now = new Date();
+    const defaultName = `播放队列 ${now.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })}`;
+    const name = (await promptDialog(
+      "按当前播放顺序保存，重复曲目也会保留。",
+      defaultName,
+      "保存播放队列为歌单",
+      "保存",
+    ))?.trim();
+    if (!name) return;
+    setActionError(null);
+    try {
+      const playlist = await backend.playlistCreateFromQueue({ name });
+      await libraryActions.refreshPlaylists();
+      setActionNotice(`已保存为“${playlist.name}”`);
+    } catch (error) {
+      setActionError(`保存失败：${describeBackendError(error)}`);
+    }
+  };
   const closeAndFocusToggle = () => {
     playerActions.closeQueue();
     window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>("[data-testid='queue-toggle']")?.focus());
@@ -359,9 +387,14 @@ export function QueueDrawer() {
           <h2 id="queue-drawer-title">接下来播放</h2>
           <p>{total.toLocaleString("zh-CN")} 首</p>
         </div>
-        <button aria-label="关闭待播清单" className="icon-button" onClick={closeAndFocusToggle}>
-          <Icon name="x" size={18} />
-        </button>
+        <div className="drawer__header-actions">
+          <button aria-label="保存播放队列为歌单" className="queue-save-playlist" disabled={total === 0} onClick={() => void saveQueueAsPlaylist()} title="保存为歌单">
+            <Icon name="playlist" size={15} /><span>保存</span>
+          </button>
+          <button aria-label="关闭待播清单" className="icon-button" onClick={closeAndFocusToggle}>
+            <Icon name="x" size={18} />
+          </button>
+        </div>
       </div>
 
       <div className="queue-now">
@@ -374,6 +407,7 @@ export function QueueDrawer() {
       </div>
 
       {actionError && <div className="queue-action-error" role="alert">{actionError}</div>}
+      {actionNotice && <div className="queue-action-notice" role="status">{actionNotice}</div>}
 
       <div className="queue-section queue-section--virtual">
         <div className="queue-section__label">

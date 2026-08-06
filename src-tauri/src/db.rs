@@ -227,12 +227,17 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
         );
 
         CREATE TABLE IF NOT EXISTS playback_resume (
-          track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+          context_id TEXT PRIMARY KEY,
+          track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
           position_ms INTEGER NOT NULL,
           duration_ms INTEGER NOT NULL,
           updated_at TEXT NOT NULL,
           completed INTEGER NOT NULL DEFAULT 0,
           source_json TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS playback_resume_suppressed (
+          context_id TEXT PRIMARY KEY
         );
 
         -- Deliberately has no foreign key: this is the last renderer/app session
@@ -244,7 +249,8 @@ fn migrate(connection: &Connection) -> ApiResult<()> {
           position_ms INTEGER NOT NULL,
           duration_ms INTEGER NOT NULL,
           updated_at TEXT NOT NULL,
-          source_json TEXT
+          source_json TEXT,
+          context_id TEXT
         );
 
         CREATE TABLE IF NOT EXISTS favorite_activity (
@@ -497,12 +503,55 @@ fn ensure_playback_context_schema(connection: &Connection) -> ApiResult<()> {
             [],
         )?;
     }
+    if !has_column(connection, "playback_resume", "context_id")? {
+        connection.pragma_update(None, "foreign_keys", "OFF")?;
+        let migration = connection.execute_batch(
+            r#"
+            BEGIN IMMEDIATE;
+            CREATE TABLE playback_resume_v2 (
+              context_id TEXT PRIMARY KEY,
+              track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+              position_ms INTEGER NOT NULL,
+              duration_ms INTEGER NOT NULL,
+              updated_at TEXT NOT NULL,
+              completed INTEGER NOT NULL DEFAULT 0,
+              source_json TEXT
+            );
+            INSERT INTO playback_resume_v2(
+              context_id, track_id, position_ms, duration_ms, updated_at, completed, source_json
+            )
+            SELECT COALESCE(source_json, 'legacy:' || track_id),
+                   track_id, position_ms, duration_ms, updated_at, completed, source_json
+            FROM playback_resume;
+            DROP TABLE playback_resume;
+            ALTER TABLE playback_resume_v2 RENAME TO playback_resume;
+            CREATE INDEX IF NOT EXISTS idx_playback_resume_updated
+              ON playback_resume(updated_at DESC);
+            COMMIT;
+            "#,
+        );
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        migration?;
+    }
     if !has_column(connection, "playback_last_session", "source_json")? {
         connection.execute(
             "ALTER TABLE playback_last_session ADD COLUMN source_json TEXT",
             [],
         )?;
     }
+    if !has_column(connection, "playback_last_session", "context_id")? {
+        connection.execute(
+            "ALTER TABLE playback_last_session ADD COLUMN context_id TEXT",
+            [],
+        )?;
+    }
+    connection.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS playback_resume_suppressed (
+          context_id TEXT PRIMARY KEY
+        );
+        "#,
+    )?;
     Ok(())
 }
 
@@ -1948,6 +1997,40 @@ pub fn create_playlist(
     playlist_summary(connection, &id)
 }
 
+pub fn create_playlist_with_tracks(
+    connection: &mut Connection,
+    requested_name: &str,
+    description: Option<&str>,
+    track_ids: &[String],
+) -> ApiResult<PlaylistSummary> {
+    if track_ids.is_empty() {
+        return Err(ApiError::invalid(
+            "cannot create a playlist from an empty queue",
+        ));
+    }
+    for track_id in track_ids {
+        if get_track(connection, track_id)?.is_none() {
+            return Err(ApiError::not_found(format!("unknown track: {track_id}")));
+        }
+    }
+    let name = available_playlist_name(connection, requested_name, None)?;
+    let id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "INSERT INTO playlists(id, name, description, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        params![id, name, description, now],
+    )?;
+    for (position, track_id) in track_ids.iter().enumerate() {
+        transaction.execute(
+            "INSERT INTO playlist_tracks(playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+            params![id, track_id, position as u64],
+        )?;
+    }
+    transaction.commit()?;
+    playlist_summary(connection, &id)
+}
+
 pub fn rename_playlist(
     connection: &Connection,
     playlist_id: &str,
@@ -2396,6 +2479,25 @@ pub fn lyrics(connection: &Connection, track_id: &str) -> ApiResult<LyricsPayloa
         source: None,
         synced: false,
     }))
+}
+
+pub fn set_lyrics(
+    connection: &Connection,
+    track_id: &str,
+    text: &str,
+    source: &str,
+    synced: bool,
+) -> ApiResult<()> {
+    connection.execute(
+        r#"
+        INSERT INTO lyrics(track_id, text, source, synced)
+        VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(track_id) DO UPDATE SET
+          text=excluded.text, source=excluded.source, synced=excluded.synced
+        "#,
+        params![track_id, text, source, synced],
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -2868,19 +2970,12 @@ fn persist_lyrics(
         .as_deref()
         .filter(|text| !text.trim().is_empty())
     {
-        connection.execute(
-            r#"
-            INSERT INTO lyrics(track_id, text, source, synced)
-            VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(track_id) DO UPDATE SET
-              text=excluded.text, source=excluded.source, synced=excluded.synced
-            "#,
-            params![
-                track_id,
-                text,
-                incoming.lyrics_source,
-                incoming.lyrics_synced
-            ],
+        set_lyrics(
+            connection,
+            track_id,
+            text,
+            incoming.lyrics_source.as_deref().unwrap_or("本地歌词"),
+            incoming.lyrics_synced,
         )?;
     } else {
         connection.execute("DELETE FROM lyrics WHERE track_id=?1", params![track_id])?;
@@ -3498,6 +3593,38 @@ fn local_day_from_timestamp(value: &str) -> String {
 }
 
 const PLAYBACK_RESUME_SUPPRESSED_KEY: &str = "playback_resume_suppressed";
+const PLAYBACK_RESUME_ACTIVE_CONTEXT_KEY: &str = "playback_resume_active_context";
+/// Max contexts shown in the home continue-playing list.
+const PLAYBACK_RESUME_LIMIT: i64 = 5;
+/// Stored rows can exceed the display limit so list eligibility filtering still
+/// has enough multi-track queue snapshots to fill five visible slots.
+const PLAYBACK_RESUME_STORAGE_LIMIT: i64 = 16;
+
+fn playback_context_id(source: &PlaybackSource) -> ApiResult<String> {
+    Ok(serde_json::to_string(source)?)
+}
+
+fn active_playback_context_id(connection: &Connection) -> ApiResult<Option<String>> {
+    connection
+        .query_row(
+            "SELECT value FROM cache_meta WHERE key=?1",
+            params![PLAYBACK_RESUME_ACTIVE_CONTEXT_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn playback_context_is_suppressed(connection: &Connection, context_id: &str) -> ApiResult<bool> {
+    Ok(connection
+        .query_row(
+            "SELECT 1 FROM playback_resume_suppressed WHERE context_id=?1",
+            params![context_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
 
 fn canonical_playback_source(
     connection: &Connection,
@@ -3505,31 +3632,62 @@ fn canonical_playback_source(
     candidate: Option<PlaybackSource>,
 ) -> ApiResult<PlaybackSource> {
     let queue_track_ids = queue_track_ids(connection)?;
-    if let Some(source) = candidate {
-        if let Ok(source_track_ids) = resolve_playback_source(connection, &source) {
-            let contains_track = source_track_ids.iter().any(|id| id == track_id);
-            // A named source remains useful only while it still describes the
-            // managed queue. Queue edits and radio-tail refreshes deliberately
-            // become an explicit snapshot so a later resume cannot ask the
-            // backend to start a track absent from the saved source.
-            if contains_track && (queue_track_ids.is_empty() || source_track_ids == queue_track_ids)
-            {
-                return Ok(source);
-            }
-        }
-    }
     if queue_track_ids.iter().any(|id| id == track_id) {
+        // Persist an executable snapshot, not a live query. Context identity is
+        // stored separately, so later playlist edits or heartbeat tail changes
+        // cannot silently rewrite an older resume queue.
         return Ok(PlaybackSource::Explicit {
             track_ids: queue_track_ids,
         });
+    }
+    if let Some(source) = candidate {
+        if let Ok(source_track_ids) = resolve_playback_source(connection, &source) {
+            let contains_track = source_track_ids.iter().any(|id| id == track_id);
+            if contains_track {
+                return Ok(source);
+            }
+        }
     }
     Ok(PlaybackSource::Explicit {
         track_ids: vec![track_id.to_owned()],
     })
 }
 
+fn find_resume_context_id_by_source_json(
+    connection: &Connection,
+    source_json: &str,
+) -> ApiResult<Option<String>> {
+    connection
+        .query_row(
+            "SELECT context_id FROM playback_resume WHERE source_json=?1 LIMIT 1",
+            params![source_json],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+/// Resolve which context_id owns this executable queue.
+/// Explicit multi-track snapshots are identity-stable by content: a second write
+/// without a requested id reuses the existing row instead of minting a twin.
+fn resolve_playback_resume_context_id(
+    connection: &Connection,
+    requested_context_id: Option<&str>,
+    identity_source: &PlaybackSource,
+    source_json: &str,
+) -> ApiResult<String> {
+    if let Some(requested) = requested_context_id {
+        return Ok(requested.to_owned());
+    }
+    if let Some(existing) = find_resume_context_id_by_source_json(connection, source_json)? {
+        return Ok(existing);
+    }
+    playback_context_id(identity_source)
+}
+
 fn write_playback_resume_context(
     connection: &Connection,
+    requested_context_id: Option<&str>,
     track_id: &str,
     position_ms: u64,
     duration_ms: u64,
@@ -3544,15 +3702,32 @@ fn write_playback_resume_context(
     };
     let position_ms = position_ms.min(duration_ms);
     let updated_at = chrono::Local::now().to_rfc3339();
+    let identity_source = source.clone().unwrap_or_else(|| PlaybackSource::Explicit {
+        track_ids: vec![track_id.to_owned()],
+    });
     let source = canonical_playback_source(connection, track_id, source)?;
     let source_json = serde_json::to_string(&source)?;
-    connection.execute("DELETE FROM playback_resume", [])?;
-    connection.execute(
+    let context_id = resolve_playback_resume_context_id(
+        connection,
+        requested_context_id,
+        &identity_source,
+        &source_json,
+    )?;
+    let transaction = connection.unchecked_transaction()?;
+    transaction.execute(
         r#"
-        INSERT INTO playback_resume(track_id, position_ms, duration_ms, updated_at, completed, source_json)
-        VALUES (?1, ?2, ?3, ?4, 0, ?5)
+        INSERT INTO playback_resume(context_id, track_id, position_ms, duration_ms, updated_at, completed, source_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+        ON CONFLICT(context_id) DO UPDATE SET
+          track_id=excluded.track_id,
+          position_ms=excluded.position_ms,
+          duration_ms=excluded.duration_ms,
+          updated_at=excluded.updated_at,
+          completed=0,
+          source_json=excluded.source_json
         "#,
         params![
+            context_id,
             track_id,
             position_ms as i64,
             duration_ms as i64,
@@ -3560,6 +3735,24 @@ fn write_playback_resume_context(
             source_json,
         ],
     )?;
+    // Drop other identities that already stored the same executable queue so
+    // the home list cannot show two pointers at the same track sequence.
+    transaction.execute(
+        "DELETE FROM playback_resume WHERE source_json=?1 AND context_id!=?2",
+        params![source_json, context_id],
+    )?;
+    transaction.execute(
+        r#"
+        DELETE FROM playback_resume
+        WHERE context_id NOT IN (
+          SELECT context_id FROM playback_resume
+          ORDER BY updated_at DESC, rowid DESC
+          LIMIT ?1
+        )
+        "#,
+        params![PLAYBACK_RESUME_STORAGE_LIMIT],
+    )?;
+    transaction.commit()?;
     Ok(PlaybackResumeRecord {
         track_id: track_id.to_owned(),
         position_ms,
@@ -3569,21 +3762,91 @@ fn write_playback_resume_context(
     })
 }
 
-/// Replaces the single resumable playback context after the executable queue
+/// Upserts a resumable playback context after the executable queue
 /// has been rebuilt. Track-level progress writes deliberately do not call this:
 /// advancing inside the same queue must never make the context disappear.
 pub fn replace_playback_resume_context(
     connection: &Connection,
+    requested_context_id: Option<&str>,
     track_id: &str,
     position_ms: u64,
     duration_ms: u64,
     source: Option<PlaybackSource>,
 ) -> ApiResult<PlaybackResumeRecord> {
+    let identity_source = source.clone().unwrap_or_else(|| PlaybackSource::Explicit {
+        track_ids: vec![track_id.to_owned()],
+    });
+    let canonical = canonical_playback_source(connection, track_id, source.clone())?;
+    let source_json = serde_json::to_string(&canonical)?;
+    let context_id = resolve_playback_resume_context_id(
+        connection,
+        requested_context_id,
+        &identity_source,
+        &source_json,
+    )?;
     connection.execute(
         "DELETE FROM cache_meta WHERE key=?1",
         params![PLAYBACK_RESUME_SUPPRESSED_KEY],
     )?;
-    write_playback_resume_context(connection, track_id, position_ms, duration_ms, source)
+    // Suppression only protects the currently active context from being
+    // resurrected by its final progress/exit flush. Establishing any queue
+    // makes older markers irrelevant, so keep this table bounded to at most
+    // one short-lived row instead of accumulating serialized context ids.
+    connection.execute("DELETE FROM playback_resume_suppressed", [])?;
+    connection.execute(
+        r#"
+        INSERT INTO cache_meta(key, value) VALUES (?1, ?2)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        "#,
+        params![PLAYBACK_RESUME_ACTIVE_CONTEXT_KEY, context_id],
+    )?;
+    write_playback_resume_context(
+        connection,
+        Some(&context_id),
+        track_id,
+        position_ms,
+        duration_ms,
+        source,
+    )
+}
+
+/// Freezes the currently active queue context immediately before another
+/// playback context replaces the executable queue. Automatic recommendation
+/// extension mutates that queue in place, so the older context must capture the
+/// expanded snapshot while it is still available.
+pub fn checkpoint_active_playback_resume_before_rebuild(
+    connection: &Connection,
+    track_id: &str,
+    position_ms: u64,
+    duration_ms: u64,
+    source: Option<PlaybackSource>,
+) -> ApiResult<Option<PlaybackResumeRecord>> {
+    let suppressed = connection
+        .query_row(
+            "SELECT 1 FROM cache_meta WHERE key=?1",
+            params![PLAYBACK_RESUME_SUPPRESSED_KEY],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if suppressed {
+        return Ok(None);
+    }
+    let Some(context_id) = active_playback_context_id(connection)? else {
+        return Ok(None);
+    };
+    if playback_context_is_suppressed(connection, &context_id)? {
+        return Ok(None);
+    }
+    write_playback_resume_context(
+        connection,
+        Some(&context_id),
+        track_id,
+        position_ms,
+        duration_ms,
+        source,
+    )
+    .map(Some)
 }
 
 /// Updates the context anchor during an orderly application exit. A manual
@@ -3607,7 +3870,27 @@ pub fn checkpoint_playback_resume_on_exit(
     if suppressed {
         return Ok(None);
     }
-    write_playback_resume_context(connection, track_id, position_ms, duration_ms, source).map(Some)
+    let context_id = match active_playback_context_id(connection)? {
+        Some(context_id) => context_id,
+        None => {
+            let identity_source = source.clone().unwrap_or_else(|| PlaybackSource::Explicit {
+                track_ids: vec![track_id.to_owned()],
+            });
+            playback_context_id(&identity_source)?
+        }
+    };
+    if playback_context_is_suppressed(connection, &context_id)? {
+        return Ok(None);
+    }
+    write_playback_resume_context(
+        connection,
+        Some(&context_id),
+        track_id,
+        position_ms,
+        duration_ms,
+        source,
+    )
+    .map(Some)
 }
 
 pub fn record_playback_progress(
@@ -3655,16 +3938,44 @@ pub fn record_playback_progress(
         record.source.clone().or(previous_source),
     )?;
     let source_json = serde_json::to_string(&source)?;
+    // The persisted active-context marker is only refreshed by
+    // `player_play_context`. Playback adopted from the Bridge (or any path
+    // skipping that command) leaves it pointing at an older context, and
+    // stamping it here would merge this live session into that older
+    // context's resume row. The record carries its identity source on every
+    // track change, so resolve the owner of this executable queue exactly
+    // like context writes do and let the marker converge to the context
+    // that is actually playing.
+    let active_context_id = match record.source.as_ref() {
+        Some(identity_source) => {
+            let resolved = match find_resume_context_id_by_source_json(connection, &source_json)? {
+                Some(existing) => existing,
+                None => playback_context_id(identity_source)?,
+            };
+            if active_playback_context_id(connection)?.as_deref() != Some(resolved.as_str()) {
+                connection.execute(
+                    r#"
+                    INSERT INTO cache_meta(key, value) VALUES (?1, ?2)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    "#,
+                    params![PLAYBACK_RESUME_ACTIVE_CONTEXT_KEY, resolved],
+                )?;
+            }
+            Some(resolved)
+        }
+        None => active_playback_context_id(connection)?,
+    };
     connection.execute(
         r#"
-        INSERT INTO playback_last_session(id, track_id, position_ms, duration_ms, updated_at, source_json)
-        VALUES (1, ?1, ?2, ?3, ?4, ?5)
+        INSERT INTO playback_last_session(id, track_id, position_ms, duration_ms, updated_at, source_json, context_id)
+        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
         ON CONFLICT(id) DO UPDATE SET
           track_id=excluded.track_id,
           position_ms=excluded.position_ms,
           duration_ms=excluded.duration_ms,
           updated_at=excluded.updated_at,
-          source_json=excluded.source_json
+          source_json=excluded.source_json,
+          context_id=excluded.context_id
         "#,
         params![
             record.track_id,
@@ -3672,6 +3983,7 @@ pub fn record_playback_progress(
             duration_ms as i64,
             resume.updated_at,
             source_json,
+            active_context_id,
         ],
     )?;
     // `playback_resume` is a queue-context checkpoint. Updating it here used
@@ -3721,55 +4033,121 @@ pub fn list_playback_resume(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let display_limit = limit.min(PLAYBACK_RESUME_LIMIT as u32);
+    // Fetch a wider candidate window, then eligibility-filter / dedupe, then
+    // take(display_limit). Limiting in SQL first left the UI with 2–3 rows when
+    // recent incomplete single-track crumbs occupied the top of the table.
+    let candidate_limit = i64::from(display_limit.saturating_mul(4).max(20));
     let sql = format!(
         r#"
-        SELECT r.track_id, r.position_ms, r.duration_ms, r.updated_at, r.completed, r.source_json,
+        SELECT r.context_id, r.track_id, r.position_ms, r.duration_ms, r.updated_at, r.completed, r.source_json,
                {TRACK_COLUMNS_PREFIXED}
         FROM playback_resume r
         JOIN tracks t ON t.id = r.track_id
         WHERE r.completed = 0
-        ORDER BY r.updated_at DESC
+        ORDER BY r.updated_at DESC, r.rowid DESC
         LIMIT ?1
         "#
     );
     let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(params![1_i64], |row| {
-        let position_ms: u64 = row.get(1)?;
-        let duration_ms: u64 = row.get(2)?;
-        let completed: bool = row.get(4)?;
-        Ok(PlaybackResumeItem {
-            track_id: row.get(0)?,
-            position_ms,
-            duration_ms,
-            updated_at: row.get(3)?,
-            completed,
-            source: row
-                .get::<_, Option<String>>(5)?
-                .and_then(|value| serde_json::from_str(&value).ok()),
-            track: track_from_row_offset(row, 6)?,
-        })
-    })?;
+    let rows = statement.query_map(
+        params![candidate_limit],
+        |row| {
+            let position_ms: u64 = row.get(2)?;
+            let duration_ms: u64 = row.get(3)?;
+            let completed: bool = row.get(5)?;
+            Ok(PlaybackResumeItem {
+                context_id: row.get(0)?,
+                track_id: row.get(1)?,
+                position_ms,
+                duration_ms,
+                updated_at: row.get(4)?,
+                completed,
+                source: row
+                    .get::<_, Option<String>>(6)?
+                    .and_then(|value| serde_json::from_str(&value).ok()),
+                context_source: None,
+                preview_tracks: Vec::new(),
+                track_count: 0,
+                track: track_from_row_offset(row, 7)?,
+            })
+        },
+    )?;
     let mut items = rows.collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     let last_session = get_last_playback_session(connection)?;
+    let active_context_id = active_playback_context_id(connection)?;
     for item in &mut items {
-        let source = canonical_playback_source(connection, &item.track_id, item.source.take())?;
-        let source_track_ids = resolve_playback_source(connection, &source).unwrap_or_default();
-        if let Some(last_session) = last_session.as_ref().filter(|session| {
-            source_track_ids
-                .iter()
-                .any(|track_id| track_id == &session.track_id)
-        }) {
+        let context_source = serde_json::from_str::<PlaybackSource>(&item.context_id).ok();
+        let mut source = match item.source.take() {
+            Some(source)
+                if resolve_playback_source(connection, &source)
+                    .map(|ids| ids.iter().any(|id| id == &item.track_id))
+                    .unwrap_or(false) =>
+            {
+                source
+            }
+            _ => PlaybackSource::Explicit {
+                track_ids: vec![item.track_id.clone()],
+            },
+        };
+        if let Some(last_session) = last_session
+            .as_ref()
+            .filter(|session| {
+                if session.context_id.as_deref() != Some(item.context_id.as_str()) {
+                    return false;
+                }
+                // Only merge a live session that provably belongs to this
+                // context: both queues must agree up to and including the
+                // live track. A stale active-context marker points at a
+                // different queue whose ids diverge immediately, so a foreign
+                // session can no longer borrow this row's identity while
+                // replacing its anchor, count, and artwork.
+                let row_track_ids =
+                    resolve_playback_source(connection, &source).unwrap_or_default();
+                let session_track_ids = session
+                    .source
+                    .as_ref()
+                    .and_then(|session_source| {
+                        resolve_playback_source(connection, session_source).ok()
+                    })
+                    .unwrap_or_default();
+                resume_session_belongs_to_context(
+                    &row_track_ids,
+                    &session_track_ids,
+                    &session.track_id,
+                )
+            })
+        {
             // The context owns queue identity; the independently persisted last
-            // session owns the live anchor and progress within that queue.
+            // session owns the live anchor, progress, and latest executable
+            // snapshot within that queue. Heartbeat may replace the tail without
+            // creating a new context, so keeping the older snapshot here can put
+            // the live track outside its playback source until orderly exit.
             item.track_id.clone_from(&last_session.track_id);
             item.position_ms = last_session.position_ms;
             item.duration_ms = last_session.duration_ms;
             item.updated_at.clone_from(&last_session.updated_at);
             item.completed = false;
             item.track = last_session.track.clone();
+            if let Some(last_source) = &last_session.source {
+                source = last_source.clone();
+            }
         }
+        let source_track_ids = resolve_playback_source(connection, &source).unwrap_or_default();
+        let preview_start = source_track_ids
+            .iter()
+            .position(|track_id| track_id == &item.track_id)
+            .unwrap_or(0);
+        item.preview_tracks = source_track_ids
+            .iter()
+            .skip(preview_start)
+            .take(3)
+            .filter_map(|track_id| get_track(connection, track_id).ok().flatten())
+            .collect();
+        item.track_count = source_track_ids.len() as u64;
         item.source = Some(source);
+        item.context_source = context_source;
     }
     items.retain(|item| {
         let contextual = match item.source.as_ref() {
@@ -3779,10 +4157,104 @@ pub fn list_playback_resume(
         };
         contextual || resume_eligible(item.position_ms, item.duration_ms, item.completed)
     });
+    // Album/playlist identity and a later Explicit rebuild of the same expanded
+    // queue used to appear as two "31 首" twins. Collapse identical executable
+    // snapshots, preferring a named identity and the active context.
+    items = dedupe_resume_items_by_executable_queue(items, active_context_id.as_deref());
+    // Pin after eligibility filtering so a non-eligible active row cannot leave
+    // the live context stranded behind a stale outgoing queue in the UI.
+    if let Some(active_id) = active_context_id.as_deref() {
+        if let Some(active_index) = items.iter().position(|item| item.context_id == active_id) {
+            if active_index != 0 {
+                let active = items.remove(active_index);
+                items.insert(0, active);
+            }
+        }
+    }
+    items.truncate(display_limit as usize);
     Ok(items)
 }
 
+/// Whether a live session plausibly belongs to a stored resume context: the
+/// stored queue and the session queue must agree up to and including the live
+/// track. In-queue advancement and heartbeat tail replacement both keep the
+/// already-played prefix, while a stale active-context marker points at a
+/// different queue whose ids diverge immediately.
+fn resume_session_belongs_to_context(
+    row_track_ids: &[String],
+    session_track_ids: &[String],
+    session_track_id: &str,
+) -> bool {
+    let Some(position) = session_track_ids
+        .iter()
+        .position(|track_id| track_id == session_track_id)
+    else {
+        return false;
+    };
+    row_track_ids.len() > position
+        && row_track_ids[..=position] == session_track_ids[..=position]
+}
+
+fn resume_executable_queue_key(item: &PlaybackResumeItem) -> Option<String> {
+    match item.source.as_ref() {
+        Some(PlaybackSource::Explicit { track_ids }) if track_ids.len() > 1 => {
+            Some(track_ids.join("\u{1f}"))
+        }
+        _ => None,
+    }
+}
+
+fn resume_identity_rank(item: &PlaybackResumeItem, active_context_id: Option<&str>) -> (u8, u8) {
+    // Active first so the live row stays selectable; named identity next so an
+    // Explicit twin of the same queue does not outrank an album/playlist row.
+    let active = if active_context_id == Some(item.context_id.as_str()) {
+        1
+    } else {
+        0
+    };
+    let named = match item.context_source.as_ref() {
+        Some(PlaybackSource::Explicit { .. }) | None => 0,
+        Some(_) => 1,
+    };
+    (active, named)
+}
+
+fn dedupe_resume_items_by_executable_queue(
+    items: Vec<PlaybackResumeItem>,
+    active_context_id: Option<&str>,
+) -> Vec<PlaybackResumeItem> {
+    let mut kept: Vec<PlaybackResumeItem> = Vec::with_capacity(items.len());
+    let mut key_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for item in items {
+        let Some(key) = resume_executable_queue_key(&item) else {
+            kept.push(item);
+            continue;
+        };
+        if let Some(&index) = key_index.get(&key) {
+            let existing = &kept[index];
+            let keep_new = resume_identity_rank(&item, active_context_id)
+                > resume_identity_rank(existing, active_context_id)
+                || (resume_identity_rank(&item, active_context_id)
+                    == resume_identity_rank(existing, active_context_id)
+                    && item.updated_at > existing.updated_at);
+            if keep_new {
+                kept[index] = item;
+            }
+            continue;
+        }
+        key_index.insert(key, kept.len());
+        kept.push(item);
+    }
+    kept
+}
+
 pub fn clear_playback_resume(connection: &Connection) -> ApiResult<()> {
+    if let Some(context_id) = active_playback_context_id(connection)? {
+        connection.execute(
+            "INSERT OR IGNORE INTO playback_resume_suppressed(context_id) VALUES (?1)",
+            params![context_id],
+        )?;
+    }
     connection.execute("DELETE FROM playback_resume", [])?;
     connection.execute(
         r#"
@@ -3792,6 +4264,37 @@ pub fn clear_playback_resume(connection: &Connection) -> ApiResult<()> {
         params![PLAYBACK_RESUME_SUPPRESSED_KEY],
     )?;
     Ok(())
+}
+
+pub fn remove_playback_resume(connection: &Connection, context_id: &str) -> ApiResult<bool> {
+    let removed = connection.execute(
+        "DELETE FROM playback_resume WHERE context_id=?1",
+        params![context_id],
+    )? > 0;
+    if active_playback_context_id(connection)?.as_deref() == Some(context_id) {
+        connection.execute(
+            "INSERT OR IGNORE INTO playback_resume_suppressed(context_id) VALUES (?1)",
+            params![context_id],
+        )?;
+    }
+    Ok(removed)
+}
+
+pub fn playback_resume_track_ids(
+    connection: &Connection,
+    context_id: &str,
+) -> ApiResult<Vec<String>> {
+    let source_json = connection
+        .query_row(
+            "SELECT source_json FROM playback_resume WHERE context_id=?1",
+            params![context_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .ok_or_else(|| ApiError::not_found(format!("unknown playback context: {context_id}")))?;
+    let source = serde_json::from_str::<PlaybackSource>(&source_json)?;
+    resolve_playback_source(connection, &source)
 }
 
 pub fn get_last_playback_session(
@@ -3805,7 +4308,7 @@ pub fn get_last_playback_session(
     )?;
     let sql = format!(
         r#"
-        SELECT s.track_id, s.position_ms, s.duration_ms, s.updated_at, s.source_json,
+        SELECT s.context_id, s.track_id, s.position_ms, s.duration_ms, s.updated_at, s.source_json,
                {TRACK_COLUMNS_PREFIXED}
         FROM playback_last_session s
         JOIN tracks t ON t.id = s.track_id
@@ -3814,9 +4317,9 @@ pub fn get_last_playback_session(
     );
     let mut item = connection
         .query_row(&sql, [], |row| {
-            let stored_position: u64 = row.get(1)?;
-            let stored_duration: u64 = row.get(2)?;
-            let track = track_from_row_offset(row, 5)?;
+            let stored_position: u64 = row.get(2)?;
+            let stored_duration: u64 = row.get(3)?;
+            let track = track_from_row_offset(row, 6)?;
             let duration_ms = if stored_duration > 0 {
                 stored_duration
             } else {
@@ -3831,13 +4334,14 @@ pub fn get_last_playback_session(
                 stored_position.min(duration_ms)
             };
             Ok(PlaybackLastSession {
-                track_id: row.get(0)?,
+                context_id: row.get(0)?,
+                track_id: row.get(1)?,
                 position_ms,
                 duration_ms,
-                updated_at: row.get(3)?,
+                updated_at: row.get(4)?,
                 completed: false,
                 source: row
-                    .get::<_, Option<String>>(4)?
+                    .get::<_, Option<String>>(5)?
                     .and_then(|value| serde_json::from_str(&value).ok()),
                 track,
             })
@@ -4191,7 +4695,9 @@ mod tests {
         migrate(&connection).unwrap();
 
         assert!(has_column(&connection, "playback_resume", "source_json").unwrap());
+        assert!(has_column(&connection, "playback_resume", "context_id").unwrap());
         assert!(has_column(&connection, "playback_last_session", "source_json").unwrap());
+        assert!(has_column(&connection, "playback_last_session", "context_id").unwrap());
         assert_eq!(
             connection
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
@@ -4211,6 +4717,7 @@ mod tests {
         };
         replace_playback_resume_context(
             &connection,
+            None,
             &track.id,
             0,
             duration_ms,
@@ -4278,7 +4785,7 @@ mod tests {
     }
 
     #[test]
-    fn playback_resume_keeps_one_queue_context_and_repairs_a_stale_source() {
+    fn playback_resume_keeps_the_active_queue_context_while_progress_moves_its_anchor() {
         let connection = database();
         let queue_ids = queue_track_ids(&connection).unwrap();
         let first = get_track(&connection, &queue_ids[0]).unwrap().unwrap();
@@ -4288,6 +4795,7 @@ mod tests {
         };
         replace_playback_resume_context(
             &connection,
+            None,
             &first.id,
             0,
             first.duration_ms.max(80_000),
@@ -4342,6 +4850,577 @@ mod tests {
     }
 
     #[test]
+    fn playback_resume_keeps_five_contexts_and_updates_an_existing_context_in_place() {
+        let mut connection = database();
+        let available = insert_numbered_tracks(&mut connection, 12);
+        let first = get_track(&connection, &available[0]).unwrap().unwrap();
+        let second = get_track(&connection, &available[1]).unwrap().unwrap();
+
+        // Distinct executable queues so list-layer dedupe does not collapse them.
+        for index in 0..6 {
+            let pair = vec![available[index].clone(), available[index + 1].clone()];
+            let start_id = pair[0].clone();
+            replace_queue(&mut connection, &pair).unwrap();
+            replace_playback_resume_context(
+                &connection,
+                Some(&format!("context-{index}")),
+                &start_id,
+                20_000,
+                first.duration_ms.max(80_000),
+                Some(PlaybackSource::Explicit {
+                    track_ids: pair,
+                }),
+            )
+            .unwrap();
+        }
+        // Display list is hard-capped at five; storage may retain more candidates.
+        let contexts = list_playback_resume(&connection, 5).unwrap();
+        assert_eq!(contexts.len(), 5);
+        let stored: u64 = connection
+            .query_row("SELECT COUNT(*) FROM playback_resume", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            stored, 6,
+            "storage window keeps the sixth context for later eligibility fill"
+        );
+
+        let pair_3 = vec![available[3].clone(), available[4].clone()];
+        replace_queue(&mut connection, &pair_3).unwrap();
+        replace_playback_resume_context(
+            &connection,
+            Some("context-3"),
+            &available[3],
+            21_000,
+            second.duration_ms.max(80_000),
+            Some(PlaybackSource::Explicit {
+                track_ids: pair_3,
+            }),
+        )
+        .unwrap();
+        let contexts = list_playback_resume(&connection, 5).unwrap();
+        assert_eq!(contexts.len(), 5);
+        let updated = contexts
+            .iter()
+            .find(|item| item.context_id == "context-3")
+            .unwrap();
+        assert_eq!(updated.track_id, available[3]);
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM playback_resume WHERE context_id='context-3'",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn list_playback_resume_fills_limit_after_eligibility_filter() {
+        let mut connection = database();
+        let available = insert_numbered_tracks(&mut connection, 8);
+        // Three ineligible single-track crumbs plus five multi-track queues.
+        // Storage keeps more than five rows so filtering can still fill the
+        // display limit instead of returning 2–3 visible contexts.
+        for index in 0..3 {
+            let track = get_track(&connection, &available[index]).unwrap().unwrap();
+            replace_playback_resume_context(
+                &connection,
+                Some(&format!("crumb-{index}")),
+                &track.id,
+                1_000,
+                track.duration_ms.max(80_000),
+                Some(PlaybackSource::Explicit {
+                    track_ids: vec![track.id.clone()],
+                }),
+            )
+            .unwrap();
+        }
+        for index in 0..5 {
+            let pair = vec![
+                available[index].clone(),
+                available[index + 1].clone(),
+            ];
+            replace_queue(&mut connection, &pair).unwrap();
+            let track = get_track(&connection, &pair[0]).unwrap().unwrap();
+            replace_playback_resume_context(
+                &connection,
+                Some(&format!("queue-{index}")),
+                &track.id,
+                20_000,
+                track.duration_ms.max(80_000),
+                Some(PlaybackSource::Explicit {
+                    track_ids: pair,
+                }),
+            )
+            .unwrap();
+        }
+
+        let stored: u64 = connection
+            .query_row("SELECT COUNT(*) FROM playback_resume", [], |row| row.get(0))
+            .unwrap();
+        assert!(stored >= 8, "storage window must retain crumbs + queues");
+
+        let contexts = list_playback_resume(&connection, 5).unwrap();
+        assert_eq!(contexts.len(), 5);
+        assert!(contexts.iter().all(|item| item.track_count > 1));
+        assert!(contexts.iter().all(|item| item.context_id.starts_with("queue-")));
+    }
+
+    #[test]
+    fn write_playback_resume_merges_identical_executable_queues() {
+        let mut connection = database();
+        let available = insert_numbered_tracks(&mut connection, 4);
+        let pair = vec![available[0].clone(), available[1].clone()];
+        replace_queue(&mut connection, &pair).unwrap();
+        let track = get_track(&connection, &pair[0]).unwrap().unwrap();
+        let source = PlaybackSource::Explicit {
+            track_ids: pair.clone(),
+        };
+
+        replace_playback_resume_context(
+            &connection,
+            Some("identity-a"),
+            &track.id,
+            20_000,
+            track.duration_ms.max(80_000),
+            Some(source.clone()),
+        )
+        .unwrap();
+        // A second write with a different requested id but the same executable
+        // snapshot must not leave two home-list pointers at the same queue.
+        replace_playback_resume_context(
+            &connection,
+            Some("identity-b"),
+            &track.id,
+            21_000,
+            track.duration_ms.max(80_000),
+            Some(source),
+        )
+        .unwrap();
+
+        let count: u64 = connection
+            .query_row("SELECT COUNT(*) FROM playback_resume", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let contexts = list_playback_resume(&connection, 5).unwrap();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].context_id, "identity-b");
+        assert_eq!(contexts[0].track_count, 2);
+    }
+
+    #[test]
+    fn list_playback_resume_dedupes_identical_executable_queues() {
+        let connection = database();
+        let queue_ids = queue_track_ids(&connection).unwrap();
+        assert!(queue_ids.len() >= 2);
+        let first = get_track(&connection, &queue_ids[0]).unwrap().unwrap();
+        let explicit = PlaybackSource::Explicit {
+            track_ids: queue_ids.clone(),
+        };
+        // Named identity and a later Explicit twin of the same expanded queue.
+        replace_playback_resume_context(
+            &connection,
+            Some(r#"{"type":"album","albumId":"love-music"}"#),
+            &first.id,
+            20_000,
+            first.duration_ms.max(80_000),
+            Some(explicit.clone()),
+        )
+        .unwrap();
+        replace_playback_resume_context(
+            &connection,
+            Some(serde_json::to_string(&explicit).unwrap().as_str()),
+            &first.id,
+            21_000,
+            first.duration_ms.max(80_000),
+            Some(explicit),
+        )
+        .unwrap();
+
+        let contexts = list_playback_resume(&connection, 5).unwrap();
+        let matching = contexts
+            .iter()
+            .filter(|item| item.track_count == queue_ids.len() as u64)
+            .count();
+        assert_eq!(matching, 1, "identical executable queues must collapse to one resume row");
+        let explicit_id =
+            serde_json::to_string(&PlaybackSource::Explicit { track_ids: queue_ids.clone() })
+                .unwrap();
+        // The Explicit write is active, so it wins over the named twin.
+        assert_eq!(contexts[0].context_id, explicit_id);
+        assert_eq!(contexts[0].track_count, queue_ids.len() as u64);
+    }
+
+    #[test]
+    fn list_playback_resume_pins_the_active_context_first() {
+        let mut connection = database();
+        let available = queue_track_ids(&connection).unwrap();
+        assert!(available.len() >= 3);
+        let older_ids = available[..2].to_vec();
+        let active_ids = available[1..3].to_vec();
+        let first = get_track(&connection, &older_ids[0]).unwrap().unwrap();
+        let second = get_track(&connection, &active_ids[0]).unwrap().unwrap();
+
+        // Canonical source is the live queue, so swap it between writes to get
+        // two genuinely different executable snapshots.
+        replace_queue(&mut connection, &older_ids).unwrap();
+        replace_playback_resume_context(
+            &connection,
+            Some("context-older"),
+            &first.id,
+            20_000,
+            first.duration_ms.max(80_000),
+            Some(PlaybackSource::Explicit {
+                track_ids: older_ids.clone(),
+            }),
+        )
+        .unwrap();
+
+        replace_queue(&mut connection, &active_ids).unwrap();
+        replace_playback_resume_context(
+            &connection,
+            Some("context-active"),
+            &second.id,
+            21_000,
+            second.duration_ms.max(80_000),
+            Some(PlaybackSource::Explicit {
+                track_ids: active_ids,
+            }),
+        )
+        .unwrap();
+        // Force equal timestamps so ORDER BY updated_at alone is ambiguous.
+        connection
+            .execute(
+                "UPDATE playback_resume SET updated_at='2026-08-06T00:00:00+08:00'",
+                [],
+            )
+            .unwrap();
+
+        let contexts = list_playback_resume(&connection, 5).unwrap();
+        assert!(contexts.len() >= 2);
+        assert_eq!(contexts[0].context_id, "context-active");
+        assert!(contexts.iter().any(|item| item.context_id == "context-older"));
+    }
+
+    #[test]
+    fn list_playback_resume_never_merges_a_foreign_session_into_a_row() {
+        // Screenshot repro: a stale active-context marker stamped the live
+        // session with the victim row's context id; the list then displayed
+        // the live queue's anchor/count/artwork under the victim's identity
+        // until a reload. The override now requires both queues to agree up
+        // to and including the live track.
+        let mut connection = database();
+        let available = insert_numbered_tracks(&mut connection, 8);
+        let victim_ids = available[..3].to_vec();
+        let live_ids = available[3..5].to_vec();
+        let victim_anchor = victim_ids[0].clone();
+
+        replace_queue(&mut connection, &victim_ids).unwrap();
+        replace_playback_resume_context(
+            &connection,
+            Some("context-victim"),
+            &victim_anchor,
+            20_000,
+            80_000,
+            Some(PlaybackSource::Explicit {
+                track_ids: victim_ids.clone(),
+            }),
+        )
+        .unwrap();
+        replace_queue(&mut connection, &live_ids).unwrap();
+        replace_playback_resume_context(
+            &connection,
+            Some("context-live"),
+            &live_ids[0],
+            0,
+            80_000,
+            Some(PlaybackSource::Explicit {
+                track_ids: live_ids.clone(),
+            }),
+        )
+        .unwrap();
+
+        // Stale marker: the live session carries the victim's context id.
+        connection
+            .execute(
+                r#"
+                INSERT INTO playback_last_session(id, track_id, position_ms, duration_ms, updated_at, source_json, context_id)
+                VALUES (1, ?1, 20000, 80000, '2026-08-06T10:00:00+08:00', ?2, 'context-victim')
+                ON CONFLICT(id) DO UPDATE SET
+                  track_id=excluded.track_id,
+                  position_ms=excluded.position_ms,
+                  duration_ms=excluded.duration_ms,
+                  updated_at=excluded.updated_at,
+                  source_json=excluded.source_json,
+                  context_id=excluded.context_id
+                "#,
+                params![
+                    live_ids[0],
+                    serde_json::to_string(&PlaybackSource::Explicit {
+                        track_ids: live_ids.clone(),
+                    })
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+
+        let contexts = list_playback_resume(&connection, 5).unwrap();
+        let victim = contexts
+            .iter()
+            .find(|item| item.context_id == "context-victim")
+            .unwrap();
+        assert_eq!(victim.track_id, victim_anchor, "foreign session must not move the row's anchor");
+        assert_eq!(
+            victim.source,
+            Some(PlaybackSource::Explicit {
+                track_ids: victim_ids.clone(),
+            }),
+            "foreign session must not swap the row's queue",
+        );
+        assert_eq!(victim.track_count, victim_ids.len() as u64);
+
+        // A session stamped with the queue it actually belongs to still merges.
+        connection
+            .execute(
+                "UPDATE playback_last_session SET context_id='context-live', track_id=?1 WHERE id=1",
+                params![live_ids[1]],
+            )
+            .unwrap();
+        let contexts = list_playback_resume(&connection, 5).unwrap();
+        let live = contexts
+            .iter()
+            .find(|item| item.context_id == "context-live")
+            .unwrap();
+        assert_eq!(live.track_id, live_ids[1], "in-queue advancement still follows the live track");
+    }
+
+    #[test]
+    fn record_playback_progress_heals_a_stale_active_context_marker() {
+        // Playback adopted without `player_play_context` (e.g. Bridge-side)
+        // leaves the persisted marker on the outgoing context. A progress
+        // record carrying its identity source must converge the marker back
+        // to the context that owns the live executable queue.
+        let mut connection = database();
+        let available = insert_numbered_tracks(&mut connection, 8);
+        let outgoing_ids = available[..2].to_vec();
+        let live_ids = available[2..5].to_vec();
+
+        replace_queue(&mut connection, &outgoing_ids).unwrap();
+        replace_playback_resume_context(
+            &connection,
+            Some("context-outgoing"),
+            &outgoing_ids[0],
+            20_000,
+            80_000,
+            Some(PlaybackSource::Explicit {
+                track_ids: outgoing_ids.clone(),
+            }),
+        )
+        .unwrap();
+        replace_queue(&mut connection, &live_ids).unwrap();
+        replace_playback_resume_context(
+            &connection,
+            Some("context-live"),
+            &live_ids[0],
+            0,
+            80_000,
+            Some(PlaybackSource::Explicit {
+                track_ids: live_ids.clone(),
+            }),
+        )
+        .unwrap();
+        // Simulate adoption: queue switched to live, marker stuck on outgoing.
+        connection
+            .execute(
+                "UPDATE cache_meta SET value='context-outgoing' WHERE key=?1",
+                params![PLAYBACK_RESUME_ACTIVE_CONTEXT_KEY],
+            )
+            .unwrap();
+
+        record_playback_progress(
+            &connection,
+            &PlaybackProgressRecord {
+                track_id: live_ids[1].clone(),
+                position_ms: 20_000,
+                duration_ms: 80_000,
+                listened_ms: None,
+                played_at: Some("2026-08-06T10:00:00+08:00".into()),
+                completed: Some(false),
+                source: Some(PlaybackSource::Explicit {
+                    track_ids: live_ids.clone(),
+                }),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            active_playback_context_id(&connection).unwrap().as_deref(),
+            Some("context-live"),
+            "marker must converge to the owner of the live queue",
+        );
+        assert_eq!(
+            get_last_playback_session(&connection)
+                .unwrap()
+                .unwrap()
+                .context_id
+                .as_deref(),
+            Some("context-live"),
+        );
+        let contexts = list_playback_resume(&connection, 5).unwrap();
+        let live = contexts
+            .iter()
+            .find(|item| item.context_id == "context-live")
+            .unwrap();
+        assert_eq!(live.track_id, live_ids[1]);
+        let outgoing = contexts
+            .iter()
+            .find(|item| item.context_id == "context-outgoing")
+            .unwrap();
+        assert_eq!(outgoing.track_id, outgoing_ids[0]);
+    }
+
+    #[test]
+    fn list_playback_resume_merges_queue_drift_only_up_to_the_live_track() {
+        // Heartbeat may replace the queue tail inside one context. The live
+        // session still merges while the live track is inside the shared
+        // prefix, but once playback moves into the replaced tail the stored
+        // snapshot no longer explains the session and the row keeps its own
+        // anchor until the next checkpoint freeze.
+        let mut connection = database();
+        let available = insert_numbered_tracks(&mut connection, 8);
+        let initial_ids = available[..4].to_vec();
+        let drifted_ids = vec![
+            available[0].clone(),
+            available[1].clone(),
+            available[4].clone(),
+            available[5].clone(),
+        ];
+        let identity_source = PlaybackSource::Explicit {
+            track_ids: initial_ids.clone(),
+        };
+
+        replace_queue(&mut connection, &initial_ids).unwrap();
+        replace_playback_resume_context(
+            &connection,
+            None,
+            &initial_ids[0],
+            0,
+            80_000,
+            Some(identity_source.clone()),
+        )
+        .unwrap();
+
+        replace_queue(&mut connection, &drifted_ids).unwrap();
+        for (track_id, expected_anchor) in [
+            (initial_ids[1].clone(), initial_ids[1].clone()),
+            (available[4].clone(), initial_ids[0].clone()),
+        ] {
+            record_playback_progress(
+                &connection,
+                &PlaybackProgressRecord {
+                    track_id,
+                    position_ms: 20_000,
+                    duration_ms: 80_000,
+                    listened_ms: None,
+                    played_at: Some("2026-08-06T10:00:00+08:00".into()),
+                    completed: Some(false),
+                    source: Some(identity_source.clone()),
+                },
+            )
+            .unwrap();
+            let contexts = list_playback_resume(&connection, 5).unwrap();
+            assert_eq!(contexts.len(), 1);
+            assert_eq!(contexts[0].track_id, expected_anchor);
+        }
+    }
+
+    #[test]
+    fn outgoing_context_freezes_an_extended_queue_before_the_next_queue_replaces_it() {
+        let mut connection = database();
+        let available = queue_track_ids(&connection).unwrap();
+        assert!(available.len() >= 3);
+        let initial = available[..2].to_vec();
+        replace_queue(&mut connection, &initial).unwrap();
+        let anchor = get_track(&connection, &initial[1]).unwrap().unwrap();
+        let identity_source = PlaybackSource::Explicit {
+            track_ids: initial.clone(),
+        };
+        replace_playback_resume_context(
+            &connection,
+            Some("extended-context"),
+            &anchor.id,
+            20_000,
+            anchor.duration_ms.max(80_000),
+            Some(identity_source.clone()),
+        )
+        .unwrap();
+
+        let expanded = available[..3].to_vec();
+        replace_queue(&mut connection, &expanded).unwrap();
+        checkpoint_active_playback_resume_before_rebuild(
+            &connection,
+            &anchor.id,
+            21_000,
+            anchor.duration_ms.max(80_000),
+            Some(identity_source),
+        )
+        .unwrap();
+
+        replace_queue(&mut connection, &[available[0].clone()]).unwrap();
+        replace_playback_resume_context(
+            &connection,
+            Some("next-context"),
+            &available[0],
+            0,
+            get_track(&connection, &available[0])
+                .unwrap()
+                .unwrap()
+                .duration_ms,
+            Some(PlaybackSource::Explicit {
+                track_ids: vec![available[0].clone()],
+            }),
+        )
+        .unwrap();
+
+        let contexts = list_playback_resume(&connection, 5).unwrap();
+        let outgoing = contexts
+            .iter()
+            .find(|item| item.context_id == "extended-context")
+            .unwrap();
+        assert_eq!(outgoing.track_count, expanded.len() as u64);
+        assert_eq!(
+            outgoing.source,
+            Some(PlaybackSource::Explicit {
+                track_ids: expanded
+            })
+        );
+    }
+
+    #[test]
+    fn playlist_created_from_queue_preserves_order_and_duplicates() {
+        let mut connection = database();
+        let queue_ids = queue_track_ids(&connection).unwrap();
+        let ordered = vec![
+            queue_ids[1].clone(),
+            queue_ids[0].clone(),
+            queue_ids[1].clone(),
+        ];
+        let playlist =
+            create_playlist_with_tracks(&mut connection, "Saved queue", None, &ordered).unwrap();
+        let items = playlist_items(&connection, &playlist.id, 0, 10).unwrap();
+        assert_eq!(
+            items
+                .items
+                .iter()
+                .map(|item| item.track.id.clone())
+                .collect::<Vec<_>>(),
+            ordered
+        );
+    }
+
+    #[test]
     fn clearing_resume_survives_progress_and_exit_until_a_new_context_is_built() {
         let connection = database();
         let queue_ids = queue_track_ids(&connection).unwrap();
@@ -4352,6 +5431,7 @@ mod tests {
 
         replace_playback_resume_context(
             &connection,
+            None,
             &track.id,
             0,
             track.duration_ms,
@@ -4383,8 +5463,57 @@ mod tests {
         .is_none());
         assert!(list_playback_resume(&connection, 5).unwrap().is_empty());
 
-        replace_playback_resume_context(&connection, &track.id, 0, track.duration_ms, Some(source))
-            .unwrap();
+        replace_playback_resume_context(
+            &connection,
+            None,
+            &track.id,
+            0,
+            track.duration_ms,
+            Some(source),
+        )
+        .unwrap();
+        assert_eq!(list_playback_resume(&connection, 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn removing_the_active_resume_context_survives_the_exit_checkpoint() {
+        let connection = database();
+        let queue_ids = queue_track_ids(&connection).unwrap();
+        let track = get_track(&connection, &queue_ids[0]).unwrap().unwrap();
+        let source = PlaybackSource::Explicit {
+            track_ids: queue_ids,
+        };
+
+        replace_playback_resume_context(
+            &connection,
+            Some("removable-context"),
+            &track.id,
+            20_000,
+            track.duration_ms,
+            Some(source.clone()),
+        )
+        .unwrap();
+        assert!(remove_playback_resume(&connection, "removable-context").unwrap());
+        assert!(checkpoint_playback_resume_on_exit(
+            &connection,
+            &track.id,
+            21_000,
+            track.duration_ms,
+            Some(source.clone()),
+        )
+        .unwrap()
+        .is_none());
+        assert!(list_playback_resume(&connection, 5).unwrap().is_empty());
+
+        replace_playback_resume_context(
+            &connection,
+            Some("removable-context"),
+            &track.id,
+            0,
+            track.duration_ms,
+            Some(source),
+        )
+        .unwrap();
         assert_eq!(list_playback_resume(&connection, 5).unwrap().len(), 1);
     }
 

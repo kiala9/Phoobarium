@@ -3,7 +3,7 @@ import { playerActions, usePlayerStore } from "../../store/playerStore";
 import { CoverArt } from "../ui/CoverArt";
 import { Icon } from "../ui/Icon";
 import { setTrackFavorite, TrackMoreButton } from "../ui/ItemActions";
-import { MenuButton } from "../ui/MenuSurface";
+import { MenuButton, MenuSurface } from "../ui/MenuSurface";
 import { describeBackendError } from "../../services/backend";
 
 const formatSeconds = (seconds: number) => {
@@ -34,6 +34,21 @@ export function NowPlaying() {
   const [refreshingHeartbeat, setRefreshingHeartbeat] = useState(false);
   const [heartbeatNotice, setHeartbeatNotice] = useState<{ message: string; error: boolean } | null>(null);
   const heartbeatNoticeTimer = useRef<number | null>(null);
+  const [heartbeatMenuOpen, setHeartbeatMenuOpen] = useState(false);
+  const heartbeatButtonRef = useRef<HTMLButtonElement>(null);
+  const heartbeatMenuCloseTimer = useRef<number | undefined>(undefined);
+  const cancelHeartbeatMenuClose = () => window.clearTimeout(heartbeatMenuCloseTimer.current);
+  const openHeartbeatMenu = () => {
+    cancelHeartbeatMenuClose();
+    setHeartbeatMenuOpen(true);
+  };
+  const scheduleHeartbeatMenuClose = () => {
+    cancelHeartbeatMenuClose();
+    heartbeatMenuCloseTimer.current = window.setTimeout(() => setHeartbeatMenuOpen(false), 200);
+  };
+  useEffect(() => () => {
+    window.clearTimeout(heartbeatMenuCloseTimer.current);
+  }, []);
   const elapsed = track.seconds * progress;
   const showHeartbeatNotice = (message: string, error = false) => {
     if (heartbeatNoticeTimer.current !== null) window.clearTimeout(heartbeatNoticeTimer.current);
@@ -173,31 +188,44 @@ export function NowPlaying() {
           />
           <output>{Math.round(volume * 100)}</output>
         </label>
-        <div className={`heartbeat-control ${heartbeatMode ? "is-active" : ""}`}>
+        <div className="heartbeat-menu">
           <button
-            aria-label={heartbeatMode ? "换一批心动歌曲" : "开启心动模式"}
             aria-busy={refreshingHeartbeat}
+            aria-expanded={heartbeatMenuOpen}
+            aria-haspopup="menu"
+            aria-label={heartbeatMode ? "换一批心动歌曲" : "开启心动模式"}
             aria-pressed={heartbeatMode}
             className={`tool-button tool-button--label heartbeat-button ${heartbeatMode ? "is-active" : ""} ${refreshingHeartbeat ? "is-loading" : ""}`}
             disabled={refreshingHeartbeat}
             onClick={() => void refreshHeartbeat()}
-            title={heartbeatMode ? "保留当前歌曲并刷新后续推荐" : "以当前歌曲为种子生成心动队列"}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown" && !refreshingHeartbeat) {
+                event.preventDefault();
+                openHeartbeatMenu();
+              }
+            }}
+            onPointerEnter={() => { if (!refreshingHeartbeat) openHeartbeatMenu(); }}
+            onPointerLeave={scheduleHeartbeatMenuClose}
+            ref={heartbeatButtonRef}
+            title={heartbeatMode ? "保留当前歌曲并刷新后续推荐（悬停查看选项）" : "以当前歌曲为种子生成心动队列（悬停查看选项）"}
+            type="button"
           >
             <Icon name="sparkles" size={16} /><span>{refreshingHeartbeat ? "正在换一批…" : heartbeatMode ? "换一批" : "心动"}</span>
           </button>
-          <MenuButton
+          <MenuSurface
+            anchorRef={heartbeatButtonRef}
             ariaLabel="心动模式选项"
-            className="heartbeat-menu-button"
-            disabled={refreshingHeartbeat}
             items={heartbeatMode
               ? [
                   { id: "refresh", label: "换一批推荐", icon: "sparkles", onSelect: () => void refreshHeartbeat() },
                   { id: "disable", label: "关闭心动模式", icon: "x", separatorBefore: true, onSelect: () => void playerActions.setAutoplaySimilar(false) },
                 ]
               : [{ id: "enable", label: "开启心动模式", icon: "sparkles", onSelect: () => void refreshHeartbeat() }]}
-          >
-            <Icon name="chevron-right" size={12} />
-          </MenuButton>
+            onClose={() => setHeartbeatMenuOpen(false)}
+            onPointerEnter={cancelHeartbeatMenuClose}
+            onPointerLeave={scheduleHeartbeatMenuClose}
+            open={heartbeatMenuOpen}
+          />
         </div>
         <button
           aria-label="待播清单"

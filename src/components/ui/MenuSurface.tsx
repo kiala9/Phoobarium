@@ -21,6 +21,8 @@ export function MenuSurface({
   ariaLabel,
   items,
   onClose,
+  onPointerEnter,
+  onPointerLeave,
   open,
   point,
   width = 230,
@@ -29,6 +31,9 @@ export function MenuSurface({
   ariaLabel: string;
   items: MenuItem[];
   onClose: () => void;
+  /** Hover-trigger hosts forward pointer events so the menu stays open while hovered. */
+  onPointerEnter?: () => void;
+  onPointerLeave?: () => void;
   open: boolean;
   point?: MenuPoint | null;
   width?: number;
@@ -103,6 +108,8 @@ export function MenuSurface({
       className="menu-surface"
       data-testid="menu-surface"
       onKeyDown={onKeyDown}
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
       ref={menuRef}
       role="menu"
       style={{ left: position.left, top: position.top, width }}

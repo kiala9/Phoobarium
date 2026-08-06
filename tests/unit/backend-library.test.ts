@@ -94,7 +94,7 @@ describe("paged browser backend contract", () => {
     expect(detail.items.some((track) => track.artist === "40mP/GUMI")).toBe(true);
   });
 
-  it("checkpoints one playback context while progress follows the active track", async () => {
+  it("checkpoints a playback context while progress follows the active track", async () => {
     const [first, second] = (await backend.libraryListTracks({ offset: 3, limit: 2 })).items;
     const source = { type: "explicit", trackIds: [first.id, second.id] } as const;
     await backend.playbackClearResume();
@@ -130,5 +130,118 @@ describe("paged browser backend contract", () => {
     expect(await backend.playbackListResume(5)).toHaveLength(0);
     const topArtists = await backend.playbackListTopArtists(4);
     expect(topArtists.some((artist) => artist.listenedMs > 0)).toBe(true);
+  });
+
+  it("keeps the five most recent queue contexts and updates a reused source", async () => {
+    const items = (await backend.libraryListTracks({ offset: 10, limit: 12 })).items;
+    expect(items.length).toBeGreaterThanOrEqual(7);
+    await backend.playbackClearResume();
+    const sources = Array.from({ length: 6 }, (_, index) => ({
+      type: "explicit" as const,
+      trackIds: [items[index].id, items[index + 1].id],
+    }));
+    for (const source of sources) {
+      await backend.playerPlayContext({ source, startTrackId: source.trackIds[0] });
+    }
+    const recent = await backend.playbackListResume(10);
+    expect(recent).toHaveLength(5);
+    expect(recent.some((item) => item.contextId === JSON.stringify(sources[0]))).toBe(false);
+
+    await backend.playerPlayContext({ source: sources[3], startTrackId: sources[3].trackIds[1] });
+    const updated = await backend.playbackListResume(10);
+    expect(updated).toHaveLength(5);
+    expect(updated.filter((item) => item.contextId === JSON.stringify(sources[3]))).toHaveLength(1);
+    expect(updated[0]).toMatchObject({
+      contextId: JSON.stringify(sources[3]),
+      trackId: sources[3].trackIds[1],
+    });
+  });
+
+  it("freezes an autoplay-extended queue before switching playback contexts", async () => {
+    const [first, second, third, fourth] = (await backend.libraryListTracks({ offset: 20, limit: 4 })).items;
+    const outgoingSource = { type: "explicit", trackIds: [first.id, second.id] } as const;
+    const nextSource = { type: "explicit", trackIds: [third.id, fourth.id] } as const;
+    await backend.playbackClearResume();
+    await backend.playerPlayContext({ source: outgoingSource, startTrackId: first.id });
+    await backend.queueSetAutoplay(true);
+    const extended = await backend.queueMaybeExtend(first.id, true);
+    await backend.playbackRecordProgress({
+      trackId: first.id,
+      positionMs: 20_000,
+      durationMs: Math.max(first.durationMs, 80_000),
+      source: outgoingSource,
+    });
+
+    await backend.playerPlayContext({ source: nextSource, startTrackId: third.id });
+
+    const outgoing = (await backend.playbackListResume(5))
+      .find((item) => item.contextId === JSON.stringify(outgoingSource));
+    expect(outgoing?.trackCount).toBe(extended.total);
+    expect(outgoing?.source).toMatchObject({ type: "explicit" });
+    expect(outgoing?.source?.type === "explicit" ? outgoing.source.trackIds : []).toHaveLength(extended.total);
+  });
+
+  it("follows queue drift only up to the live track inside one context", async () => {
+    const [first, second] = (await backend.libraryListTracks({ offset: 40, limit: 2 })).items;
+    const source = { type: "explicit", trackIds: [first.id, second.id] } as const;
+    await backend.playbackClearResume();
+    await backend.playerPlayContext({ source, startTrackId: first.id });
+    await backend.queueSetAutoplay(true);
+    const extended = await backend.queueMaybeExtend(second.id, true);
+    expect(extended.total).toBeGreaterThan(2);
+
+    // Live track inside the shared prefix: the row still follows it.
+    await backend.playbackRecordProgress({
+      trackId: second.id,
+      positionMs: 20_000,
+      durationMs: Math.max(second.durationMs, 80_000),
+      source,
+    });
+    let row = (await backend.playbackListResume(5))
+      .find((item) => item.contextId === JSON.stringify(source));
+    expect(row?.trackId).toBe(second.id);
+
+    // Live track inside the replaced heartbeat tail: the stored snapshot no
+    // longer explains the session, so the row keeps its own anchor.
+    const tailTrack = (await backend.queueGetPage({ offset: 2, limit: 1 })).items[0];
+    await backend.playbackRecordProgress({
+      trackId: tailTrack.track.id,
+      positionMs: 20_000,
+      durationMs: Math.max(tailTrack.track.durationMs, 80_000),
+      source,
+    });
+    row = (await backend.playbackListResume(5))
+      .find((item) => item.contextId === JSON.stringify(source));
+    expect(row?.trackId).toBe(first.id);
+  });
+
+  it("heals a stale active-context marker from the progress source", async () => {
+    const [first, second, third, fourth] = (await backend.libraryListTracks({ offset: 50, limit: 4 })).items;
+    const outgoing = { type: "explicit", trackIds: [first.id, second.id] } as const;
+    const live = { type: "explicit", trackIds: [third.id, fourth.id] } as const;
+    await backend.playbackClearResume();
+    await backend.playerPlayContext({ source: outgoing, startTrackId: first.id });
+    // Clearing keeps the old marker while playback (adopted elsewhere) has
+    // already moved on; the next sourced progress write must converge it.
+    await backend.playbackClearResume();
+    await backend.playbackRecordProgress({
+      trackId: third.id,
+      positionMs: 20_000,
+      durationMs: Math.max(third.durationMs, 80_000),
+      source: live,
+    });
+    expect(await backend.playbackGetLastSession()).toMatchObject({
+      contextId: JSON.stringify(live),
+    });
+  });
+
+  it("saves the current queue as a playlist without removing duplicates", async () => {
+    const [first, second] = (await backend.libraryListTracks({ offset: 30, limit: 2 })).items;
+    const source = { type: "explicit" as const, trackIds: [first.id, second.id, first.id] };
+    await backend.playerPlayContext({ source, startTrackId: first.id });
+    const playlist = await backend.playlistCreateFromQueue({ name: "Saved duplicate queue" });
+    const detail = await backend.playlistGetItems({ playlistId: playlist.id, offset: 0, limit: 10 });
+    expect(detail.items.map((item) => item.track.id)).toEqual(source.trackIds);
+    await backend.playlistDelete(playlist.id);
   });
 });

@@ -2,6 +2,7 @@ use crate::{
     artwork, db,
     error::{ApiError, ApiResult},
     foobar::{self, BridgeInstallResult, NativeUiResult},
+    lyrics,
     models::{
         AlbumPage, ArtistPage, AudioNativePreferencesResult, AudioSettings, AudioSpectrum,
         BackendInstallResult, BackendRepairResult, BackendStatus, BootstrapPayload, BridgeStatus,
@@ -710,6 +711,11 @@ pub fn playback_clear_resume(state: State<'_, AppState>) -> ApiResult<()> {
 }
 
 #[tauri::command(rename_all = "camelCase")]
+pub fn playback_remove_resume(context_id: String, state: State<'_, AppState>) -> ApiResult<bool> {
+    db::remove_playback_resume(&state.database.lock(), &context_id)
+}
+
+#[tauri::command(rename_all = "camelCase")]
 pub fn playback_list_top_artists(
     limit: Option<u32>,
     state: State<'_, AppState>,
@@ -764,6 +770,29 @@ pub fn playlist_create(
     state: State<'_, AppState>,
 ) -> ApiResult<PlaylistSummary> {
     let playlist = db::create_playlist(&state.database.lock(), &name, description.as_deref())?;
+    emit_playlist_changes(&app, &state, &playlist)?;
+    Ok(playlist)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn playlist_create_from_queue(
+    name: String,
+    description: Option<String>,
+    resume_context_id: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> ApiResult<PlaylistSummary> {
+    let track_ids = if let Some(context_id) = resume_context_id.as_deref() {
+        db::playback_resume_track_ids(&state.database.lock(), context_id)?
+    } else {
+        db::queue_track_ids(&state.database.lock())?
+    };
+    let playlist = db::create_playlist_with_tracks(
+        &mut state.database.lock(),
+        &name,
+        description.as_deref(),
+        &track_ids,
+    )?;
     emit_playlist_changes(&app, &state, &playlist)?;
     Ok(playlist)
 }
@@ -1345,6 +1374,14 @@ fn heartbeat_queue_from_seed(seed_track_id: String, candidates: Vec<String>) -> 
     queue
 }
 
+fn should_seed_heartbeat_context(autoplay_similar: bool, resume_context_id: Option<&str>) -> bool {
+    // A saved resume context already is an executable queue snapshot. Replacing
+    // it with a fresh seed + 30 recommendations on every resume both loses its
+    // accumulated tail and makes its displayed count collapse. Heartbeat can
+    // extend that restored queue normally when it approaches the end.
+    autoplay_similar && resume_context_id.is_none()
+}
+
 #[tauri::command(rename_all = "camelCase")]
 pub async fn player_play_context(
     context: PlaybackContext,
@@ -1364,7 +1401,10 @@ pub async fn player_play_context(
             as usize,
         None => 0_usize,
     };
-    let (track_ids, start_index) = if state.settings.read().autoplay_similar {
+    let (track_ids, start_index) = if should_seed_heartbeat_context(
+        state.settings.read().autoplay_similar,
+        context.resume_context_id.as_deref(),
+    ) {
         let seed_track_id = source_track_ids[source_start_index].clone();
         let recent = {
             let mut recent = state.recent_tracks.lock();
@@ -1387,6 +1427,25 @@ pub async fn player_play_context(
             "UNSUPPORTED",
             "the connected Bridge cannot start a legacy queue at a non-zero index",
         ));
+    }
+    let outgoing_player = state.player.lock().clone();
+    if let Some(outgoing_track) = outgoing_player.track.as_ref() {
+        if let Err(error) = db::checkpoint_active_playback_resume_before_rebuild(
+            &state.database.lock(),
+            &outgoing_track.id,
+            outgoing_player.position_ms,
+            outgoing_player.duration_ms,
+            outgoing_player.source.clone(),
+        ) {
+            // The new playback request is still valid. Keep audio responsive,
+            // but preserve a diagnostic if the outgoing queue could not be
+            // frozen before the database queue is replaced.
+            tracing::warn!(
+                %error,
+                track_id = %outgoing_track.id,
+                "outgoing playback context checkpoint failed"
+            );
+        }
     }
     let source = context.source.clone();
     let mut page =
@@ -1443,6 +1502,7 @@ pub async fn player_play_context(
     drop(player);
     if let Err(error) = db::replace_playback_resume_context(
         &state.database.lock(),
+        context.resume_context_id.as_deref(),
         &track.id,
         0,
         track.duration_ms,
@@ -1629,10 +1689,37 @@ pub fn migration_cancel(
 
 #[tauri::command(rename_all = "camelCase")]
 pub fn get_lyrics(track_id: String, state: State<'_, AppState>) -> ApiResult<LyricsPayload> {
-    if db::get_track(&state.database.lock(), &track_id)?.is_none() {
-        return Err(ApiError::not_found(format!("unknown track: {track_id}")));
+    let (track, cached) = {
+        let database = state.database.lock();
+        let track = db::get_track(&database, &track_id)?
+            .ok_or_else(|| ApiError::not_found(format!("unknown track: {track_id}")))?;
+        let cached = db::lyrics(&database, &track_id)?;
+        (track, cached)
+    };
+    if cached
+        .text
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        return Ok(cached);
     }
-    db::lyrics(&state.database.lock(), &track_id)
+
+    let Some(sidecar) = lyrics::load_sidecar(&track.path) else {
+        return Ok(cached);
+    };
+    db::set_lyrics(
+        &state.database.lock(),
+        &track_id,
+        &sidecar.text,
+        &sidecar.source,
+        sidecar.synced,
+    )?;
+    Ok(LyricsPayload {
+        track_id,
+        text: Some(sidecar.text),
+        source: Some(sidecar.source),
+        synced: sidecar.synced,
+    })
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -2097,7 +2184,7 @@ mod command_tests {
         heartbeat_excluded_track_ids, heartbeat_queue_from_seed, heartbeat_seed_queue,
         is_queue_revision_conflict, normalize_player_snapshot, parse_player_snapshot,
         remap_queue_occurrence, replace_heartbeat_tail, retain_managed_queue_binding,
-        validate_queue_expectation,
+        should_seed_heartbeat_context, validate_queue_expectation,
     };
     use crate::error::ApiError;
     use crate::models::{PlayerState, Track};
@@ -2260,6 +2347,13 @@ mod command_tests {
             heartbeat_queue_from_seed("selected".to_owned(), recommendations),
             ["selected", "radio-a", "radio-b", "radio-c"]
         );
+    }
+
+    #[test]
+    fn saved_resume_context_preserves_its_existing_heartbeat_tail() {
+        assert!(should_seed_heartbeat_context(true, None));
+        assert!(!should_seed_heartbeat_context(true, Some("saved-context")));
+        assert!(!should_seed_heartbeat_context(false, None));
     }
 
     #[test]

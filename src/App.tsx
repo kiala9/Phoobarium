@@ -19,6 +19,7 @@ import { EMPTY_TRACK_ID, playerActions, playerStore, usePlayerStore } from "./st
 import { isTauriRuntime, libraryActions, toLibraryTrack } from "./store/libraryStore";
 import { backend } from "./services/backend";
 import { memoryGovernor } from "./services/memoryGovernor";
+import { startWindowResizeFlag } from "./services/windowResizeFlag";
 import { AppContextMenu } from "./components/ui/ItemActions";
 import { DialogHost } from "./components/ui/DialogSurface";
 import { useScrollViewMemory } from "./hooks/useScrollViewMemory";
@@ -90,7 +91,11 @@ export default function App() {
 
   useEffect(() => {
     memoryGovernor.start();
-    return () => memoryGovernor.stop();
+    const stopWindowResizeFlag = startWindowResizeFlag();
+    return () => {
+      stopWindowResizeFlag();
+      memoryGovernor.stop();
+    };
   }, []);
 
   useEffect(() => {
@@ -198,6 +203,7 @@ export default function App() {
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
+      if (target instanceof Element && target.closest(".dialog-scrim, .menu-surface")) return;
       const drawer = document.querySelector(activeDrawerSelector);
       const toggle = document.querySelector(activeToggleSelector);
       if (drawer?.contains(target) || toggle?.contains(target)) return;
@@ -302,6 +308,7 @@ export default function App() {
         session.positionMs,
         session.durationMs,
         session.source,
+        session.contextId,
       );
       databaseFallbackActive = true;
     };
@@ -338,12 +345,19 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     let disposed = false;
     void backend.onQueueChanged((page) => {
-      playerStore.setState({
-        queueRevision: page.revision,
-        queueTotal: page.total,
-        currentIndex: page.currentIndex,
-        autoplaySimilar: page.autoplaySimilar,
-      });
+      // queue-changed carries the first page of the rebuilt queue. Apply those
+      // tracks so the renderer does not keep showing the outgoing context while
+      // only totals/revision update (resume switch used to look "done" early).
+      const ordered = [...page.items].sort((left, right) => left.position - right.position);
+      playerActions.replaceQueue(
+        ordered.map((item) => toLibraryTrack(item.track)),
+        {
+          queueRevision: page.revision,
+          queueTotal: page.total,
+          currentIndex: page.currentIndex,
+          autoplaySimilar: page.autoplaySimilar,
+        },
+      );
       window.dispatchEvent(new Event("phoobarium:queue-changed"));
     }).then((stop) => {
       if (disposed) {

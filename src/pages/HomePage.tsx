@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { useMotionIn } from "../hooks/useMotionIn";
 import { EMPTY_TRACK_ID, playerActions, usePlayerStore } from "../store/playerStore";
-import { toLibraryTrack, useLibraryStore } from "../store/libraryStore";
+import { libraryActions, toLibraryTrack, useLibraryStore } from "../store/libraryStore";
 import { toLibraryArtist, usePagedAlbums, usePagedArtists } from "../hooks/usePagedLibrary";
+import { useResumeList, type ResumeRow } from "../hooks/useResumeList";
+import { sameExecutableQueue } from "../lib/resumeListModel";
 import { CoverArt } from "../components/ui/CoverArt";
 import { Icon } from "../components/ui/Icon";
 import { AlbumCard, ArtistCard, PlaylistArtwork, SectionHeader } from "../components/ui/MediaCards";
 import { setTrackFavorite, TrackMoreButton } from "../components/ui/ItemActions";
 import { RealtimeSpectrum } from "../components/ui/RealtimeSpectrum";
-import { backend, type PlaybackResumeItem } from "../services/backend";
-import type { Artist, Track } from "../data/library";
+import { promptDialog } from "../components/ui/DialogSurface";
+import { MenuSurface } from "../components/ui/MenuSurface";
+import { backend } from "../services/backend";
+import type { Artist } from "../data/library";
 
 const formatDuration = (seconds: number) => {
   const total = Math.max(0, Math.floor(seconds));
@@ -26,103 +30,119 @@ export function HomePage() {
   const source = usePlayerStore((state) => state.source);
   const queue = usePlayerStore((state) => state.queue);
   const queueTotal = usePlayerStore((state) => state.queueTotal);
+  const activeResumeContextId = usePlayerStore((state) => state.resumeContextId);
+  const resumeConfirmationRevision = usePlayerStore((state) => state.resumeConfirmationRevision);
   const albums = usePagedAlbums({ sort: "recent:desc" }, 6);
   const artists = usePagedArtists({ sort: "name:asc" }, 4);
   const recentAlbums = albums.items.slice(0, 6);
   const pageRef = useRef<HTMLDivElement>(null);
-  const [resumeRows, setResumeRows] = useState<Array<PlaybackResumeItem & { viewTrack: Track }>>([]);
-  const [topArtists, setTopArtists] = useState<Artist[]>([]);
-  const [historyError, setHistoryError] = useState(false);
+  const [resumeMenu, setResumeMenu] = useState<{ item: ResumeRow; x: number; y: number } | null>(null);
   useMotionIn(pageRef, "home-editorial");
+
+  const {
+    rows: resumeRows,
+    pending: pendingResume,
+    historyError,
+    topArtistsRaw,
+    switchIntent,
+    switchSucceeded,
+    switchFailed,
+    clearAll,
+    removeOne,
+  } = useResumeList();
+
+  const topArtists: Artist[] = topArtistsRaw.map((artist) => toLibraryArtist({
+    id: artist.artistId,
+    name: artist.name,
+    trackCount: artist.trackCount,
+    albumCount: artist.albumCount,
+    durationMs: artist.listenedMs,
+    artworkUrl: null,
+    artworkTrackId: artist.artworkTrackId,
+  }));
 
   const currentSeconds = currentTrack.seconds * progress;
   const hasCurrentTrack = currentTrack.id !== EMPTY_TRACK_ID;
-  const loadHistory = useCallback(() => {
-    let active = true;
-    void Promise.all([
-      backend.playbackListResume(1),
-      backend.playbackListTopArtists(4),
-    ]).then(([resume, rankedArtists]) => {
-      if (!active) return;
-      setResumeRows(resume.map((item) => ({ ...item, viewTrack: toLibraryTrack(item.track) })));
-      setTopArtists(rankedArtists.map((artist) => toLibraryArtist({
-        id: artist.artistId,
-        name: artist.name,
-        trackCount: artist.trackCount,
-        albumCount: artist.albumCount,
-        durationMs: artist.listenedMs,
-        artworkUrl: null,
-        artworkTrackId: artist.artworkTrackId,
-      })));
-      setHistoryError(false);
-    }).catch((error) => {
-      console.error("Phoobarium home history load failed", error);
-      if (active) {
-        setResumeRows([]);
-        setTopArtists([]);
-        setHistoryError(true);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    const cancel = loadHistory();
-    const refresh = () => loadHistory();
-    window.addEventListener("phoobarium:playback-history-changed", refresh);
-    return () => {
-      cancel();
-      window.removeEventListener("phoobarium:playback-history-changed", refresh);
-    };
-  }, [loadHistory]);
 
   const clearResume = async () => {
-    await backend.playbackClearResume();
-    setResumeRows([]);
-    window.dispatchEvent(new Event("phoobarium:playback-history-changed"));
+    await clearAll();
   };
 
-  const playResume = (item: PlaybackResumeItem & { viewTrack: Track }) => {
-    const selected = item.viewTrack.id === currentTrack.id;
-    if (selected && playing) return;
-    playerActions.resumePlayback(
+  const playResume = async (item: ResumeRow) => {
+    const selected = item.contextId === activeResumeContextId;
+    if ((selected && playing) || pendingResume !== null) return;
+    // Two context ids can point at the same executable queue. Treat that as
+    // already-active so we do not run a fake switch animation.
+    const activeRow = resumeRows.find((row) => row.contextId === activeResumeContextId);
+    if (activeRow && sameExecutableQueue(activeRow, item) && playing) return;
+    switchIntent(item, resumeConfirmationRevision, activeResumeContextId);
+    const resumed = await playerActions.resumePlayback(
       item.viewTrack,
       item.positionMs,
       item.durationMs,
       item.source,
+      item.contextId,
     );
+    if (!resumed) {
+      switchFailed();
+      return;
+    }
+    try {
+      await switchSucceeded(item.contextId);
+    } catch (error) {
+      // Playback is already live. Keep the transition visible and retry via the
+      // hook's bounded timer rather than wiping membership with a partial list.
+      console.error("Phoobarium resume history synchronization failed", error);
+    }
   };
 
-  const resumeContext = (item: PlaybackResumeItem & { viewTrack: Track }) => {
+  const resumeContext = (item: ResumeRow) => {
     const track = item.viewTrack;
     const playbackSource = item.source;
-    const sourcePlaylist = playbackSource?.type === "playlist"
-      ? playlists.find((playlist) => playlist.id === playbackSource.playlistId)
+    const identitySource = item.contextSource ?? playbackSource;
+    const sourcePlaylist = identitySource?.type === "playlist"
+      ? playlists.find((playlist) => playlist.id === identitySource.playlistId)
       : undefined;
+    const previewTracks = item.previewTracks.map(toLibraryTrack);
     const queueIndex = queue.findIndex((candidate) => candidate.id === track.id);
-    const stackTracks = queueIndex >= 0 ? queue.slice(queueIndex, queueIndex + 3) : [track];
+    const stackTracks = previewTracks.length > 0
+      ? previewTracks
+      : queueIndex >= 0 ? queue.slice(queueIndex, queueIndex + 3) : [track];
     const distinctStackTracks = stackTracks.filter(
-      (candidate, index, candidates) => candidates.findIndex((item) => item.id === candidate.id) === index,
+      (candidate, index, candidates) => candidates.findIndex((entry) => entry.id === candidate.id) === index,
     );
-    const sourceCount = playbackSource?.type === "explicit"
+    const sourceCount = item.trackCount || (playbackSource?.type === "explicit"
       ? playbackSource.trackIds.length
-      : playbackSource?.type === "playlist"
-        ? sourcePlaylist?.count ?? queueTotal
-        : queueTotal;
-    const title = playbackSource?.type === "playlist"
+      : sourcePlaylist?.count ?? queueTotal);
+    const title = identitySource?.type === "playlist"
       ? sourcePlaylist?.name ?? "上次播放队列"
-      : playbackSource?.type === "album"
+      : identitySource?.type === "album"
         ? track.album
-        : playbackSource?.type === "search"
-          ? `搜索“${playbackSource.query}”`
+        : identitySource?.type === "search"
+          ? `搜索“${identitySource.query}”`
           : "上次播放队列";
     return {
       count: Math.max(1, sourceCount || distinctStackTracks.length),
       stackTracks: distinctStackTracks,
       title,
     };
+  };
+
+  const saveResumeAsPlaylist = async (item: ResumeRow) => {
+    const context = resumeContext(item);
+    const name = (await promptDialog(
+      "按当前播放顺序保存，重复曲目也会保留。",
+      context.title,
+      "保存播放队列为歌单",
+      "保存",
+    ))?.trim();
+    if (!name) return;
+    await backend.playlistCreateFromQueue({ name, resumeContextId: item.contextId });
+    await libraryActions.refreshPlaylists();
+  };
+
+  const removeResume = async (item: ResumeRow) => {
+    await removeOne(item.contextId);
   };
 
   const fallbackArtists = artists.items.slice(0, 4);
@@ -250,27 +270,59 @@ export function HomePage() {
             <div className="continue-listening__rows">
               {resumeRows.map((item) => {
                 const track = item.viewTrack;
-                const selected = track.id === currentTrack.id;
+                const selected = item.contextId === activeResumeContextId;
+                const loading = item.contextId === pendingResume?.targetId || Boolean(item.provisional);
+                const establishing = loading && (pendingResume?.provisional || item.provisional);
                 const context = resumeContext(item);
+                const loadingTitle = establishing ? "正在加入继续播放" : "正在切换播放队列";
                 return (
                   <button
+                    aria-busy={loading ? "true" : "false"}
                     aria-current={selected ? "true" : undefined}
-                    className={`continue-row ${selected ? "is-selected" : ""}`}
+                    className={`continue-row ${selected ? "is-selected" : ""} ${loading ? "is-loading" : ""}`}
+                    data-loading={loading ? "true" : "false"}
                     data-selected={selected ? "true" : "false"}
-                    key={track.id}
-                    onClick={() => playResume(item)}
+                    data-context-id={item.contextId}
+                    disabled={pendingResume !== null}
+                    key={item.contextId}
+                    onClick={() => void playResume(item)}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      setResumeMenu({ item, x: event.clientX, y: event.clientY });
+                    }}
                   >
-                    <span className="continue-row__play">{selected && playing ? <Icon name="pause" size={13} /> : <Icon name="play" size={13} />}</span>
+                    <span className="continue-row__play">
+                      {loading ? (
+                        <span aria-hidden="true" className="continue-row__loader">
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                      ) : selected && playing ? <Icon name="pause" size={13} /> : <Icon name="play" size={13} />}
+                    </span>
                     <span aria-hidden="true" className="continue-cover-stack">
                       {context.stackTracks.map((stackTrack) => (
                         <CoverArt albumId={stackTrack.albumId} artworkTrackIds={stackTrack.albumArtworkTrackIds} artworkUrl={stackTrack.artworkUrl} hue={stackTrack.hue} key={stackTrack.id} size="tiny" title={stackTrack.title} trackId={stackTrack.id} />
                       ))}
                     </span>
-                    <span className="continue-row__meta"><strong>{context.title}</strong><small>从「{track.title}」继续 · {context.count} 首</small></span>
-                    <span className="continue-row__duration">{track.duration}</span>
+                    <span className="continue-row__meta">
+                      <strong>{loading ? loadingTitle : context.title}</strong>
+                      <small>{loading ? `${context.title} · ${context.count} 首` : `从「${track.title}」继续 · ${context.count} 首`}</small>
+                    </span>
+                    <span aria-live="polite" className="continue-row__duration">{loading ? "载入中" : track.duration}</span>
                   </button>
                 );
               })}
+              <MenuSurface
+                ariaLabel="继续播放操作"
+                items={resumeMenu ? [
+                  { id: "save", label: "保存为歌单", icon: "playlist", onSelect: () => saveResumeAsPlaylist(resumeMenu.item) },
+                  { id: "remove", label: "从继续播放移除", icon: "x", danger: true, separatorBefore: true, onSelect: () => removeResume(resumeMenu.item) },
+                ] : []}
+                onClose={() => setResumeMenu(null)}
+                open={resumeMenu !== null}
+                point={resumeMenu ? { x: resumeMenu.x, y: resumeMenu.y } : null}
+              />
             </div>
           )}
         </div>
@@ -278,10 +330,10 @@ export function HomePage() {
           <SectionHeader action="查看全部" onAction={() => playerActions.navigate("playlists")} title="歌单速览" subtitle="你的本地歌单" />
           <div className="curated-shelf__grid">
             {playlists.slice(0, 4).map((playlist) => (
-              <button className={`curated-item ${source?.type === "playlist" && source.playlistId === playlist.id ? "is-selected" : ""}`} data-context-id={playlist.id} data-context-title={playlist.name} data-context-type="playlist" key={playlist.id} onClick={() => playerActions.playSource({ type: "playlist", playlistId: playlist.id })}>
+              <button className={`curated-item ${source?.type === "playlist" && source.playlistId === playlist.id ? "is-selected" : ""}`} data-context-id={playlist.id} data-context-title={playlist.name} data-context-type="playlist" key={playlist.id} onClick={() => playerActions.openPlaylist(playlist.id)}>
                 <PlaylistArtwork playlist={playlist} showPlayCount={false} size="small" />
                 <span className="curated-item__meta"><strong>{playlist.name}</strong><small>{playlist.count} 首曲目</small></span>
-                <Icon name="play" size={15} />
+                <Icon name="chevron-right" size={15} />
               </button>
             ))}
           </div>

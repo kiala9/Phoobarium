@@ -53,6 +53,9 @@ const makeSnapshot = (patch: Partial<PlayerState> = {}): PlayerState => ({
   activeArtist: null,
   commandError: null,
   pendingLocateTrackId: null,
+  pendingResumePositionMs: null,
+  resumeContextId: null,
+  resumeConfirmationRevision: 0,
   ...patch,
 });
 
@@ -66,12 +69,38 @@ const playbackSnapshot = (orderId: string): PlayerSnapshot => ({
   shuffle: orderId === "shuffle",
   repeatMode: "off",
   mock: false,
+  queueRevision: 2,
+  queueTotal: 1,
+  currentIndex: 0,
   activePlaybackOrder: { id: orderId, name: orderId },
   availablePlaybackOrders: [
     { id: "default", name: "Default" },
     { id: "shuffle", name: "Shuffle" },
     { id: "custom", name: "Custom" },
   ],
+});
+
+const mockQueuePage = (track: Track = sampleTrack) => ({
+  items: [{
+    position: 0,
+    track: {
+      id: track.id,
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      durationMs: Math.round(track.seconds * 1_000),
+      year: track.year,
+      genre: track.genre,
+      favorite: track.liked,
+      artworkUrl: track.artworkUrl ?? null,
+    },
+  }],
+  total: 1,
+  offset: 0,
+  limit: 200,
+  revision: 2,
+  currentIndex: 0,
+  autoplaySimilar: false,
 });
 
 describe("player store selectors", () => {
@@ -90,6 +119,27 @@ describe("player store selectors", () => {
   it("selects the playing flag", () => {
     expect(selectIsPlaying(makeSnapshot({ playing: true }))).toBe(true);
     expect(selectIsPlaying(makeSnapshot({ playing: false }))).toBe(false);
+  });
+
+  it("tracks a newly built queue by its serialized playback context", async () => {
+    const original = playerStore.getState();
+    const source = { type: "playlist", playlistId: "context-selection" } as const;
+    const playContext = vi.spyOn(backend, "playerPlayContext").mockResolvedValue(playbackSnapshot("default"));
+    try {
+      playerStore.setState(makeSnapshot({ resumeContextId: null }), true);
+      playerActions.playSource(source, sampleTrack);
+
+      expect(playerStore.getState().resumeContextId).toBe(JSON.stringify(source));
+      expect(playContext).toHaveBeenCalledWith({
+        source,
+        startTrackId: sampleTrack.id,
+        resumeContextId: JSON.stringify(source),
+      });
+      await Promise.resolve();
+    } finally {
+      playContext.mockRestore();
+      playerStore.setState(original, true);
+    }
   });
 
   it("distinguishes an omitted track correction from an explicit stopped snapshot", () => {
@@ -255,29 +305,47 @@ describe("player store selectors", () => {
     const source = { type: "playlist", playlistId: "saved-playlist" } as const;
     const playContext = vi.spyOn(backend, "playerPlayContext").mockResolvedValue(playbackSnapshot("default"));
     const command = vi.spyOn(backend, "playerCommand").mockResolvedValue(playbackSnapshot("default"));
+    const queuePage = vi.spyOn(backend, "queueGetPage").mockResolvedValue(mockQueuePage(sampleTrack));
     try {
       playerStore.setState(makeSnapshot({
         currentTrack: nextTrack,
-        queue: [sampleTrack, nextTrack],
-        queueTotal: 2,
-        currentIndex: 1,
+        queue: [nextTrack],
+        queueTotal: 1,
+        currentIndex: 0,
       }), true);
 
-      playerActions.resumePlayback(sampleTrack, 42_000, 180_000, source);
-      await vi.waitFor(() => expect(command).toHaveBeenCalled());
+      const contextId = JSON.stringify(source);
+      const resumed = await playerActions.resumePlayback(
+        sampleTrack,
+        42_000,
+        180_000,
+        source,
+        contextId,
+      );
 
-      expect(playContext).toHaveBeenCalledWith({ source, startTrackId: sampleTrack.id });
+      expect(resumed).toBe(true);
+      expect(playContext).toHaveBeenCalledWith({
+        source,
+        startTrackId: sampleTrack.id,
+        resumeContextId: contextId,
+      });
       expect(command).toHaveBeenCalledWith({ type: "seek", position: 42_000 });
-      expect(playerStore.getState().queue).toEqual([sampleTrack, nextTrack]);
+      expect(queuePage).toHaveBeenCalled();
+      // Resume confirmation waits until the rebuilt queue is hydrated locally.
+      expect(playerStore.getState().queue.map((track) => track.id)).toEqual([sampleTrack.id]);
       expect(playerStore.getState()).toMatchObject({
         currentTrack: sampleTrack,
-        source,
         playing: true,
         progress: 42_000 / 180_000,
+        resumeContextId: contextId,
+        resumeConfirmationRevision: 1,
+        queueTotal: 1,
+        queueRevision: 2,
       });
     } finally {
       playContext.mockRestore();
       command.mockRestore();
+      queuePage.mockRestore();
       playerStore.setState(original, true);
     }
   });
@@ -294,6 +362,7 @@ describe("player store selectors", () => {
       .mockRejectedValueOnce({ code: "invalid_request", message: "startTrackId is not in the playback source" })
       .mockResolvedValueOnce(playbackSnapshot("default"));
     const command = vi.spyOn(backend, "playerCommand").mockResolvedValue(playbackSnapshot("default"));
+    const queuePage = vi.spyOn(backend, "queueGetPage").mockResolvedValue(mockQueuePage(sampleTrack));
     try {
       playerStore.setState(makeSnapshot({
         queue: [sampleTrack, nextTrack],
@@ -303,20 +372,23 @@ describe("player store selectors", () => {
 
       playerActions.resumePlayback(sampleTrack, 42_000, 180_000, staleSource);
       await vi.waitFor(() => expect(command).toHaveBeenCalled());
+      await vi.waitFor(() => expect(queuePage).toHaveBeenCalled());
 
       expect(playContext).toHaveBeenNthCalledWith(1, {
         source: staleSource,
         startTrackId: sampleTrack.id,
+        resumeContextId: undefined,
       });
       expect(playContext).toHaveBeenNthCalledWith(2, {
         source: fallbackSource,
         startTrackId: sampleTrack.id,
+        resumeContextId: undefined,
       });
-      expect(playerStore.getState().source).toEqual(fallbackSource);
       expect(command).toHaveBeenCalledWith({ type: "seek", position: 42_000 });
     } finally {
       playContext.mockRestore();
       command.mockRestore();
+      queuePage.mockRestore();
       playerStore.setState(original, true);
     }
   });
@@ -326,26 +398,35 @@ describe("player store selectors", () => {
     const source = { type: "playlist", playlistId: "saved-playlist" } as const;
     const playContext = vi.spyOn(backend, "playerPlayContext").mockResolvedValue(playbackSnapshot("default"));
     const command = vi.spyOn(backend, "playerCommand").mockRejectedValue(new Error("now-playing is not seekable yet"));
+    const queuePage = vi.spyOn(backend, "queueGetPage").mockResolvedValue(mockQueuePage(sampleTrack));
     vi.useFakeTimers();
     try {
       playerStore.setState(makeSnapshot({ playing: false }), true);
 
-      playerActions.resumePlayback(sampleTrack, 42_000, 180_000, source);
+      const resume = playerActions.resumePlayback(sampleTrack, 42_000, 180_000, source);
       await vi.runAllTimersAsync();
+      await expect(resume).resolves.toBe(true);
 
-      expect(playContext).toHaveBeenCalledWith({ source, startTrackId: sampleTrack.id });
+      expect(playContext).toHaveBeenCalledWith({
+        source,
+        startTrackId: sampleTrack.id,
+        resumeContextId: undefined,
+      });
       expect(command).toHaveBeenCalledTimes(4);
+      expect(queuePage).toHaveBeenCalled();
       expect(playerStore.getState()).toMatchObject({
         currentTrack: sampleTrack,
         source,
         playing: true,
         pendingResumePositionMs: 42_000,
+        resumeConfirmationRevision: 1,
       });
     } finally {
       await vi.runAllTimersAsync();
       vi.useRealTimers();
       playContext.mockRestore();
       command.mockRestore();
+      queuePage.mockRestore();
       playerStore.setState(original, true);
     }
   });
@@ -358,24 +439,56 @@ describe("player store selectors", () => {
       .mockRejectedValueOnce(new Error("now-playing is not seekable yet"))
       .mockRejectedValueOnce(new Error("now-playing is not seekable yet"))
       .mockResolvedValueOnce(playbackSnapshot("default"));
+    const queuePage = vi.spyOn(backend, "queueGetPage").mockResolvedValue(mockQueuePage(sampleTrack));
     vi.useFakeTimers();
     try {
       playerStore.setState(makeSnapshot({ playing: false }), true);
 
-      playerActions.resumePlayback(sampleTrack, 42_000, 180_000, source);
+      const resume = playerActions.resumePlayback(sampleTrack, 42_000, 180_000, source);
+      await Promise.resolve();
+      expect(playerStore.getState().resumeConfirmationRevision).toBe(0);
       await vi.runAllTimersAsync();
+      await expect(resume).resolves.toBe(true);
 
       expect(command).toHaveBeenCalledTimes(3);
+      expect(queuePage).toHaveBeenCalled();
       expect(playerStore.getState()).toMatchObject({
         currentTrack: sampleTrack,
         playing: true,
         pendingResumePositionMs: null,
+        resumeConfirmationRevision: 1,
       });
     } finally {
       await vi.runAllTimersAsync();
       vi.useRealTimers();
       playContext.mockRestore();
       command.mockRestore();
+      queuePage.mockRestore();
+      playerStore.setState(original, true);
+    }
+  });
+
+  it("does not confirm resume until the local queue is hydrated", async () => {
+    const original = playerStore.getState();
+    const source = { type: "playlist", playlistId: "saved-playlist" } as const;
+    const playContext = vi.spyOn(backend, "playerPlayContext").mockResolvedValue(playbackSnapshot("default"));
+    const command = vi.spyOn(backend, "playerCommand").mockResolvedValue(playbackSnapshot("default"));
+    const queuePage = vi.spyOn(backend, "queueGetPage").mockRejectedValue(new Error("queue unavailable"));
+    try {
+      playerStore.setState(makeSnapshot({
+        currentTrack: { ...sampleTrack, id: "other" },
+        queue: [{ ...sampleTrack, id: "other" }],
+        queueTotal: 1,
+      }), true);
+
+      const resumed = await playerActions.resumePlayback(sampleTrack, 0, 180_000, source);
+      expect(resumed).toBe(false);
+      expect(playerStore.getState().resumeConfirmationRevision).toBe(0);
+      expect(playerStore.getState().queue.map((track) => track.id)).toEqual(["other"]);
+    } finally {
+      playContext.mockRestore();
+      command.mockRestore();
+      queuePage.mockRestore();
       playerStore.setState(original, true);
     }
   });

@@ -89,9 +89,12 @@ export function useScrollViewMemory<T>({
     const element = ref.current;
     if (!element) return;
     let saveFrame: number | undefined;
+    const lastLiveScrollTop = { current: element.scrollTop };
+    const lastSavedScrollTop = { current: element.scrollTop };
     const save = () => {
       const current = ref.current;
       if (!current) return;
+      lastSavedScrollTop.current = current.scrollTop;
       const containerRect = current.getBoundingClientRect();
       const active = document.activeElement instanceof HTMLElement
         ? document.activeElement.closest<HTMLElement>(selector)
@@ -117,6 +120,10 @@ export function useScrollViewMemory<T>({
       });
     };
     const saveAfterScroll = () => {
+      // Record the live offset synchronously: a cleanup that runs after React
+      // has already swapped in the next view would otherwise persist the
+      // browser-clamped (≈0) scrollTop under this view's key.
+      lastLiveScrollTop.current = element.scrollTop;
       if (restoringViewKey.current === viewKey) return;
       if (saveFrame !== undefined) return;
       saveFrame = window.requestAnimationFrame(() => {
@@ -128,7 +135,19 @@ export function useScrollViewMemory<T>({
     return () => {
       element.removeEventListener("scroll", saveAfterScroll);
       if (saveFrame !== undefined) window.cancelAnimationFrame(saveFrame);
-      save();
+      // Never read the DOM here: on a viewKey switch this cleanup runs after
+      // the next view is already committed, so DOM-derived fields belong to
+      // the wrong page. Only top up an unscrolled gap from the live ref.
+      if (lastLiveScrollTop.current !== lastSavedScrollTop.current) {
+        saveViewMemory({
+          viewKey,
+          anchorItemId: null,
+          anchorItemIndex: null,
+          anchorOffsetPx: 0,
+          scrollOffsetPx: lastLiveScrollTop.current,
+          focusedItemId: null,
+        });
+      }
       flushViewMemory();
     };
   }, [items, itemKey, ref, selector, viewKey]);

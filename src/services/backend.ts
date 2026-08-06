@@ -483,11 +483,19 @@ export type QueuePage = Page<QueueItem> & {
 export type PlaylistItem = QueueItem & { playlistItemId?: string | null };
 
 export type PlaybackResumeItem = PlaybackResumeRecord & {
+  contextId: string;
+  track: BackendTrack;
+  source: PlaybackSource | null;
+  contextSource: PlaybackSource | null;
+  previewTracks: BackendTrack[];
+  trackCount: number;
+};
+
+export type PlaybackLastSession = PlaybackResumeRecord & {
+  contextId: string | null;
   track: BackendTrack;
   source: PlaybackSource | null;
 };
-
-export type PlaybackLastSession = PlaybackResumeItem;
 
 export type PlaybackProgressRecord = {
   trackId: string;
@@ -1088,8 +1096,16 @@ let browserQueue = tracks.slice(0, 8).map(toBackendTrack);
 let browserQueueRevision = 1;
 let browserAutoplaySimilar = true;
 const browserTrackById = new Map(tracks.map((track) => [track.id, track]));
-const browserPlaybackResume = new Map<string, PlaybackResumeRecord & { source: PlaybackSource | null }>();
+type BrowserPlaybackResume = PlaybackResumeRecord & {
+  contextId: string;
+  source: PlaybackSource | null;
+  contextSource: PlaybackSource | null;
+};
+const browserPlaybackResume = new Map<string, BrowserPlaybackResume>();
 let browserPlaybackResumeSuppressed = false;
+let browserActivePlaybackContextId: string | null = null;
+const browserSuppressedPlaybackContexts = new Set<string>();
+let browserPlaybackResumeClock = 0;
 const browserListeningDaily = new Map<string, ListeningDailyRecord>();
 const browserPlaylistItems = new Map<string, BackendTrack[]>(
   playlists.map((playlist, index) => [playlist.id, tracks.slice(index * 8, index * 8 + Math.min(playlist.count, 40)).map(toBackendTrack)]),
@@ -1120,9 +1136,29 @@ const browserRecordPlaybackProgress = (record: PlaybackProgressRecord) => {
     updatedAt: playedAt,
     completed,
   };
+  const canonicalSource: PlaybackSource | null = browserQueue.length > 0
+    ? { type: "explicit", trackIds: browserQueue.map((item) => item.id) }
+    : record.source ?? browserPlaybackLastSession?.source ?? null;
+  // Mirror Tauri: when the record carries its identity source, resolve the
+  // owner of this executable queue and let the active-context marker converge
+  // (a stale marker would otherwise merge this session into a foreign row).
+  let sessionContextId = browserActivePlaybackContextId;
+  if (record.source) {
+    const canonicalIds = canonicalSource?.type === "explicit" ? canonicalSource.trackIds : null;
+    const existing = canonicalIds
+      ? [...browserPlaybackResume.values()].find((entry) =>
+          entry.source?.type === "explicit"
+          && entry.source.trackIds.length === canonicalIds.length
+          && entry.source.trackIds.every((id, index) => id === canonicalIds[index]))
+      : undefined;
+    const resolved = existing?.contextId ?? JSON.stringify(record.source);
+    browserActivePlaybackContextId = resolved;
+    sessionContextId = resolved;
+  }
   browserPlaybackLastSession = {
     ...resumeRecord,
-    source: record.source ?? browserPlaybackLastSession?.source ?? null,
+    contextId: sessionContextId,
+    source: canonicalSource,
     track: toBackendTrack(track),
   };
 
@@ -1145,8 +1181,10 @@ const browserRecordPlaybackProgress = (record: PlaybackProgressRecord) => {
 const browserTracksForSource = (source: PlaybackSource): BackendTrack[] => {
   if (source.type === "playlist") return [...(browserPlaylistItems.get(source.playlistId) ?? [])];
   if (source.type === "explicit") {
-    const ids = new Set(source.trackIds);
-    return tracks.filter((track) => ids.has(track.id)).map(toBackendTrack);
+    return source.trackIds.flatMap((id) => {
+      const track = browserTrackById.get(id);
+      return track ? [toBackendTrack(track)] : [];
+    });
   }
   let items = tracks;
   if (source.type === "album") {
@@ -1165,7 +1203,11 @@ const browserTracksForSource = (source: PlaybackSource): BackendTrack[] => {
   return items.map(toBackendTrack);
 };
 
-const browserReplacePlaybackResumeContext = (source: PlaybackSource, startTrackId?: string) => {
+const browserReplacePlaybackResumeContext = (
+  source: PlaybackSource,
+  startTrackId?: string,
+  requestedContextId?: string,
+) => {
   const sourceTracks = browserTracksForSource(source);
   if (sourceTracks.length === 0) throw new Error("the playback source is empty");
   const startTrack = startTrackId
@@ -1173,16 +1215,73 @@ const browserReplacePlaybackResumeContext = (source: PlaybackSource, startTrackI
     : sourceTracks[0];
   if (!startTrack) throw new Error("startTrackId is not in the playback source");
 
+  const executableSource = {
+    type: "explicit" as const,
+    trackIds: sourceTracks.map((item) => item.id),
+  };
+  // Prefer an explicit resume identity when provided; otherwise reuse any row
+  // that already owns this executable track sequence.
+  let contextId = requestedContextId ?? JSON.stringify(source);
+  if (!requestedContextId) {
+    const existing = [...browserPlaybackResume.values()].find((record) =>
+      record.source?.type === "explicit"
+      && record.source.trackIds.length > 1
+      && record.source.trackIds.length === executableSource.trackIds.length
+      && record.source.trackIds.every((id, index) => id === executableSource.trackIds[index]));
+    if (existing) contextId = existing.contextId;
+  }
+  const outgoingContextId = browserActivePlaybackContextId;
+  const outgoing = outgoingContextId ? browserPlaybackResume.get(outgoingContextId) : undefined;
+  if (
+    outgoingContextId &&
+    outgoing &&
+    !browserPlaybackResumeSuppressed &&
+    !browserSuppressedPlaybackContexts.has(outgoingContextId)
+  ) {
+    const lastSession = browserPlaybackLastSession?.contextId === outgoingContextId
+      ? browserPlaybackLastSession
+      : null;
+    browserPlaybackResume.set(outgoingContextId, {
+      ...outgoing,
+      trackId: lastSession?.trackId ?? outgoing.trackId,
+      positionMs: lastSession?.positionMs ?? outgoing.positionMs,
+      durationMs: lastSession?.durationMs ?? outgoing.durationMs,
+      updatedAt: new Date(Date.now() + (++browserPlaybackResumeClock)).toISOString(),
+      source: browserQueue.length > 0
+        ? { type: "explicit", trackIds: browserQueue.map((item) => item.id) }
+        : outgoing.source,
+    });
+  }
   browserPlaybackResumeSuppressed = false;
-  browserPlaybackResume.clear();
-  browserPlaybackResume.set(startTrack.id, {
+  browserSuppressedPlaybackContexts.clear();
+  browserActivePlaybackContextId = contextId;
+  browserPlaybackResume.set(contextId, {
+    contextId,
     trackId: startTrack.id,
     positionMs: 0,
     durationMs: startTrack.durationMs,
-    updatedAt: new Date().toISOString(),
+    updatedAt: new Date(Date.now() + (++browserPlaybackResumeClock)).toISOString(),
     completed: false,
-    source,
+    source: executableSource,
+    contextSource: source,
   });
+  // Collapse other identities that stored the same executable queue.
+  for (const record of [...browserPlaybackResume.values()]) {
+    if (record.contextId === contextId) continue;
+    if (
+      record.source?.type === "explicit"
+      && record.source.trackIds.length === executableSource.trackIds.length
+      && record.source.trackIds.every((id, index) => id === executableSource.trackIds[index])
+    ) {
+      browserPlaybackResume.delete(record.contextId);
+    }
+  }
+  // Keep a wider storage window than the display limit (5) so eligibility
+  // filtering can still fill five visible multi-track contexts.
+  [...browserPlaybackResume.values()]
+    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+    .slice(16)
+    .forEach((record) => browserPlaybackResume.delete(record.contextId));
   browserQueue = sourceTracks;
   browserQueueRevision += 1;
 };
@@ -1604,25 +1703,86 @@ export const backend = {
       { limit },
       () => {
         if (browserPlaybackResumeSuppressed) return [];
-        return [...browserPlaybackResume.values()]
-          .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+        const ranked = [...browserPlaybackResume.values()]
+          .filter((record) => !browserSuppressedPlaybackContexts.has(record.contextId))
+          .sort((left, right) => {
+            // Match Tauri: active context first, then newest updated_at.
+            if (browserActivePlaybackContextId) {
+              if (left.contextId === browserActivePlaybackContextId) return -1;
+              if (right.contextId === browserActivePlaybackContextId) return 1;
+            }
+            return right.updatedAt.localeCompare(left.updatedAt);
+          })
           .flatMap((record) => {
-            const sourceTracks = record.source ? browserTracksForSource(record.source) : [];
             const lastSession = browserPlaybackLastSession
-              && sourceTracks.some((track) => track.id === browserPlaybackLastSession?.trackId)
+              && browserPlaybackLastSession.contextId === record.contextId
               ? browserPlaybackLastSession
               : null;
-            const anchored = lastSession
-              ? { ...record, ...lastSession, source: record.source }
+            // Mirror Tauri: merge the live session only when both queues agree
+            // up to and including the live track, so a stale marker cannot
+            // merge a foreign session into this row.
+            const sessionBelongs = (() => {
+              if (!lastSession) return false;
+              const rowIds = record.source?.type === "explicit" ? record.source.trackIds : [];
+              const sessionIds = lastSession.source?.type === "explicit" ? lastSession.source.trackIds : [];
+              const position = sessionIds.findIndex((id) => id === lastSession.trackId);
+              if (position < 0 || rowIds.length <= position) return false;
+              return rowIds.slice(0, position + 1).every((id, index) => id === sessionIds[index]);
+            })();
+            const anchored = sessionBelongs && lastSession
+              ? { ...record, ...lastSession, contextId: record.contextId, contextSource: record.contextSource }
               : record;
+            const sourceTracks = anchored.source ? browserTracksForSource(anchored.source) : [];
             const contextual = record.source?.type !== "explicit"
               ? record.source != null
               : record.source.trackIds.length > 1;
             if (!contextual && !isResumeEligible(anchored)) return [];
             const track = browserTrackById.get(anchored.trackId);
-            return track ? [{ ...anchored, track: toBackendTrack(track) }] : [];
-          })
-          .slice(0, Math.max(0, limit));
+            const previewStart = Math.max(0, sourceTracks.findIndex((candidate) => candidate.id === anchored.trackId));
+            return track ? [{
+              ...anchored,
+              track: toBackendTrack(track),
+              previewTracks: sourceTracks.slice(previewStart, previewStart + 3),
+              trackCount: sourceTracks.length,
+              // Preserve the identity used for titles; browser stores it on the record.
+              contextSource: record.contextSource ?? (
+                (() => {
+                  try { return JSON.parse(record.contextId) as PlaybackSource; } catch { return null; }
+                })()
+              ),
+            }] : [];
+          });
+        // Collapse album/playlist rows that share the same executable snapshot as
+        // an Explicit twin (same expanded queue, two continue-playing lines).
+        const deduped: typeof ranked = [];
+        const seenQueues = new Map<string, number>();
+        for (const item of ranked) {
+          const key = item.source?.type === "explicit" && item.source.trackIds.length > 1
+            ? item.source.trackIds.join("\u001f")
+            : null;
+          if (!key) {
+            deduped.push(item);
+            continue;
+          }
+          const existingIndex = seenQueues.get(key);
+          if (existingIndex === undefined) {
+            seenQueues.set(key, deduped.length);
+            deduped.push(item);
+            continue;
+          }
+          const existing = deduped[existingIndex];
+          const rank = (entry: typeof item) => {
+            const active = entry.contextId === browserActivePlaybackContextId ? 1 : 0;
+            const named = entry.contextSource && entry.contextSource.type !== "explicit" ? 1 : 0;
+            return active * 2 + named;
+          };
+          if (rank(item) > rank(existing)
+            || (rank(item) === rank(existing) && item.updatedAt > existing.updatedAt)) {
+            deduped[existingIndex] = item;
+          }
+        }
+        // Match Tauri: hard display cap of five contexts regardless of request limit.
+        return deduped.slice(0, Math.max(0, Math.min(limit, 5)));
       },
     ),
 
@@ -1638,10 +1798,18 @@ export const backend = {
       "playback_clear_resume",
       undefined,
       () => {
+        if (browserActivePlaybackContextId) browserSuppressedPlaybackContexts.add(browserActivePlaybackContextId);
         browserPlaybackResume.clear();
         browserPlaybackResumeSuppressed = true;
       },
     ),
+
+  playbackRemoveResume: (contextId: string) =>
+    callCompat<boolean>("playback_remove_resume", { contextId }, () => {
+      const removed = browserPlaybackResume.delete(contextId);
+      if (browserActivePlaybackContextId === contextId) browserSuppressedPlaybackContexts.add(contextId);
+      return removed;
+    }),
 
   playbackListTopArtists: (limit = 4) =>
     callCompat<TopArtistItem[]>(
@@ -1683,12 +1851,12 @@ export const backend = {
       },
     ),
 
-  playerPlayContext: (request: { source: PlaybackSource; startTrackId?: string }) =>
+  playerPlayContext: (request: { source: PlaybackSource; startTrackId?: string; resumeContextId?: string }) =>
     callCompat<PlayerSnapshot | void>(
       "player_play_context",
       { context: request },
       () => {
-        browserReplacePlaybackResumeContext(request.source, request.startTrackId);
+        browserReplacePlaybackResumeContext(request.source, request.startTrackId, request.resumeContextId);
       },
     ),
 
@@ -1758,6 +1926,28 @@ export const backend = {
       const playlist: PlaylistSummary = { id, name: request.name, description: request.description ?? null, trackCount: 0, durationMs: 0, artworkUrls: [], playCount: 0, updatedAt: new Date().toISOString() };
       browserPlaylists = [...browserPlaylists, playlist];
       browserPlaylistItems.set(id, []);
+      return playlist;
+    }),
+
+  playlistCreateFromQueue: (request: { name: string; description?: string; resumeContextId?: string }) =>
+    callCompat<PlaylistSummary>("playlist_create_from_queue", request, () => {
+      const sourceTracks = request.resumeContextId
+        ? browserTracksForSource(browserPlaybackResume.get(request.resumeContextId)?.source ?? { type: "explicit", trackIds: [] })
+        : [...browserQueue];
+      if (sourceTracks.length === 0) throw new Error("播放队列为空");
+      const id = `browser-playlist-${Date.now()}-${browserPlaylists.length}`;
+      const playlist: PlaylistSummary = {
+        id,
+        name: request.name,
+        description: request.description ?? null,
+        trackCount: sourceTracks.length,
+        durationMs: sourceTracks.reduce((sum, track) => sum + track.durationMs, 0),
+        artworkUrls: sourceTracks.flatMap((track) => track.artworkUrl ? [track.artworkUrl] : []).slice(0, 4),
+        playCount: 0,
+        updatedAt: new Date().toISOString(),
+      };
+      browserPlaylistItems.set(id, [...sourceTracks]);
+      browserPlaylists = [playlist, ...browserPlaylists];
       return playlist;
     }),
 

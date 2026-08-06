@@ -537,6 +537,7 @@ fn enumerate_media(root: &Path) -> ApiResult<Vec<MediaCandidate>> {
         ));
     }
     let mut paths = Vec::new();
+    let mut sidecars = HashMap::<String, Vec<(String, u64, String)>>::new();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = match entry {
             Ok(entry) => entry,
@@ -568,6 +569,31 @@ fn enumerate_media(root: &Path) -> ApiResult<Vec<MediaCandidate>> {
                     tracing::warn!(%error, path = %path.display(), "skipping unreadable media metadata");
                 }
             }
+        } else if extension
+            .as_deref()
+            .is_some_and(|extension| matches!(extension, "lrc" | "txt"))
+        {
+            let path = entry.into_path();
+            match std::fs::metadata(&path) {
+                Ok(metadata) => sidecars.entry(sidecar_identity(&path)).or_default().push((
+                    extension.unwrap_or_default(),
+                    metadata.len(),
+                    modified_stamp(&metadata),
+                )),
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "skipping unreadable lyrics sidecar metadata");
+                }
+            }
+        }
+    }
+    for candidate in &mut paths {
+        if let Some(stamps) = sidecars.get_mut(&sidecar_identity(&candidate.path)) {
+            stamps.sort();
+            for (extension, size, modified) in stamps.iter() {
+                candidate
+                    .modified_at
+                    .push_str(&format!("|{extension}:{size}:{modified}"));
+            }
         }
     }
     paths.sort_by(|left, right| {
@@ -577,6 +603,10 @@ fn enumerate_media(root: &Path) -> ApiResult<Vec<MediaCandidate>> {
             .cmp(&right.path.to_string_lossy().to_lowercase())
     });
     Ok(paths)
+}
+
+fn sidecar_identity(path: &Path) -> String {
+    normalized_path(&path.with_extension(""))
 }
 
 fn normalized_path(path: &Path) -> String {
@@ -626,7 +656,7 @@ fn modified_stamp(metadata: &Metadata) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::normalized_path_text;
+    use super::{enumerate_media, normalized_path_text};
 
     #[test]
     fn media_lookup_key_matches_windows_and_foobar_locations() {
@@ -661,5 +691,27 @@ mod tests {
             normalized_path_text(r"\\SERVER\Share\Album\Track.flac"),
             expected
         );
+    }
+
+    #[test]
+    fn lyrics_sidecar_changes_media_cache_fingerprint() {
+        let directory = std::env::temp_dir().join(format!(
+            "phoobarium-scan-sidecar-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let media = directory.join("Artist - title.flac");
+        std::fs::write(&media, b"audio").unwrap();
+        let before = enumerate_media(&directory).unwrap();
+
+        std::fs::write(media.with_extension("lrc"), b"[00:01.00]line").unwrap();
+        let after = enumerate_media(&directory).unwrap();
+
+        assert_eq!(before.len(), 1);
+        assert_eq!(after.len(), 1);
+        assert_ne!(before[0].modified_at, after[0].modified_at);
+        assert!(after[0].modified_at.contains("|lrc:"));
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
