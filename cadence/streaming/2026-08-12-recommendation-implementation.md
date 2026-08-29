@@ -2,7 +2,7 @@
 topic: “懂你”推荐实施规划（切片 / 双层心动 / RAG / 账本 schema）
 started: 2026-08-12T13:47:00+08:00
 status: active
-last_entry: ^entry-20260812-06
+last_entry: ^entry-20260829-07
 ---
 
 ^entry-20260812-01 [2026-08-12T13:47:00+08:00] 实施切片顺序定案：账本先行四切片
@@ -49,3 +49,12 @@ last_entry: ^entry-20260812-06
     - 前端 flush() 权威源: 最小化听歌场景丢数据；foobar 侧操作/多媒体键全进 unknown。
     - 视觉曝光探针（IntersectionObserver）: 滚动事件风暴 + 队列抽屉可见性本质不可测，制造虚假精度。
     - synchronous=FULL: 崩溃丢几秒行为事件可接受，不值得双倍 fsync。
+
+^entry-20260829-07 [2026-08-29T20:30:00+08:00] Default 层短改进定案：多样性配额 / 行为重排 / 持久降权去重 / 加权抽样 / 匹配健壮化 / 会话种子简版 + CASCADE 修复
+  context: Default Layer 仍是全表元数据加权 + random() 破平；同专辑必然 20 分满贯压过纯同流派 8 分；心动只看当前 1 首；listening_daily 对 tracks 的 ON DELETE CASCADE 会在托管重扫描删改名/移动曲目时静默清掉收听历史。用户已承接「先改 Default 兜底、不碰 Augmented / 账本切片 / 听觉声称」。
+  options: [保持现状等 Slice 2 融合, 硬排除近期 listening_daily, 确定性 top-k + 加分, Default 层短改进六项 + 去 FK 保历史]
+  chosen: ①多样性配额每批同艺人 ≤3、同专辑 ≤2（有替代时生效，配额抽空再放宽）。②行为重排：favorite +4；qualifying_plays 用 2·ln(1+plays) 防单曲循环霸榜；listening_daily.last_played_at 近 7 天线性降权，最大 −4。分数改 f64。③近期收听用降权不用硬排除；队列/会话 recent 仍先排除，排除后候选为空才放宽到全库（种子自身永不入选），小曲库不返回空。④softmax 温度 T=4 加权抽样代替确定性 top-k + SQL random()，「换一批」可注入随机源。⑤genre 按 `; , / //` 拆分做集合交集；年份 |Δ|≤2 → +2、≤5 → +1。⑥会话种子 = recent_tracks 末尾至多 3 首，当前曲权重 1.0、向前 0.5/0.25；queue_maybe_extend 与 player_play_context 共用。CASCADE：user_version 5 重建 listening_daily，去掉 tracks 外键（对齐 playback_last_session 先例）；孤儿行无害，查询都 join tracks。全部文案/注释只写元数据关系与播放计数，不写听感/已听过音乐。
+  rejected:
+    - 保持现状等 Slice 2: Default 仍是冷启动/降级层，满贯霸榜与历史被 CASCADE 清掉会在 Augmented 到来前一直损坏。
+    - 硬排除近期 listening_daily: 与「排除放不满放宽到全库」冲突，小曲库会空。
+    - 确定性 top-k 只加分: 「换一批」仍近似同一批。
