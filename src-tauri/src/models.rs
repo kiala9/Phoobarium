@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,7 +23,7 @@ pub struct Track {
     pub favorite: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackStatus {
     Stopped,
@@ -135,6 +136,53 @@ pub struct BackendStatus {
     pub retry_attempt: u8,
     pub last_error: Option<String>,
     pub since: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseHealthSnapshot {
+    pub state: String,
+    pub writable: bool,
+    pub quick_check: String,
+    pub checked_at: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendDiagnostics {
+    pub database: DatabaseHealthSnapshot,
+    pub backend: BackendStatus,
+    pub bridge: BridgeStatus,
+    pub capabilities: Vec<String>,
+    pub retry_count: u8,
+    pub last_canonical_sync: Option<String>,
+    pub scan_errors: Vec<String>,
+    pub data_dir: String,
+    pub log_dir: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheDiagnostics {
+    pub artwork_files: u64,
+    pub artwork_bytes: u64,
+    pub missing_markers: u64,
+    pub lyrics_tracks: u64,
+    pub total_tracks: u64,
+    pub lyrics_coverage: f64,
+    pub staging_files: u64,
+    pub staging_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheOperationResult {
+    pub removed_files: u64,
+    pub removed_bytes: u64,
+    pub snapshot: CacheDiagnostics,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -572,13 +620,20 @@ pub struct PlaybackOrder {
 #[serde(default)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioSettings {
+    pub schema_version: u32,
     pub revision: u64,
     pub capabilities: Vec<String>,
+    pub group_access: HashMap<String, AudioSettingsGroupAccess>,
     pub output: AudioOutputSettings,
     pub dsp: AudioDspSettings,
     pub replay_gain: AudioReplayGainSettings,
     pub playback: AudioPlaybackSettings,
-    pub native_only_options: Vec<String>,
+    pub buffering: AudioAdvancedGroup,
+    pub decoding: AudioDecodingSettings,
+    pub network: AudioNetworkSettings,
+    pub advanced: AudioAdvancedGroup,
+    pub components: Vec<AudioComponentInfo>,
+    pub native_preferences: Vec<AudioNativePreferencePage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -592,13 +647,163 @@ pub struct AudioNativePreferencesResult {
 impl Default for AudioSettings {
     fn default() -> Self {
         Self {
+            schema_version: 1,
             revision: 0,
             capabilities: Vec::new(),
+            group_access: HashMap::new(),
             output: AudioOutputSettings::default(),
             dsp: AudioDspSettings::default(),
             replay_gain: AudioReplayGainSettings::default(),
             playback: AudioPlaybackSettings::default(),
-            native_only_options: Vec::new(),
+            buffering: AudioAdvancedGroup::default(),
+            decoding: AudioDecodingSettings::default(),
+            network: AudioNetworkSettings::default(),
+            advanced: AudioAdvancedGroup::default(),
+            components: Vec::new(),
+            native_preferences: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSettingsGroupAccess {
+    pub read: bool,
+    pub write: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioAdvancedGroup {
+    pub entries: Vec<AudioAdvancedEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioNetworkSettings {
+    pub entries: Vec<AudioAdvancedEntry>,
+    pub proxy: AudioNetworkProxySettings,
+    pub radio_song_titles: AudioNetworkToggleSetting,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioNetworkProxySettings {
+    pub supported: bool,
+    pub mode: Option<String>,
+    pub manual_address_configured: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioNetworkToggleSetting {
+    pub supported: bool,
+    pub enabled: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDecodingSettings {
+    pub entries: Vec<AudioAdvancedEntry>,
+    pub decoders: Vec<AudioDecoderInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDecoderInfo {
+    pub guid: String,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: Option<u32>,
+    pub preferences_guid: Option<String>,
+    pub configurable: bool,
+    pub low_merit: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioNativePreferencePage {
+    pub guid: String,
+    pub parent_guid: Option<String>,
+    pub name: String,
+    pub path: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioAdvancedEntry {
+    pub guid: String,
+    pub parent_guid: Option<String>,
+    pub name: String,
+    pub path: Vec<String>,
+    pub group: String,
+    #[serde(rename = "type")]
+    pub value_type: String,
+    pub current_value: Value,
+    pub default_value: Value,
+    pub validated: bool,
+    pub writable: bool,
+    pub restart_required: String,
+    pub constraints: Option<Value>,
+}
+
+impl Default for AudioAdvancedEntry {
+    fn default() -> Self {
+        Self {
+            guid: String::new(),
+            parent_guid: None,
+            name: String::new(),
+            path: Vec::new(),
+            group: "advanced".into(),
+            value_type: "string".into(),
+            current_value: Value::Null,
+            default_value: Value::Null,
+            validated: false,
+            writable: false,
+            restart_required: "none".into(),
+            constraints: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioComponentInfo {
+    pub file: String,
+    pub name: String,
+    pub version: String,
+    pub load_status: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSettingsApplyResult {
+    pub settings: AudioSettings,
+    pub applied_groups: Vec<String>,
+    pub restart_required: String,
+}
+
+impl Default for AudioSettingsApplyResult {
+    fn default() -> Self {
+        Self {
+            settings: AudioSettings::default(),
+            applied_groups: Vec::new(),
+            restart_required: "none".into(),
         }
     }
 }
@@ -610,6 +815,9 @@ pub struct AudioOutputSettings {
     pub devices: Vec<AudioOutputDevice>,
     pub current: AudioOutputCurrent,
     pub supports: AudioOutputSupports,
+    pub advanced_entries: Vec<AudioAdvancedEntry>,
+    pub device_overrides: Value,
+    pub fading_timings: AudioFadingTimings,
 }
 
 impl Default for AudioOutputSettings {
@@ -618,8 +826,40 @@ impl Default for AudioOutputSettings {
             devices: Vec::new(),
             current: AudioOutputCurrent::default(),
             supports: AudioOutputSupports::default(),
+            advanced_entries: Vec::new(),
+            device_overrides: Value::Null,
+            fading_timings: AudioFadingTimings::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioFadingTimings {
+    pub supported: bool,
+    pub reason: Option<String>,
+    pub constraints: AudioFadingConstraints,
+    pub pause_stop: AudioFadePair,
+    pub seek: AudioFadePair,
+    pub manual_track_change: AudioFadePair,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioFadingConstraints {
+    pub min_ms: u32,
+    pub max_ms: u32,
+    pub step_ms: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioFadePair {
+    pub fade_in_ms: u32,
+    pub fade_out_ms: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -632,6 +872,8 @@ pub struct AudioOutputDevice {
     pub name: Option<String>,
     #[serde(default)]
     pub is_default: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -703,6 +945,10 @@ pub struct AudioDspEntry {
     /// existing opaque DSP preset through the Rust command boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equalizer_bands: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -721,6 +967,7 @@ pub struct AudioReplayGainSettings {
     pub processing_mode: String,
     pub preamp_without_rg_db: f64,
     pub preamp_with_rg_db: f64,
+    pub constraints: Option<Value>,
 }
 
 impl Default for AudioReplayGainSettings {
@@ -730,6 +977,7 @@ impl Default for AudioReplayGainSettings {
             processing_mode: "none".into(),
             preamp_without_rg_db: 0.0,
             preamp_with_rg_db: 0.0,
+            constraints: None,
         }
     }
 }
@@ -740,6 +988,7 @@ impl Default for AudioReplayGainSettings {
 pub struct AudioPlaybackSettings {
     pub orders: Vec<AudioPlaybackOrder>,
     pub active_order_id: Option<String>,
+    pub entries: Vec<AudioAdvancedEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

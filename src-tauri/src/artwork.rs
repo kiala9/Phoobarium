@@ -72,14 +72,10 @@ pub async fn get_or_create(
         if let Some(guard) = database.try_lock() {
             db::set_artwork_url_if_missing(&guard, track_id, &uri)?;
         } else {
-            // #region agent log
-            crate::debuglog::log(
-                "H-A",
-                "artwork.rs:get_or_create",
-                "artwork fast path skipped busy db (served without waiting)",
-                serde_json::json!({ "trackId": track_id }),
+            tracing::debug!(
+                track_id,
+                "artwork cache hit served without waiting for database bookkeeping"
             );
-            // #endregion
         }
         return Ok(Some(uri));
     }

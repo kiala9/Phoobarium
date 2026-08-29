@@ -1,10 +1,7 @@
 import { useEffect, useRef } from "react";
-import { backend } from "../../services/backend";
+import { beatPulse } from "../../services/beatPulse";
 
 const BAND_COUNT = 64;
-const FFT_SIZE = 1024;
-const ACTIVE_POLL_MS = 100;
-const IDLE_POLL_MS = 1_000;
 
 type RealtimeSpectrumProps = {
   active: boolean;
@@ -23,56 +20,11 @@ export function RealtimeSpectrum({ active }: RealtimeSpectrumProps) {
     if (!active) clearBands(targetBandsRef.current);
   }, [active]);
 
-  useEffect(() => {
-    let cancelled = false;
-    let timeoutId: number | undefined;
-    let consecutiveFailures = 0;
-
-    const poll = async () => {
-      if (cancelled) return;
-
-      const startedAt = performance.now();
-      const shouldPoll =
-        activeRef.current &&
-        document.visibilityState === "visible" &&
-        document.hasFocus();
-      if (shouldPoll) {
-        try {
-          const snapshot = await backend.audioGetSpectrum(BAND_COUNT, FFT_SIZE);
-          if (!cancelled) {
-            consecutiveFailures = 0;
-            const targets = targetBandsRef.current;
-            for (let index = 0; index < BAND_COUNT; index += 1) {
-              const value = snapshot.available ? snapshot.bands[index] ?? 0 : 0;
-              targets[index] = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
-            }
-          }
-        } catch {
-          if (!cancelled) {
-            consecutiveFailures += 1;
-            clearBands(targetBandsRef.current);
-          }
-        }
-      } else {
-        clearBands(targetBandsRef.current);
-      }
-
-      if (!cancelled) {
-        const elapsed = performance.now() - startedAt;
-        const activeDelay = consecutiveFailures > 0
-          ? Math.min(1_000, ACTIVE_POLL_MS * 2 ** Math.min(consecutiveFailures, 4))
-          : ACTIVE_POLL_MS;
-        const delay = shouldPoll ? Math.max(0, activeDelay - elapsed) : IDLE_POLL_MS;
-        timeoutId = window.setTimeout(poll, delay);
-      }
-    };
-
-    void poll();
-    return () => {
-      cancelled = true;
-      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-    };
-  }, []);
+  // Shared spectrum poller (also drives the hero marker's beat-synced sparks).
+  useEffect(() => beatPulse.subscribeBands((bands) => {
+    if (!activeRef.current) return;
+    targetBandsRef.current.set(bands);
+  }), []);
 
   useEffect(() => {
     const canvas = canvasRef.current;

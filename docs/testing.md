@@ -37,7 +37,16 @@ cargo test --manifest-path src-tauri/Cargo.toml --all-targets
   sticky reads, and the 8 MiB guard;
 - LRC metadata, offsets, multiple timestamps, fractional precision, stable
   ordering, and blank input;
-- pure player-store selectors and the album-track helper.
+- pure player-store selectors and the album-track helper;
+- audio-settings schema v2 normalization, strict per-group capability gates,
+  compact Advanced trees, decoder inventories, exact Preferences-page routing,
+  preset-only DSP loads, revision conflicts, canonical rollback/readback
+  envelopes, and restart requirements.
+
+Rust tests additionally cover startup `quick_check` degradation without
+overwriting the original database, daily/2 MiB log rotation and redaction,
+managed artwork-cache deletion boundaries, and strict 18-band FEQ parsing and
+de-duplication.
 
 Coverage is diagnostic rather than a merge percentage gate:
 
@@ -67,14 +76,55 @@ the rebuilt SDK component as a managed private backend, and leaves the source
 `E:\foobaka` unchanged:
 
 ```powershell
-pnpm build:bridge-sdk
 pnpm test:bridge-live
 ```
 
-The smoke requires a v2 HELLO/WELCOME exchange with the matching
+The command rebuilds both the SDK component and the release desktop host. The
+smoke requires a v2 HELLO/WELCOME exchange with the matching
 `backendInstanceId`, then requests and validates canonical player state. It also
 guards against starting more than one portable foobar process. Test processes
 are stopped and awaited before the disposable copy is removed.
+
+The Bridge's `run/bridge.log` is a transient per-session diagnostic rather than
+an archival log: it is reset when a Bridge runtime starts, capped at 256 KiB,
+and must not contain session paths, request IDs, per-frame payload markers, or
+media paths. Desktop startup also truncates oversized logs left by an older
+Bridge. Formal application logs remain in the daily-retained log folder.
+
+The live smoke also reads the schema-v2 settings snapshot from the disposable
+2.25.10 profile and requires real output-device, playback-order, decoder, and
+visible Preferences-page entries. At least one validated Advanced entry must be
+writable; this specifically guards the branded `foobar2000 v2.25.10` version
+string from accidentally failing the pinned-version gate. The disposable smoke
+also changes one Fading duration by 10 ms, applies it, checks canonical readback,
+then restores and compares the complete Output preimage before it can pass. It
+also switches the typed proxy mode between system and none, flips the radio-song-
+title toggle, verifies canonical readback, and restores the complete Networking
+preimage. Proxy addresses and credentials are never included in that payload. A
+disposable native Output-page probe established that the buffer slider spans
+50–30000 ms in 10 ms steps; the live roundtrip intentionally preserves an
+existing 2200 ms value to catch narrower Bridge validators. A
+release-candidate run must exercise each writable settings
+group through read, apply, canonical readback, and restore; test offline,
+unsupported-field and stale-revision paths; and keep the source `E:\foobaka`
+tree byte-for-byte and timestamp-for-timestamp unchanged.
+
+## Local NSIS smoke
+
+Build and install a disposable unsigned personal-Beta package, validate its
+metadata/uninstaller, then remove the disposable installation:
+
+```powershell
+pnpm package:nsis
+pnpm test:nsis-smoke
+```
+
+The smoke requires the explicit `-Confirmed` switch in the underlying script
+and accepts only a uniquely named directory below LocalAppData. It never uses
+the real Foobaka or managed-backend directory as an install target. The installer
+treats `Foobaka` and `Foobaka Next` as predecessor product names when choosing
+the default destination; the smoke restores the previous-location registry so a
+disposable install cannot leak into the next interactive run.
 
 ## Playwright against Vite
 
@@ -123,8 +173,10 @@ Visual tests use deterministic frontend-only states:
 - `?e2e=lyrics`
 - `?e2e=queue`
 - `?e2e=no-cover`
+- `?e2e=audio-settings`, followed by deterministic navigation to the audio
+  overview, DSP Manager, and Network tabs
 
-Together with the three desktop projects, these produce nine reviewed
+Together with the three desktop projects, these produce eighteen reviewed
 screenshots. Generate or intentionally update them only from a clean,
 fixed-toolchain Windows checkout:
 
@@ -232,6 +284,30 @@ result for every release-candidate run.
 6. Run for two hours with normal playback and periodic library navigation.
    Confirm no unbounded handle, thread, memory, log, or reconnect growth.
 
+## Personal Beta soak evidence
+
+Start the production build, let it reach a warm steady state, then run both
+samplers on the real approximately 5,875-track library:
+
+```powershell
+pnpm test:soak:active
+pnpm test:soak:overnight
+```
+
+`active` defaults to 120 minutes in the visible state; `overnight` defaults to
+480 minutes in the tray state. For an eight-hour visible playback run, call the
+script directly with `-Mode overnight -ExpectedState visible`. Each run writes
+timestamped CSV samples and a JSON summary below `.tmp/soak`. The sampler
+checks aggregate Phoobarium/WebView/backend working set, handles, threads,
+backend PID churn, and log size. Its `automatedPass` is necessary but not
+sufficient: the summary deliberately lists manual evidence that must be signed
+off for playback state, tray/media keys, rapid seek/switching, scan mutations,
+Windows sleep, crash recovery, and the untouched `E:\foobaka` source.
+
+Do not mark either gate passed from a shortened diagnostic run.
+`-DurationMinutes` exists only to verify the sampler itself; acceptance requires
+the full 120 and approximately 480 minutes.
+
 ## Performance acceptance
 
 Measure release builds on a named reference Windows machine after one warm-up
@@ -249,7 +325,8 @@ not claims about the current implementation.
 | Open/search a warm 5,000-track library view | p95 ≤ 200 ms |
 | Scroll a 5,000-track virtualized list | ≥ 55 FPS at 1440p and 4K |
 | Idle CPU, connected and not interacting | median < 1% of one logical core |
-| Desktop working set after 30 minutes | ≤ 250 MiB |
+| Production visible-state total working-set peak | ≤ 400 MiB |
+| Stable tray-state total working set | 100–200 MiB |
 | Two-hour working-set growth after warm state | ≤ 20% |
 | Backend crash recovery | retries at 1/2/5 s; no busy loop |
 

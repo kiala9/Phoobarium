@@ -1,0 +1,151 @@
+/* Tray player popup — mirrors the design tokens of src/App.css so the panel
+ * reads as the same product, in a window too small to load the full app. */
+:root {
+  color: #f7f5ff;
+  font-family: "SF Pro Display", "SF Pro Text", "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --line: rgba(255, 255, 255, 0.075);
+  --muted: rgba(229, 228, 241, 0.54);
+  --subtle: rgba(229, 228, 241, 0.34);
+  --accent: #9c86ff;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; }
+button { border: 0; cursor: pointer; color: inherit; font: inherit; background: transparent; }
+button:focus-visible { outline: 2px solid rgba(178, 158, 255, .85); outline-offset: 2px; }
+
+/* The window itself is transparent; the card floats inside with room for its
+ * shadow to bleed. */
+/* The card fills the whole window: the window's own DWM-rounded edge is the
+ * only frame, so there is no transparent band drawing a second outline. */
+.tray-root { width: 100%; height: 100%; }
+
+.tray-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  padding: 14px 12px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  /* Same recipe as .app-shell in src/App.css. */
+  background:
+    radial-gradient(circle at 70% 12%, rgba(82, 57, 168, .15), transparent 32%),
+    radial-gradient(circle at 25% 100%, rgba(21, 102, 142, .1), transparent 30%),
+    #090b13;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  user-select: none;
+}
+
+.tray-now-playing { display: flex; align-items: center; gap: 12px; min-width: 0; }
+
+.tray-art {
+  flex: none;
+  width: 52px;
+  height: 52px;
+  border-radius: 11px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+}
+.tray-art img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.tray-art-fallback {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  color: rgba(185, 168, 255, 0.75);
+  background: linear-gradient(145deg, rgba(124, 92, 255, .32), rgba(33, 37, 64, .9));
+}
+
+.tray-meta { min-width: 0; flex: 1; }
+.tray-title {
+  display: flex;
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.tray-title span { flex: none; padding-right: 28px; }
+.tray-title:not(.tray-title--marquee) span { overflow: hidden; text-overflow: ellipsis; }
+.tray-title--marquee span { animation: tray-marquee 9s linear infinite; }
+@keyframes tray-marquee {
+  0%, 12% { transform: translateX(0); }
+  88%, 100% { transform: translateX(-100%); }
+}
+.tray-artist {
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* prev/play/next are centered as a group so the play button sits on the
+ * card's optical axis; the heart pins to the right edge instead of pulling
+ * the group off-center. */
+.tray-transport {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  margin-top: 14px;
+}
+.tray-transport > button {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  color: rgba(247, 245, 255, 0.82);
+  transition: background .16s ease, color .16s ease, transform .12s ease;
+}
+.tray-transport > button:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+.tray-transport > button:active { transform: scale(0.92); }
+
+.tray-play {
+  width: 44px !important;
+  height: 44px !important;
+  color: #fff !important;
+  background: linear-gradient(150deg, var(--accent), #6f53e8) !important;
+  box-shadow: 0 6px 18px rgba(124, 92, 255, 0.4);
+}
+.tray-play:hover { filter: brightness(1.1); background: linear-gradient(150deg, var(--accent), #6f53e8) !important; }
+
+.tray-heart {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+}
+.tray-heart:disabled { opacity: 0.4; cursor: default; }
+.tray-heart--active, .tray-heart--active:hover { color: #ff5c7a; }
+.tray-heart--active svg { fill: currentColor; }
+.tray-transport > button.tray-heart:active { transform: translateY(-50%) scale(0.92); }
+
+.tray-divider { height: 1px; margin: 9px 6px; background: var(--line); }
+
+.tray-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  color: rgba(247, 245, 255, 0.8);
+  font-size: 12.5px;
+  text-align: left;
+  transition: background .14s ease, color .14s ease;
+}
+.tray-row:hover { background: rgba(255, 255, 255, 0.06); color: #fff; }
+.tray-row > svg { flex: none; color: var(--muted); }
+.tray-row:hover > svg { color: rgba(185, 168, 255, 0.9); }
+.tray-row__label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tray-row__value { flex: none; color: var(--subtle); font-size: 11.5px; }

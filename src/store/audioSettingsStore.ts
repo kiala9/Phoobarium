@@ -1,6 +1,8 @@
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import {
+  AUDIO_SETTINGS_WRITABLE_GROUPS,
+  audioCapabilityForSettingsGroup,
   backend,
   cloneAudioSettings,
   getBackendErrorCode,
@@ -11,18 +13,16 @@ import {
   resetBrowserAudioSettings,
   STATE_CONFLICT,
   type AudioSettingsApplyRequest,
+  type AudioSettingsApplyResult,
   type AudioSettingsCapability,
   type AudioSettingsDraft,
   type AudioSettingsEvent,
+  type AudioSettingsRestartRequirement,
   type AudioSettingsSnapshot,
+  type AudioSettingsWritableGroup,
 } from "../services/backend";
 
-export type AudioSettingsGroup =
-  | "output"
-  | "dsp"
-  | "replayGain"
-  | "playback"
-  | "nativeOnlyOptions";
+export type AudioSettingsGroup = AudioSettingsWritableGroup;
 
 type DeepDraftPatch<T> = T extends readonly unknown[]
   ? T
@@ -58,20 +58,24 @@ export type AudioSettingsState = {
   degraded: boolean;
   degradedState: AudioSettingsDegradedState | null;
   subscribed: boolean;
+  lastApplyResult: AudioSettingsApplyResult | null;
+  restartRequired: AudioSettingsRestartRequirement;
 };
 
-const SETTINGS_GROUPS: readonly AudioSettingsGroup[] = [
-  "output",
-  "dsp",
-  "replayGain",
-  "playback",
-  "nativeOnlyOptions",
-];
+const SETTINGS_GROUPS: readonly AudioSettingsGroup[] = AUDIO_SETTINGS_WRITABLE_GROUPS;
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
 const toDraft = (snapshot: AudioSettingsSnapshot): AudioSettingsDraft => {
-  const { revision: _revision, capabilities: _capabilities, ...draft } = cloneAudioSettings(snapshot);
+  const {
+    schemaVersion: _schemaVersion,
+    revision: _revision,
+    capabilities: _capabilities,
+    groupAccess: _groupAccess,
+    components: _components,
+    nativePreferences: _nativePreferences,
+    ...draft
+  } = cloneAudioSettings(snapshot);
   return draft as AudioSettingsDraft;
 };
 
@@ -114,13 +118,13 @@ const dirtyGroupsFor = (
 const capabilityNames = (snapshot: AudioSettingsSnapshot): string[] =>
   Array.isArray(snapshot.capabilities) ? snapshot.capabilities : [];
 
-/** Empty capability lists are accepted for legacy Bridges that predate audio capability reporting. */
+/** Capability checks are fail-closed: an empty list never grants write access. */
 export const hasAudioCapability = (
   snapshot: AudioSettingsSnapshot,
   capability: AudioSettingsCapability,
 ): boolean => {
   const capabilities = capabilityNames(snapshot);
-  if (capabilities.length === 0) return true;
+  if (capabilities.length === 0) return false;
   if (capabilities.includes(capability)) return true;
   if (capability === "audio.settings.read") {
     return capabilities.some(
@@ -138,6 +142,22 @@ export const canReadAudioSettings = (snapshot: AudioSettingsSnapshot): boolean =
 
 export const canWriteAudioSettings = (snapshot: AudioSettingsSnapshot): boolean =>
   hasAudioCapability(snapshot, "audio.settings.write");
+
+export const canReadAudioSettingsGroup = (
+  snapshot: AudioSettingsSnapshot,
+  group: AudioSettingsGroup | "components",
+): boolean =>
+  canReadAudioSettings(snapshot) &&
+  hasAudioCapability(snapshot, audioCapabilityForSettingsGroup(group)) &&
+  snapshot.groupAccess[group]?.read === true;
+
+export const canWriteAudioSettingsGroup = (
+  snapshot: AudioSettingsSnapshot,
+  group: AudioSettingsGroup,
+): boolean =>
+  canWriteAudioSettings(snapshot) &&
+  hasAudioCapability(snapshot, audioCapabilityForSettingsGroup(group)) &&
+  snapshot.groupAccess[group]?.write === true;
 
 const conflictDetails = (error: unknown): Record<string, unknown> => {
   if (!error || typeof error !== "object") return {};
@@ -196,6 +216,8 @@ export const audioSettingsStore = createStore<AudioSettingsState>(() => ({
   degraded: false,
   degradedState: null,
   subscribed: false,
+  lastApplyResult: null,
+  restartRequired: "none",
 }));
 
 let hydration: Promise<void> | null = null;
@@ -290,6 +312,8 @@ export const audioSettingsActions = {
             degradedState: readable
               ? null
               : { reason: "unsupported", message: "当前 Bridge 不支持读取音频设置。" },
+            lastApplyResult: null,
+            restartRequired: "none",
           });
           return;
         }
@@ -336,6 +360,8 @@ export const audioSettingsActions = {
       dirtyGroups: dirtyGroupsFor(state.snapshot, draft),
       conflict: null,
       error: null,
+      lastApplyResult: null,
+      restartRequired: "none",
     });
   },
 
@@ -348,6 +374,8 @@ export const audioSettingsActions = {
       dirtyGroups: dirtyGroupsFor(state.snapshot, draft),
       conflict: null,
       error: null,
+      lastApplyResult: null,
+      restartRequired: "none",
     });
   },
 
@@ -363,14 +391,27 @@ export const audioSettingsActions = {
       dirtyGroups: [],
       conflict: null,
       error: null,
+      lastApplyResult: null,
+      restartRequired: "none",
     });
   },
 
-  apply(): Promise<AudioSettingsSnapshot | null> {
+  apply(): Promise<AudioSettingsApplyResult | null> {
     const state = audioSettingsStore.getState();
-    if (state.dirtyGroups.length === 0) return Promise.resolve(state.snapshot);
+    if (state.dirtyGroups.length === 0) return Promise.resolve(state.lastApplyResult);
     if (!canWriteAudioSettings(state.snapshot)) {
       const error = new Error("当前 Bridge 不支持写入音频设置。");
+      setDegraded("unsupported", error);
+      return Promise.reject(error);
+    }
+    const blockedGroups = state.dirtyGroups.filter(
+      (group) => !canWriteAudioSettingsGroup(state.snapshot, group),
+    );
+    if (blockedGroups.length > 0) {
+      const reasons = blockedGroups.map(
+        (group) => state.snapshot.groupAccess[group]?.reason ?? group,
+      );
+      const error = new Error(`当前 Bridge 不允许写入：${reasons.join("；")}`);
       setDegraded("unsupported", error);
       return Promise.reject(error);
     }
@@ -387,8 +428,8 @@ export const audioSettingsActions = {
     };
     return backend
       .audioApplySettings(request)
-      .then((incoming) => {
-        const snapshot = cloneAudioSettings(incoming);
+      .then((result) => {
+        const snapshot = cloneAudioSettings(result.settings);
         audioSettingsStore.setState({
           snapshot,
           draft: toDraft(snapshot),
@@ -401,8 +442,10 @@ export const audioSettingsActions = {
           degradedState: canReadAudioSettings(snapshot)
             ? null
             : { reason: "unsupported", message: "当前 Bridge 不支持读取音频设置。" },
+          lastApplyResult: result,
+          restartRequired: result.restartRequired,
         });
-        return snapshot;
+        return result;
       })
       .catch(async (error: unknown) => {
         audioSettingsStore.setState({ applying: false });
@@ -430,7 +473,36 @@ export const audioSettingsActions = {
           return null;
         }
         const code = getBackendErrorCode(error)?.toUpperCase();
-        setDegraded(code === "UNSUPPORTED" || code === "NOT_FOUND" ? "unsupported" : "offline", error);
+        const message = getBackendErrorMessage(error);
+        try {
+          // The Bridge promises atomic rollback, but a failed setter/readback is
+          // still followed by a canonical reread. This prevents the UI from
+          // keeping a draft that no longer describes either the preimage or the
+          // actual foobar state when a component rejected or normalized a value.
+          const refreshed = await backend.audioGetSettings();
+          const snapshot = cloneAudioSettings(refreshed);
+          const details = conflictDetails(error);
+          const bridgeDegraded = details.degraded === true;
+          const readable = canReadAudioSettings(snapshot);
+          const degraded = bridgeDegraded || !readable;
+          const reason = code === "UNSUPPORTED" || code === "NOT_FOUND"
+            ? "unsupported"
+            : "offline";
+          audioSettingsStore.setState({
+            snapshot,
+            draft: toDraft(snapshot),
+            dirty: false,
+            dirtyGroups: [],
+            conflict: null,
+            error: message,
+            degraded,
+            degradedState: degraded ? { reason, message } : null,
+            lastApplyResult: null,
+            restartRequired: "none",
+          });
+        } catch {
+          setDegraded(code === "UNSUPPORTED" || code === "NOT_FOUND" ? "unsupported" : "offline", error);
+        }
         return null;
       });
   },
@@ -490,6 +562,8 @@ export const audioSettingsActions = {
       error: null,
       degraded: false,
       degradedState: null,
+      lastApplyResult: null,
+      restartRequired: "none",
     });
   },
 };
@@ -502,7 +576,9 @@ export const selectAudioSettingsIsDirty = (state: AudioSettingsState) => state.d
 export const selectAudioSettingsConflict = (state: AudioSettingsState) => state.conflict;
 export const selectAudioSettingsDegraded = (state: AudioSettingsState) => state.degraded;
 export const selectAudioSettingsCanApply = (state: AudioSettingsState) =>
-  !state.applying && state.dirtyGroups.length > 0 && canWriteAudioSettings(state.snapshot);
+  !state.applying &&
+  state.dirtyGroups.length > 0 &&
+  state.dirtyGroups.every((group) => canWriteAudioSettingsGroup(state.snapshot, group));
 
 export function useAudioSettingsStore<T>(selector: (state: AudioSettingsState) => T): T {
   return useStore(audioSettingsStore, selector);

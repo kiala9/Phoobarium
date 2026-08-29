@@ -1,24 +1,25 @@
 use crate::{
-    artwork, db,
+    artwork, cache_admin, db, equalizer_presets,
     error::{ApiError, ApiResult},
     foobar::{self, BridgeInstallResult, NativeUiResult},
     lyrics,
     models::{
-        AlbumPage, ArtistPage, AudioNativePreferencesResult, AudioSettings, AudioSpectrum,
-        BackendInstallResult, BackendRepairResult, BackendStatus, BootstrapPayload, BridgeStatus,
-        FoobarDiscovery, HomeSection, LibraryPage, LibraryRoot, LibraryScanResult, LibrarySummary,
-        LibraryTrackLocation, LyricsPayload, MigrationInspection, MigrationStatus, Palette,
-        PlaybackContext, PlaybackLastSession, PlaybackProgressRecord, PlaybackResumeItem,
-        PlaybackResumeRecord, PlaybackSource, PlaybackStatus, PlayerCommand, PlayerState,
-        PlaylistItemsPage, PlaylistSummary, QueuePage, QueuePayload, QueueSettings, TopArtistItem,
-        Track,
+        AlbumPage, ArtistPage, AudioNativePreferencesResult, AudioSettings,
+        AudioSettingsApplyResult, AudioSpectrum, BackendDiagnostics, BackendInstallResult,
+        BackendRepairResult, BackendStatus, BootstrapPayload, BridgeStatus, CacheDiagnostics,
+        CacheOperationResult, DatabaseHealthSnapshot, FoobarDiscovery, HomeSection, LibraryPage,
+        LibraryRoot, LibraryScanResult, LibrarySummary, LibraryTrackLocation, LyricsPayload,
+        MigrationInspection, MigrationStatus, Palette, PlaybackContext, PlaybackLastSession,
+        PlaybackProgressRecord, PlaybackResumeItem, PlaybackResumeRecord, PlaybackSource,
+        PlaybackStatus, PlayerCommand, PlayerState, PlaylistItemsPage, PlaylistSummary, QueuePage,
+        QueuePayload, QueueSettings, TopArtistItem, Track,
     },
-    scanner,
+    pipe, scanner,
     state::AppState,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 use tauri::{AppHandle, Emitter, State};
 
 const DEFAULT_PAGE_LIMIT: u32 = 50;
@@ -115,6 +116,155 @@ pub fn backend_get_status(state: State<'_, AppState>) -> BackendStatus {
     state.backend.status()
 }
 
+#[tauri::command]
+pub fn backend_get_diagnostics(state: State<'_, AppState>) -> ApiResult<BackendDiagnostics> {
+    let (database_state, quick_check) = match state.database_health() {
+        db::DatabaseHealth::Healthy => ("healthy", "ok".to_string()),
+        db::DatabaseHealth::IntegrityCheckFailed { reason } => {
+            ("integrity_check_failed", reason.clone())
+        }
+        db::DatabaseHealth::ReadOnly { reason } => ("read_only", reason.clone()),
+        db::DatabaseHealth::Unavailable { reason } => ("unavailable", reason.clone()),
+    };
+    let backend = state.backend.status();
+    let bridge = state.pipe.bridge.read().clone();
+    let mut capabilities = state.rpc.capabilities();
+    capabilities.sort();
+    capabilities.dedup();
+    let scan_errors = db::list_library_roots(&state.database.lock())?
+        .into_iter()
+        .filter_map(|root| {
+            root.last_error
+                .map(|error| format!("{}: {error}", root.display_name))
+        })
+        .collect();
+
+    Ok(BackendDiagnostics {
+        database: DatabaseHealthSnapshot {
+            state: database_state.into(),
+            writable: state.database_writable(),
+            quick_check,
+            checked_at: state.session.created_at.clone(),
+            path: state.paths.database_file.to_string_lossy().into_owned(),
+        },
+        retry_count: backend.retry_attempt,
+        backend,
+        bridge,
+        capabilities,
+        last_canonical_sync: pipe::last_canonical_sync(),
+        scan_errors,
+        data_dir: state.paths.data_dir.to_string_lossy().into_owned(),
+        log_dir: state.paths.log_dir.to_string_lossy().into_owned(),
+    })
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn diagnostics_open_directory(kind: String, state: State<'_, AppState>) -> ApiResult<()> {
+    let directory = match kind.as_str() {
+        "data" => &state.paths.data_dir,
+        "logs" => &state.paths.log_dir,
+        _ => {
+            return Err(ApiError::new(
+                "INVALID_ARGUMENT",
+                "diagnostic directory must be either data or logs",
+            ))
+        }
+    };
+    open_directory(directory)
+}
+
+#[tauri::command]
+pub fn cache_get_status(state: State<'_, AppState>) -> ApiResult<CacheDiagnostics> {
+    cache_admin::snapshot(&state.paths, &state.database.lock())
+}
+
+#[tauri::command]
+pub fn cache_clear_artwork(state: State<'_, AppState>) -> ApiResult<CacheOperationResult> {
+    require_writable_database(&state, "clear the managed artwork cache")?;
+    let result = cache_admin::clear_artwork(&state.paths, &state.database.lock())?;
+    crate::state::append_operational_log(&format!(
+        "artwork cache cleared: {} files, {} bytes",
+        result.removed_files, result.removed_bytes
+    ));
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn cache_retry_missing(state: State<'_, AppState>) -> ApiResult<CacheOperationResult> {
+    require_writable_database(&state, "retry missing artwork")?;
+    let result = cache_admin::retry_missing(&state.paths, &state.database.lock())?;
+    crate::state::append_operational_log(&format!(
+        "missing artwork retry requested: {} markers",
+        result.removed_files
+    ));
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn equalizer_list_presets(
+    state: State<'_, AppState>,
+) -> ApiResult<Vec<equalizer_presets::EqualizerPreset>> {
+    equalizer_presets::load_preset_library(&equalizer_preset_file(&state))
+        .map_err(equalizer_preset_error)
+}
+
+#[tauri::command]
+pub fn equalizer_import_foobaka_presets(
+    state: State<'_, AppState>,
+) -> ApiResult<equalizer_presets::EqualizerImportReport> {
+    let report = equalizer_presets::import_legacy_feq_directory(
+        Path::new(r"E:\foobaka\foobaka-Equalizer Presets"),
+        &equalizer_preset_file(&state),
+    )
+    .map_err(equalizer_preset_error)?;
+    crate::state::append_operational_log(&format!(
+        "legacy equalizer presets imported: {} new, {} unchanged",
+        report.imported_count, report.unchanged_count
+    ));
+    Ok(report)
+}
+
+fn equalizer_preset_file(state: &AppState) -> std::path::PathBuf {
+    state.paths.data_dir.join("equalizer-presets.json")
+}
+
+fn equalizer_preset_error(error: equalizer_presets::EqualizerPresetError) -> ApiError {
+    ApiError::new("EQUALIZER_PRESET_ERROR", error.to_string())
+}
+
+fn require_writable_database(state: &AppState, operation: &str) -> ApiResult<()> {
+    if state.database_writable() {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            "DATABASE_READ_ONLY",
+            format!("cannot {operation} while the database is in degraded read-only mode"),
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn open_directory(directory: &Path) -> ApiResult<()> {
+    std::process::Command::new("explorer.exe")
+        .arg(directory)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| {
+            ApiError::new(
+                "OPEN_DIRECTORY_FAILED",
+                format!("could not open the requested directory: {error}"),
+            )
+        })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_directory(_directory: &Path) -> ApiResult<()> {
+    Err(ApiError::new(
+        "NOT_SUPPORTED",
+        "opening diagnostic directories is currently supported on Windows only",
+    ))
+}
+
 #[tauri::command(rename_all = "camelCase")]
 pub async fn backend_install(
     confirmed: bool,
@@ -124,7 +274,9 @@ pub async fn backend_install(
     let result = state.backend.install(&app, confirmed).await?;
     if matches!(result.state, crate::models::BackendLifecycle::Stopped) {
         let _ = state.backend.start(&app, &state.session)?;
-        scanner::schedule_reconcile(state.scanner.clone());
+        if state.database_writable() {
+            scanner::schedule_reconcile(state.scanner.clone());
+        }
     }
     Ok(result)
 }
@@ -133,7 +285,9 @@ pub async fn backend_install(
 pub fn backend_restart(app: AppHandle, state: State<'_, AppState>) -> ApiResult<BackendStatus> {
     let _ = state.backend.stop();
     let status = state.backend.start(&app, &state.session)?;
-    scanner::schedule_reconcile(state.scanner.clone());
+    if state.database_writable() {
+        scanner::schedule_reconcile(state.scanner.clone());
+    }
     Ok(status)
 }
 
@@ -194,7 +348,7 @@ pub async fn audio_apply_settings(
     settings: Value,
     revision: Option<u64>,
     state: State<'_, AppState>,
-) -> ApiResult<AudioSettings> {
+) -> ApiResult<AudioSettingsApplyResult> {
     let expected_revision = revision
         .or_else(|| settings.get("revision").and_then(Value::as_u64))
         .ok_or_else(|| ApiError::new("INVALID_ARGUMENT", "audio settings revision is required"))?;
@@ -204,6 +358,50 @@ pub async fn audio_apply_settings(
             "audio settings patch must be an object",
         ));
     }
+    let requested_groups = settings
+        .as_object()
+        .map(|object| object.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    if requested_groups.is_empty() {
+        return Err(ApiError::new(
+            "INVALID_ARGUMENT",
+            "audio settings apply requires at least one complete settings group",
+        ));
+    }
+    let has_settings_write =
+        state.rpc.supports("audio.settings.write") || state.rpc.supports("audio.write");
+    if !has_settings_write {
+        return Err(ApiError::new(
+            "UNSUPPORTED",
+            "the connected Bridge did not advertise audio settings write capability",
+        ));
+    }
+    for group in &requested_groups {
+        let supported = match group.as_str() {
+            "output" => state.rpc.supports("audio.output"),
+            "dsp" => state.rpc.supports("audio.dsp"),
+            "replayGain" | "replay_gain" => {
+                state.rpc.supports("audio.replayGain") || state.rpc.supports("audio.replaygain")
+            }
+            "playback" => state.rpc.supports("audio.playback"),
+            "buffering" => state.rpc.supports("audio.buffering"),
+            "decoding" => state.rpc.supports("audio.decoding"),
+            "network" => state.rpc.supports("audio.network"),
+            "advanced" => state.rpc.supports("audio.advanced"),
+            _ => {
+                return Err(ApiError::new(
+                    "INVALID_ARGUMENT",
+                    format!("unknown or read-only audio settings group: {group}"),
+                ))
+            }
+        };
+        if !supported {
+            return Err(ApiError::new(
+                "UNSUPPORTED",
+                format!("the connected Bridge does not allow writes to {group}"),
+            ));
+        }
+    }
     let payload = state
         .rpc
         .call(
@@ -211,23 +409,37 @@ pub async fn audio_apply_settings(
             json!({ "revision": expected_revision, "settings": settings }),
         )
         .await?;
-    parse_remote::<AudioSettings>(&payload, "settings").ok_or_else(|| {
-        ApiError::new(
-            "PROTOCOL_ERROR",
-            "audio.applySettings returned an invalid settings snapshot",
-        )
-    })
+    if let Some(result) = parse_remote::<AudioSettingsApplyResult>(&payload, "result") {
+        return Ok(result);
+    }
+    // Compatibility with a pre-schema-v2 Bridge: preserve the canonical
+    // snapshot while making the missing apply metadata explicit.
+    if let Some(snapshot) = parse_remote::<AudioSettings>(&payload, "settings") {
+        return Ok(AudioSettingsApplyResult {
+            settings: snapshot,
+            applied_groups: requested_groups,
+            restart_required: "none".into(),
+        });
+    }
+    Err(ApiError::new(
+        "PROTOCOL_ERROR",
+        "audio.applySettings returned an invalid apply result",
+    ))
 }
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn audio_open_preferences(
     page: Option<String>,
+    page_guid: Option<String>,
     state: State<'_, AppState>,
 ) -> ApiResult<AudioNativePreferencesResult> {
     if state.rpc.is_connected() {
         match state
             .rpc
-            .call("audio.openPreferences", json!({ "page": page }))
+            .call(
+                "audio.openPreferences",
+                json!({ "page": page, "pageGuid": page_guid }),
+            )
             .await
         {
             Ok(_) => {
@@ -253,9 +465,10 @@ pub async fn audio_open_preferences(
 #[tauri::command(rename_all = "camelCase")]
 pub async fn audio_open_native_preferences(
     page: Option<String>,
+    page_guid: Option<String>,
     state: State<'_, AppState>,
 ) -> ApiResult<AudioNativePreferencesResult> {
-    audio_open_preferences(page, state).await
+    audio_open_preferences(page, page_guid, state).await
 }
 
 #[tauri::command]
@@ -264,7 +477,9 @@ pub fn backend_repair(
     state: State<'_, AppState>,
 ) -> ApiResult<BackendRepairResult> {
     let result = state.backend.repair(&app, &state.session)?;
-    scanner::schedule_reconcile(state.scanner.clone());
+    if state.database_writable() {
+        scanner::schedule_reconcile(state.scanner.clone());
+    }
     Ok(result)
 }
 
@@ -374,13 +589,13 @@ pub async fn player_command(
             normalized.as_str(),
             "volume" | "setvolume" | "seek" | "seekto" | "next" | "previous" | "prev"
         ) {
-            let _ = app.emit("player-state", snapshot.clone());
+            crate::tray::broadcast_player_state(&app, &snapshot);
         }
         return Ok(snapshot);
     }
 
     let snapshot = apply_local_player_command(&command, &normalized, &state)?;
-    let _ = app.emit("player-state", snapshot.clone());
+    crate::tray::broadcast_player_state(&app, &snapshot);
     Ok(snapshot)
 }
 
@@ -839,7 +1054,7 @@ pub fn playlist_delete(
         }
     };
     if let Some(snapshot) = player_snapshot {
-        let _ = app.emit("player-state", snapshot);
+        crate::tray::broadcast_player_state(&app, &snapshot);
     }
     let _ = app.emit("library-changed", db::summary(&state.database.lock())?);
     Ok(true)
@@ -883,6 +1098,26 @@ pub fn playlist_remove_items(
     state: State<'_, AppState>,
 ) -> ApiResult<PlaylistSummary> {
     let playlist = db::remove_playlist_items(&mut state.database.lock(), &playlist_id, &positions)?;
+    emit_playlist_changes(&app, &state, &playlist)?;
+    Ok(playlist)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn playlist_move_item(
+    playlist_id: String,
+    from_position: u64,
+    to_position: u64,
+    expected_track_id: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> ApiResult<PlaylistSummary> {
+    let playlist = db::move_playlist_item(
+        &mut state.database.lock(),
+        &playlist_id,
+        from_position,
+        to_position,
+        expected_track_id.as_deref(),
+    )?;
     emit_playlist_changes(&app, &state, &playlist)?;
     Ok(playlist)
 }
@@ -1131,7 +1366,7 @@ pub async fn queue_play_index(
     player.active = true;
     let snapshot = player.clone();
     drop(player);
-    let _ = app.emit("player-state", snapshot.clone());
+    crate::tray::broadcast_player_state(&app, &snapshot);
     Ok(snapshot)
 }
 
@@ -1512,7 +1747,7 @@ pub async fn player_play_context(
         // failure must not roll the live queue back after audio has started.
         tracing::warn!(%error, track_id = %track.id, "playback context checkpoint failed");
     }
-    let _ = app.emit("player-state", snapshot.clone());
+    crate::tray::broadcast_player_state(&app, &snapshot);
     Ok(snapshot)
 }
 
@@ -1567,7 +1802,7 @@ pub async fn player_set_playback_order(
     }
     retain_managed_queue_binding(&mut snapshot, &current);
     *state.player.lock() = snapshot.clone();
-    let _ = app.emit("player-state", snapshot.clone());
+    crate::tray::broadcast_player_state(&app, &snapshot);
     Ok(snapshot)
 }
 

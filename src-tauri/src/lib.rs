@@ -1,10 +1,9 @@
 mod artwork;
 mod backend;
+mod cache_admin;
 mod commands;
 mod db;
-// #region agent log
-mod debuglog;
-// #endregion
+mod equalizer_presets;
 mod error;
 mod foobar;
 mod lyrics;
@@ -17,17 +16,12 @@ mod scanner;
 mod session;
 mod settings;
 mod state;
+mod tray;
 mod window_chrome;
 
 use state::AppState;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::{
-    menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager,
-};
-
-const TRAY_ICON_ID: &str = "main-tray";
+use tauri::{Emitter, Manager};
 /// Tracks whether the main webview is on the sleeping-tab path (controller
 /// hidden + renderer suspended), so window events only toggle on transitions.
 static MAIN_WEBVIEW_SUSPENDED: AtomicBool = AtomicBool::new(false);
@@ -94,9 +88,32 @@ pub fn run() {
         ))
     };
     let builder = builder
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            // The tray popup computes its own geometry on every show; restoring
+            // a persisted size would fight the content-hugging height.
+            tauri_plugin_window_state::Builder::default()
+                .with_denylist(&[tray::TRAY_POPUP_LABEL])
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
-        .on_window_event(|window, event| match event {
+        .on_window_event(|window, event| {
+            // The tray popup is a transient panel: never parked, closed, or
+            // memory-managed like the main window — it simply hides.
+            if window.label() == tray::TRAY_POPUP_LABEL {
+                match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    tauri::WindowEvent::Focused(false) => {
+                        tray::note_popup_focus_lost();
+                        let _ = window.hide();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 if let Some(webview_window) =
@@ -132,6 +149,7 @@ pub fn run() {
                 }
             }
             _ => {}
+            }
         })
         .setup(|app| {
             let state = AppState::initialize(app.handle())?;
@@ -149,24 +167,23 @@ pub fn run() {
             if let Err(error) = state.backend.start(app.handle(), &state.session) {
                 tracing::info!(%error, "managed backend is not ready; setup UI will remain available");
             }
-            if let Err(error) = state.scanner.refresh_watchers() {
-                tracing::warn!(%error, "media folder monitoring could not be initialized");
-                // #region agent log
-                debuglog::log(
-                    "H-B",
-                    "lib.rs:setup",
-                    "refresh_watchers FAILED at startup",
-                    serde_json::json!({ "error": error.to_string() }),
+            if state.database_writable {
+                if let Err(error) = state.scanner.refresh_watchers() {
+                    tracing::warn!(%error, "media folder monitoring could not be initialized");
+                }
+                scanner::schedule_reconcile(state.scanner.clone());
+            } else {
+                tracing::warn!(
+                    database_health = ?state.database_health,
+                    "library watchers and scanning are disabled while the database is degraded"
                 );
-                // #endregion
             }
-            scanner::schedule_reconcile(state.scanner.clone());
             app.manage(state);
             let theme = app
                 .get_webview_window("main")
                 .and_then(|window| window.theme().ok())
                 .unwrap_or(tauri::Theme::Dark);
-            setup_tray(app, theme)?;
+            tray::setup(app, theme)?;
             apply_icon_theme(app.handle(), theme)?;
             if let Some(window) = app.get_webview_window("main") {
                 window_chrome::install(&window)?;
@@ -178,6 +195,13 @@ pub fn run() {
             commands::get_app_bootstrap,
             commands::get_bridge_status,
             commands::backend_get_status,
+            commands::backend_get_diagnostics,
+            commands::diagnostics_open_directory,
+            commands::cache_get_status,
+            commands::cache_clear_artwork,
+            commands::cache_retry_missing,
+            commands::equalizer_list_presets,
+            commands::equalizer_import_foobaka_presets,
             commands::backend_install,
             commands::backend_restart,
             commands::backend_open_settings,
@@ -218,6 +242,7 @@ pub fn run() {
             commands::playlist_add_tracks,
             commands::playlist_add_source,
             commands::playlist_remove_items,
+            commands::playlist_move_item,
             commands::list_queue,
             commands::queue_get_page,
             commands::queue_clear,
@@ -240,6 +265,8 @@ pub fn run() {
             commands::migration_get_status,
             commands::migration_cancel,
             memory_reclaim,
+            tray_popup_get_context,
+            tray_popup_action,
         ]);
 
     let app = builder
@@ -252,40 +279,6 @@ pub fn run() {
     });
 }
 
-fn setup_tray(app: &tauri::App, theme: tauri::Theme) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Show Phoobarium", true, None::<&str>)?;
-    let hide = MenuItem::with_id(app, "hide", "Hide Phoobarium", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &hide, &quit])?;
-    let builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
-        .icon(tray_icon_for_theme(theme))
-        .tooltip("Phoobarium")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => reveal_main_window(app),
-            "hide" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    park_main_window(&window);
-                }
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                reveal_main_window(tray.app_handle());
-            }
-        });
-    builder.build(app)?;
-    Ok(())
-}
-
 fn window_icon_for_theme(theme: tauri::Theme) -> tauri::image::Image<'static> {
     if matches!(theme, tauri::Theme::Light) {
         tauri::include_image!("./icons/window-icon-light-256.png")
@@ -294,20 +287,12 @@ fn window_icon_for_theme(theme: tauri::Theme) -> tauri::image::Image<'static> {
     }
 }
 
-fn tray_icon_for_theme(theme: tauri::Theme) -> tauri::image::Image<'static> {
-    if matches!(theme, tauri::Theme::Light) {
-        tauri::include_image!("./icons/tray-icon-light-28.png")
-    } else {
-        tauri::include_image!("./icons/tray-icon-28.png")
-    }
-}
-
 fn apply_icon_theme(app: &tauri::AppHandle, theme: tauri::Theme) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window("main") {
         window.set_icon(window_icon_for_theme(theme))?;
     }
-    if let Some(tray) = app.tray_by_id(TRAY_ICON_ID) {
-        tray.set_icon(Some(tray_icon_for_theme(theme)))?;
+    if let Some(tray) = app.tray_by_id(tray::TRAY_ICON_ID) {
+        tray.set_icon(Some(tray::icon_for_theme(theme)))?;
     }
     Ok(())
 }
@@ -363,7 +348,7 @@ fn set_main_webview_sleep(window: &tauri::WebviewWindow, sleep: bool) {
 #[cfg(not(windows))]
 fn set_main_webview_sleep(_window: &tauri::WebviewWindow, _sleep: bool) {}
 
-fn park_main_window(window: &tauri::WebviewWindow) {
+pub(crate) fn park_main_window(window: &tauri::WebviewWindow) {
     // Parking puts the renderer on the sleeping-tab path: the controller goes
     // invisible (Chromium starts its background-page purge), the memory
     // target drops to LOW, and the renderer is suspended outright.
@@ -372,7 +357,7 @@ fn park_main_window(window: &tauri::WebviewWindow) {
     let _ = window.hide();
 }
 
-fn reveal_main_window(app: &tauri::AppHandle) {
+pub(crate) fn reveal_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         MAIN_WEBVIEW_SUSPENDED.store(false, Ordering::SeqCst);
         set_main_webview_sleep(&window, false);
@@ -548,4 +533,41 @@ async fn memory_reclaim() {
         .map(|process| process.pid().as_u32())
         .collect();
     trim_webview_working_sets(&pids);
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TrayPopupContext {
+    main_visible: bool,
+}
+
+/// Tells the tray popup whether the main window is currently shown, so its
+/// show/hide row can render the right label.
+#[tauri::command]
+fn tray_popup_get_context(app: tauri::AppHandle) -> TrayPopupContext {
+    let main_visible = app
+        .get_webview_window("main")
+        .map(|window| window.is_visible().unwrap_or(false))
+        .unwrap_or(false);
+    TrayPopupContext { main_visible }
+}
+
+/// Window-level actions dispatched from the tray popup (src/tray/). The popup
+/// hides first so the click feels immediate, then the action runs natively —
+/// the main renderer may be suspended while parked.
+#[tauri::command]
+fn tray_popup_action(action: String, app: tauri::AppHandle) {
+    if let Some(popup) = app.get_webview_window(tray::TRAY_POPUP_LABEL) {
+        let _ = popup.hide();
+    }
+    match action.as_str() {
+        "show" => reveal_main_window(&app),
+        "hide" => {
+            if let Some(window) = app.get_webview_window("main") {
+                park_main_window(&window);
+            }
+        }
+        "quit" => app.exit(0),
+        other => tracing::warn!(%other, "unknown tray popup action"),
+    }
 }

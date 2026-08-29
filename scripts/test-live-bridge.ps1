@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 if (-not $TauriExe) {
-    $TauriExe = Join-Path $repositoryRoot "src-tauri\target\debug\foobaka-next.exe"
+    $TauriExe = Join-Path $repositoryRoot "src-tauri\target\release\foobaka-next.exe"
 }
 if (-not $BridgeDll) {
     $BridgeDll = Join-Path $repositoryRoot "src-tauri\resources\bridge\foo_phoobarium_bridge.dll"
@@ -31,6 +31,14 @@ foreach ($required in @(
     }
 }
 & $verifyBridge -Path $BridgeDll
+$tauriResourceBridge = Join-Path (Split-Path -Parent $TauriExe) "resources\bridge\foo_phoobarium_bridge.dll"
+if (Test-Path -LiteralPath $tauriResourceBridge) {
+    $requestedBridgeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $BridgeDll).Hash
+    $tauriResourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $tauriResourceBridge).Hash
+    if ($requestedBridgeHash -ne $tauriResourceHash) {
+        throw "The release host would install a stale Bridge resource ($tauriResourceHash instead of $requestedBridgeHash). Rebuild the desktop host after the SDK Bridge."
+    }
+}
 
 $resolvedCache = [System.IO.Path]::GetFullPath($cacheRoot).TrimEnd('\')
 $resolvedTarget = [System.IO.Path]::GetFullPath($testLocalAppData)
@@ -78,6 +86,7 @@ Copy-Item -LiteralPath $BridgeDll -Destination (Join-Path $componentRoot "foo_ph
 
 $previousLocalAppData = $env:LOCALAPPDATA
 $previousIsolatedTest = $env:PHOOBARIUM_TEST_ISOLATED
+$previousSettingsRoundtrip = $env:PHOOBARIUM_LIVE_SETTINGS_ROUNDTRIP
 $desktopProcess = $null
 $passed = $false
 $desktopStdout = Join-Path $testLocalAppData "Foobaka\logs\live-desktop.stdout.log"
@@ -147,12 +156,16 @@ function Read-SharedTextFile([string]$Path) {
 try {
     $env:LOCALAPPDATA = $testLocalAppData
     $env:PHOOBARIUM_TEST_ISOLATED = "1"
+    $env:PHOOBARIUM_LIVE_SETTINGS_ROUNDTRIP = "1"
     $desktopProcess = Start-Process -FilePath $TauriExe -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $desktopStdout -RedirectStandardError $desktopStderr
 
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $accepted = $false
     $playerState = $false
+    $audioSettings = $false
+    $fadingRoundtrip = $false
+    $networkRoundtrip = $false
     $bridgeLog = Join-Path $testLocalAppData "Foobaka\run\bridge.log"
     $operationalLog = Join-Path $testLocalAppData "Foobaka\logs\operational.log"
     do {
@@ -164,11 +177,28 @@ try {
         if (Test-Path -LiteralPath $operationalLog) {
             $content = Read-SharedTextFile $operationalLog
             if ($content.Contains("bridge response resolved:")) { $playerState = $true }
+            if ($content -match "canonical audio settings refreshed: schema=2, capabilities=\d+, output_devices=([1-9]\d*), playback_orders=([1-9]\d*), components=([1-9]\d*), advanced_entries=\d+, decoders=([1-9]\d*), preference_pages=([1-9]\d*), advanced_writable=true, fading_timings=true") {
+                $audioSettings = $true
+            }
+            if ($content.Contains("live Fading settings roundtrip restored")) { $fadingRoundtrip = $true }
+            if ($content.Contains("live Networking settings roundtrip restored")) { $networkRoundtrip = $true }
         }
-    } while ([DateTime]::UtcNow -lt $deadline -and (-not $accepted -or -not $playerState))
+    } while ([DateTime]::UtcNow -lt $deadline -and (-not $accepted -or -not $playerState -or -not $audioSettings -or -not $fadingRoundtrip -or -not $networkRoundtrip))
 
     if (-not $accepted) { throw "Timed out waiting for the SDK Bridge handshake." }
     if (-not $playerState) { throw "Bridge connected, but player.getState did not complete." }
+    if (-not $audioSettings) { throw "Bridge connected, but canonical schema-v2 settings did not include writable Advanced entries, tunable Fading timings, real output/playback data, decoders, and Preferences pages." }
+    if (-not $fadingRoundtrip) { throw "Bridge exposed Fading timings, but the disposable modify/readback/restore roundtrip did not complete." }
+    if (-not $networkRoundtrip) { throw "Bridge exposed typed Networking settings, but the disposable modify/readback/restore roundtrip did not complete." }
+    $bridgeContent = Read-SharedTextFile $bridgeLog
+    if ((Get-Item -LiteralPath $bridgeLog).Length -gt 256KB) {
+        throw "Bridge transient diagnostic exceeded 256 KiB."
+    }
+    foreach ($forbidden in @($testRoot, "session=", "request received:", "response sent:", "error sent:")) {
+        if ($bridgeContent.Contains($forbidden)) {
+            throw "Bridge diagnostic exposed a forbidden path or per-frame payload marker: $forbidden"
+        }
+    }
     $foobarInstances = @(
         Get-CimInstance Win32_Process -Filter "Name = 'foobar2000.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($testRoot, [System.StringComparison]::OrdinalIgnoreCase) }
@@ -177,13 +207,29 @@ try {
         throw "Expected one hidden portable foobar host, found $($foobarInstances.Count)."
     }
     $managedProcessId = [uint32]$foobarInstances[0].ProcessId
+    Write-Host "Live Bridge managed foobar PID: $managedProcessId"
     $stabilityDeadline = [DateTime]::UtcNow.AddSeconds(8)
     do {
         if ($desktopProcess.HasExited) {
             throw "Phoobarium desktop host exited during live acceptance (exit code $($desktopProcess.ExitCode)); inspect $desktopStderr."
         }
         if (-not (Get-Process -Id $managedProcessId -ErrorAction SilentlyContinue)) {
-            throw "Managed foobar exited or restarted during the hidden-window stability check while the desktop host remained alive."
+            # Leave enough time for BackendManager's one-second first recovery
+            # attempt to become observable. Immediate cleanup used to erase the
+            # only evidence that distinguished a clean exit from a PID handoff
+            # or an app-initiated restart.
+            Start-Sleep -Milliseconds 1500
+            $replacementInstances = @(
+                Get-CimInstance Win32_Process -Filter "Name = 'foobar2000.exe'" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($testRoot, [System.StringComparison]::OrdinalIgnoreCase) }
+            )
+            $replacementProcessIds = @($replacementInstances | ForEach-Object { $_.ProcessId })
+            $replacementSummary = if ($replacementProcessIds.Count -eq 0) {
+                "none"
+            } else {
+                $replacementProcessIds -join ","
+            }
+            throw "Managed foobar PID $managedProcessId exited or restarted during the hidden-window stability check while the desktop host remained alive; same-path PIDs after the recovery window: $replacementSummary."
         }
         $visibleBackendWindows = @(
             [PhoobariumLiveWindowProbe]::VisibleForProcess($managedProcessId)
@@ -197,7 +243,7 @@ try {
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $stabilityDeadline)
     $passed = $true
-    Write-Host "Live Bridge acceptance passed: managed private process + handshake + player state + no visible top-level windows."
+    Write-Host "Live Bridge acceptance passed: managed private process + handshake + player state + writable Advanced, Fading, and Networking settings + decoder inventory + Preferences catalog + no visible top-level windows."
 }
 finally {
     if ($desktopProcess -and -not $desktopProcess.HasExited) {
@@ -219,6 +265,7 @@ finally {
     }
     $env:LOCALAPPDATA = $previousLocalAppData
     $env:PHOOBARIUM_TEST_ISOLATED = $previousIsolatedTest
+    $env:PHOOBARIUM_LIVE_SETTINGS_ROUNDTRIP = $previousSettingsRoundtrip
 
     if ($passed -and -not $KeepArtifacts) {
         foreach ($target in @($testLocalAppData)) {

@@ -17,10 +17,7 @@ use uuid::Uuid;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(4);
 
-// #region agent log
-static DBG_LAST_SLOW_RPC_LOG_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-// #endregion
+static LAST_SLOW_RPC_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone)]
 pub struct BridgeRpc {
@@ -92,6 +89,10 @@ impl BridgeRpc {
             .read()
             .iter()
             .any(|candidate| candidate == capability)
+    }
+
+    pub fn capabilities(&self) -> Vec<String> {
+        self.inner.capabilities.read().clone()
     }
 
     pub fn detach(&self, generation: u64, reason: impl Into<String>) {
@@ -169,19 +170,18 @@ impl BridgeRpc {
             ));
         }
 
-        // #region agent log
-        let dbg_started = std::time::Instant::now();
+        let started = std::time::Instant::now();
         let outcome = tokio::time::timeout(timeout, receiver).await;
         {
-            let elapsed_ms = dbg_started.elapsed().as_millis() as u64;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             if elapsed_ms >= 250 && method != "media.inspectPaths" {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|duration| duration.as_millis() as u64)
                     .unwrap_or(0);
-                let last = DBG_LAST_SLOW_RPC_LOG_MS.load(std::sync::atomic::Ordering::Relaxed);
+                let last = LAST_SLOW_RPC_LOG_MS.load(std::sync::atomic::Ordering::Relaxed);
                 if now_ms.saturating_sub(last) >= 500
-                    && DBG_LAST_SLOW_RPC_LOG_MS
+                    && LAST_SLOW_RPC_LOG_MS
                         .compare_exchange(
                             last,
                             now_ms,
@@ -190,21 +190,16 @@ impl BridgeRpc {
                         )
                         .is_ok()
                 {
-                    crate::debuglog::log(
-                        "H-C",
-                        "rpc.rs:call_with_timeout",
-                        "slow bridge call",
-                        serde_json::json!({
-                            "method": method,
-                            "elapsedMs": elapsed_ms,
-                            "timedOut": outcome.is_err(),
-                        }),
+                    tracing::debug!(
+                        method,
+                        elapsed_ms,
+                        timed_out = outcome.is_err(),
+                        "slow bridge RPC call"
                     );
                 }
             }
         }
         match outcome {
-            // #endregion
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
                 self.inner.pending.lock().remove(&id);

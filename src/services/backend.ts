@@ -58,6 +58,58 @@ export type BackendStatus = {
   since: string;
 };
 
+export type DatabaseHealthSnapshot = {
+  state: "healthy" | "integrity_check_failed" | "read_only" | "unavailable" | string;
+  writable: boolean;
+  quickCheck: string;
+  checkedAt: string;
+  path: string;
+};
+
+export type BackendDiagnostics = {
+  database: DatabaseHealthSnapshot;
+  backend: BackendStatus;
+  bridge: BridgeStatus;
+  capabilities: string[];
+  retryCount: number;
+  lastCanonicalSync: string | null;
+  scanErrors: string[];
+  dataDir: string;
+  logDir: string;
+};
+
+export type CacheDiagnostics = {
+  artworkFiles: number;
+  artworkBytes: number;
+  missingMarkers: number;
+  lyricsTracks: number;
+  totalTracks: number;
+  lyricsCoverage: number;
+  stagingFiles: number;
+  stagingBytes: number;
+};
+
+export type CacheOperationResult = {
+  removedFiles: number;
+  removedBytes: number;
+  snapshot: CacheDiagnostics;
+};
+
+export type EqualizerPreset = {
+  name: string;
+  bands: number[];
+  source: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type EqualizerImportReport = {
+  presets: EqualizerPreset[];
+  importedCount: number;
+  unchangedCount: number;
+  targetUpdated: boolean;
+};
+
 export type LibraryRoot = {
   id: string;
   displayName: string;
@@ -190,9 +242,121 @@ export type AudioSettingsCapability =
   | "audio.dsp"
   | "audio.replayGain"
   | "audio.playback"
+  | "audio.buffering"
+  | "audio.decoding"
+  | "audio.network"
+  | "audio.advanced"
+  | "audio.components"
   | "audio.spectrum"
   | "host.openPreferences"
   | (string & {});
+
+export type AudioSettingsRestartRequirement = "none" | "playback" | "backend";
+
+export type AudioSettingsWritableGroup =
+  | "output"
+  | "dsp"
+  | "replayGain"
+  | "playback"
+  | "buffering"
+  | "decoding"
+  | "network"
+  | "advanced";
+
+export type AudioSettingsGroup = AudioSettingsWritableGroup | "components";
+
+export const AUDIO_SETTINGS_WRITABLE_GROUPS: readonly AudioSettingsWritableGroup[] = [
+  "output",
+  "dsp",
+  "replayGain",
+  "playback",
+  "buffering",
+  "decoding",
+  "network",
+  "advanced",
+];
+
+export const AUDIO_SETTINGS_GROUPS: readonly AudioSettingsGroup[] = [
+  ...AUDIO_SETTINGS_WRITABLE_GROUPS,
+  "components",
+];
+
+export type AudioSettingsGroupAccess = Record<
+  string,
+  { read: boolean; write: boolean; reason?: string }
+>;
+
+export type AdvancedSettingValue = boolean | number | string;
+
+export type AdvancedSetting = {
+  guid: string;
+  parentGuid: string | null;
+  name: string;
+  path: string[];
+  group: "playback" | "buffering" | "decoding" | "network" | "output" | "advanced";
+  type: "boolean" | "integer" | "string";
+  currentValue: AdvancedSettingValue;
+  defaultValue: AdvancedSettingValue;
+  validated: boolean;
+  writable: boolean;
+  restartRequired: AudioSettingsRestartRequirement;
+  constraints?: {
+    min?: number;
+    max?: number;
+    allowed?: AdvancedSettingValue[];
+  };
+};
+
+export type AudioSettingsEntryGroup = {
+  entries: AdvancedSetting[];
+  [key: string]: unknown;
+};
+
+export type AudioNetworkProxyMode = "none" | "system" | "manual";
+
+export type AudioNetworkSettings = AudioSettingsEntryGroup & {
+  proxy: {
+    supported: boolean;
+    mode: AudioNetworkProxyMode | null;
+    manualAddressConfigured: boolean;
+    reason?: string;
+  };
+  radioSongTitles: {
+    supported: boolean;
+    enabled: boolean;
+    reason?: string;
+  };
+};
+
+export type AudioDecoderInfo = {
+  guid: string;
+  name: string;
+  enabled: boolean;
+  priority: number | null;
+  preferencesGuid: string | null;
+  configurable: boolean;
+  lowMerit: boolean;
+};
+
+export type AudioDecodingSettings = AudioSettingsEntryGroup & {
+  decoders: AudioDecoderInfo[];
+};
+
+export type AudioNativePreferencePage = {
+  guid: string;
+  parentGuid: string | null;
+  name: string;
+  path: string[];
+};
+
+export type ComponentInfo = {
+  file: string;
+  name: string;
+  version: string;
+  loadStatus: string;
+  reason?: string;
+  [key: string]: unknown;
+};
 
 export type AudioOutputDevice = {
   id?: string;
@@ -201,6 +365,7 @@ export type AudioOutputDevice = {
   displayName: string;
   name?: string;
   isDefault?: boolean;
+  mode?: string;
   [key: string]: unknown;
 };
 
@@ -224,10 +389,29 @@ export type AudioOutputSupports = {
   [key: string]: unknown;
 };
 
+export type AudioFadePair = {
+  fadeInMs: number;
+  fadeOutMs: number;
+};
+
+export type AudioFadingTimings = {
+  supported: boolean;
+  reason?: string;
+  constraints: {
+    minMs: number;
+    maxMs: number;
+    stepMs: number;
+  };
+  pauseStop: AudioFadePair;
+  seek: AudioFadePair;
+  manualTrackChange: AudioFadePair;
+};
+
 export type AudioOutputSettings = {
   devices: AudioOutputDevice[];
   current: AudioOutputCurrent;
   supports: AudioOutputSupports;
+  fadingTimings: AudioFadingTimings;
   [key: string]: unknown;
 };
 
@@ -237,6 +421,9 @@ export type AudioDspChainEntry = {
   name: string;
   configurable: boolean;
   enabled?: boolean;
+  type?: string;
+  params?: { eqBands?: number[]; [key: string]: unknown };
+  equalizerBands?: number[];
   data?: string;
   [key: string]: unknown;
 };
@@ -245,6 +432,7 @@ export type AudioDspAvailableEntry = {
   ownerId: string;
   name: string;
   configurable: boolean;
+  type?: string;
   [key: string]: unknown;
 };
 
@@ -260,11 +448,18 @@ export type AudioDspSettings = {
   available: AudioDspAvailableEntry[];
   presets: AudioDspPreset[];
   selectedPreset?: number | null;
+  loadPreset?: number | null;
   [key: string]: unknown;
 };
 
 export type AudioReplayGainSourceMode = "none" | "track" | "album" | "byPlaybackOrder";
 export type AudioReplayGainProcessingMode = "none" | "gain" | "gainAndPeak" | "peak";
+
+export type AudioReplayGainRangeConstraint = {
+  min: number;
+  max: number;
+  step: number;
+};
 
 export type AudioReplayGainSettings = {
   sourceMode: AudioReplayGainSourceMode;
@@ -273,6 +468,10 @@ export type AudioReplayGainSettings = {
   preampWithRgDb: number;
   preampWithoutRg?: number;
   preampWithRg?: number;
+  constraints?: {
+    preampWithoutRgDb?: AudioReplayGainRangeConstraint;
+    preampWithRgDb?: AudioReplayGainRangeConstraint;
+  };
   [key: string]: unknown;
 };
 
@@ -285,6 +484,7 @@ export type AudioPlaybackOrder = {
 export type AudioPlaybackSettings = {
   orders: AudioPlaybackOrder[];
   activeOrderId: string | null;
+  entries?: AdvancedSetting[];
   active?: number | null;
   activeName?: string | null;
   activeGuid?: string | null;
@@ -292,16 +492,26 @@ export type AudioPlaybackSettings = {
 };
 
 export type AudioSettingsSnapshot = {
+  schemaVersion: number;
   revision: number;
   capabilities: AudioSettingsCapability[];
+  groupAccess: AudioSettingsGroupAccess;
   output: AudioOutputSettings;
   dsp: AudioDspSettings;
   replayGain: AudioReplayGainSettings;
   playback: AudioPlaybackSettings;
-  nativeOnlyOptions: string[];
+  buffering: AudioSettingsEntryGroup;
+  decoding: AudioDecodingSettings;
+  network: AudioNetworkSettings;
+  advanced: AudioSettingsEntryGroup;
+  components: ComponentInfo[];
+  nativePreferences: AudioNativePreferencePage[];
 };
 
-export type AudioSettingsDraft = Omit<AudioSettingsSnapshot, "revision" | "capabilities">;
+export type AudioSettingsDraft = Omit<
+  AudioSettingsSnapshot,
+  "schemaVersion" | "revision" | "capabilities" | "groupAccess" | "components" | "nativePreferences"
+>;
 
 export type AudioSettingsApplyRequest = {
   revision: number;
@@ -312,7 +522,19 @@ export type AudioSettingsApplySettingsRequest = {
   revision: number;
   settings: Partial<AudioSettingsDraft>;
 };
-export type NativePreferencesPage = "output" | "dsp" | "playback" | "components";
+
+export type AudioSettingsApplyResult = {
+  settings: AudioSettingsSnapshot;
+  appliedGroups: AudioSettingsWritableGroup[];
+  restartRequired: AudioSettingsRestartRequirement;
+};
+export type NativePreferencesPage =
+  | "output"
+  | "dsp"
+  | "playback"
+  | "components"
+  | "decoding"
+  | "advanced";
 
 export type AudioSettingsEvent = {
   snapshot?: AudioSettingsSnapshot;
@@ -551,7 +773,49 @@ const browserRoot: LibraryRoot = {
   lastError: null,
 };
 
+const browserDiagnostics: BackendDiagnostics = {
+  database: {
+    state: "healthy",
+    writable: true,
+    quickCheck: "ok",
+    checkedAt: new Date(0).toISOString(),
+    path: "browser-preview/library-cache.sqlite3",
+  },
+  backend: browserBackend,
+  bridge: browserBridge,
+  capabilities: [
+    "audio.settings.read",
+    "audio.settings.write",
+    "audio.output",
+    "audio.dsp",
+    "audio.replayGain",
+    "audio.playback",
+    "audio.buffering",
+    "audio.decoding",
+    "audio.network",
+    "audio.advanced",
+    "audio.components",
+  ],
+  retryCount: 0,
+  lastCanonicalSync: new Date(0).toISOString(),
+  scanErrors: [],
+  dataDir: "browser-preview/data",
+  logDir: "browser-preview/logs",
+};
+
+const browserCacheDiagnostics: CacheDiagnostics = {
+  artworkFiles: tracks.filter((track) => track.artworkUrl).length,
+  artworkBytes: 0,
+  missingMarkers: tracks.filter((track) => !track.artworkUrl).length,
+  lyricsTracks: 1,
+  totalTracks: tracks.length,
+  lyricsCoverage: tracks.length > 0 ? 1 / tracks.length : 0,
+  stagingFiles: 0,
+  stagingBytes: 0,
+};
+
 const browserAudioSettings: AudioSettingsSnapshot = {
+  schemaVersion: 2,
   revision: 1,
   capabilities: [
     "audio.settings.read",
@@ -560,8 +824,24 @@ const browserAudioSettings: AudioSettingsSnapshot = {
     "audio.dsp",
     "audio.replayGain",
     "audio.playback",
+    "audio.buffering",
+    "audio.decoding",
+    "audio.network",
+    "audio.advanced",
+    "audio.components",
     "host.openPreferences",
   ],
+  groupAccess: {
+    output: { read: true, write: true },
+    dsp: { read: true, write: true },
+    replayGain: { read: true, write: true },
+    playback: { read: true, write: true },
+    buffering: { read: true, write: true },
+    decoding: { read: true, write: true },
+    network: { read: true, write: true },
+    advanced: { read: true, write: true },
+    components: { read: true, write: false, reason: "组件清单为只读信息。" },
+  },
   output: {
     devices: [
       {
@@ -570,6 +850,7 @@ const browserAudioSettings: AudioSettingsSnapshot = {
         displayName: "Default output (browser preview)",
         name: "Default output (browser preview)",
         isDefault: true,
+        mode: "shared",
       },
     ],
     current: {
@@ -583,11 +864,18 @@ const browserAudioSettings: AudioSettingsSnapshot = {
       format: "32-bit float",
     },
     supports: {
-      buffer: { minMs: 50, maxMs: 2_000, stepMs: 10 },
+      buffer: { minMs: 50, maxMs: 30_000, stepMs: 10 },
       bitDepth: [16, 24, 32],
       dither: ["none", "triangular"],
       fades: true,
       modes: ["shared", "exclusive"],
+    },
+    fadingTimings: {
+      supported: true,
+      constraints: { minMs: 0, maxMs: 10_000, stepMs: 10 },
+      pauseStop: { fadeInMs: 500, fadeOutMs: 800 },
+      seek: { fadeInMs: 100, fadeOutMs: 100 },
+      manualTrackChange: { fadeInMs: 100, fadeOutMs: 100 },
     },
   },
   dsp: {
@@ -605,12 +893,14 @@ const browserAudioSettings: AudioSettingsSnapshot = {
         name: "Equalizer",
         configurable: true,
         enabled: true,
+        type: "equalizer",
+        params: { eqBands: Array.from({ length: 18 }, () => 0) },
       },
     ],
     available: [
-      { ownerId: "builtin", name: "Resampler", configurable: true },
-      { ownerId: "builtin", name: "Equalizer", configurable: true },
-      { ownerId: "builtin", name: "Advanced Limiter", configurable: false },
+      { ownerId: "builtin-resampler", name: "Resampler", configurable: true, type: "resampler" },
+      { ownerId: "builtin-equalizer", name: "Equalizer", configurable: true, type: "equalizer" },
+      { ownerId: "builtin-limiter", name: "Advanced Limiter", configurable: false, type: "limiter" },
     ],
     presets: [
       { index: 0, name: "Headphones", selected: true },
@@ -622,6 +912,10 @@ const browserAudioSettings: AudioSettingsSnapshot = {
     processingMode: "gainAndPeak",
     preampWithoutRgDb: 0,
     preampWithRgDb: 0,
+    constraints: {
+      preampWithoutRgDb: { min: -120, max: 120, step: 0.1 },
+      preampWithRgDb: { min: -120, max: 120, step: 0.1 },
+    },
   },
   playback: {
     orders: [
@@ -630,13 +924,167 @@ const browserAudioSettings: AudioSettingsSnapshot = {
       { id: "shuffle", name: "Shuffle" },
     ],
     activeOrderId: "default",
+    entries: [],
   },
-  nativeOnlyOptions: ["componentPreferences", "advancedOutputOptions"],
+  buffering: {
+    entries: [
+      {
+        guid: "buffering-full-file-threshold",
+        parentGuid: null,
+        name: "整文件缓冲阈值",
+        path: ["Playback", "Buffering", "Full file threshold"],
+        group: "buffering",
+        type: "integer",
+        currentValue: 16,
+        defaultValue: 0,
+        validated: true,
+        writable: true,
+        restartRequired: "playback",
+        constraints: { min: 0, max: 512 },
+      },
+    ],
+  },
+  decoding: {
+    decoders: [
+      {
+        guid: "browser-decoder-flac",
+        name: "foobar2000 FLAC Decoder",
+        enabled: true,
+        priority: 0,
+        preferencesGuid: null,
+        configurable: false,
+        lowMerit: false,
+      },
+      {
+        guid: "browser-decoder-ffmpeg",
+        name: "foobar2000 FFmpeg Audio Decoder",
+        enabled: true,
+        priority: 1,
+        preferencesGuid: "browser-preferences-decoding",
+        configurable: true,
+        lowMerit: false,
+      },
+    ],
+    entries: [
+      {
+        guid: "decoding-worker-count",
+        parentGuid: null,
+        name: "解码工作线程",
+        path: ["Decoding", "Worker count"],
+        group: "decoding",
+        type: "integer",
+        currentValue: 2,
+        defaultValue: 2,
+        validated: true,
+        writable: true,
+        restartRequired: "playback",
+        constraints: { min: 1, max: 8 },
+      },
+    ],
+  },
+  network: {
+    proxy: {
+      supported: true,
+      mode: "system",
+      manualAddressConfigured: true,
+    },
+    radioSongTitles: {
+      supported: true,
+      enabled: true,
+    },
+    entries: [
+      {
+        guid: "network-read-ahead-ms",
+        parentGuid: null,
+        name: "网络预读",
+        path: ["Networking", "Read ahead"],
+        group: "network",
+        type: "integer",
+        currentValue: 1_500,
+        defaultValue: 1_000,
+        validated: true,
+        writable: true,
+        restartRequired: "backend",
+        constraints: { min: 0, max: 10_000 },
+      },
+    ],
+  },
+  advanced: {
+    entries: [
+      {
+        guid: "advanced-playback-pipeline",
+        parentGuid: null,
+        name: "播放管线",
+        path: ["Advanced", "Playback pipeline"],
+        group: "advanced",
+        type: "boolean",
+        currentValue: true,
+        defaultValue: true,
+        validated: true,
+        writable: true,
+        restartRequired: "backend",
+      },
+      {
+        guid: "advanced-playback-pipeline-priority",
+        parentGuid: "advanced-playback-pipeline",
+        name: "工作线程优先级",
+        path: ["Advanced", "Playback pipeline", "Worker priority"],
+        group: "advanced",
+        type: "string",
+        currentValue: "normal",
+        defaultValue: "normal",
+        validated: true,
+        writable: true,
+        restartRequired: "playback",
+        constraints: { allowed: ["low", "normal", "high"] },
+      },
+      {
+        guid: "advanced-component-owned",
+        parentGuid: null,
+        name: "组件专属选项",
+        path: ["Advanced", "Component-owned option"],
+        group: "advanced",
+        type: "string",
+        currentValue: "native-only",
+        defaultValue: "native-only",
+        validated: false,
+        writable: false,
+        restartRequired: "none",
+      },
+    ],
+  },
+  components: [
+    {
+      file: "foo_phoobarium_bridge.dll",
+      name: "Phoobarium Bridge",
+      version: "0.4.2",
+      loadStatus: "loaded",
+    },
+    {
+      file: "foo_out_wasapi.dll",
+      name: "WASAPI output support",
+      version: "3.4",
+      loadStatus: "loaded",
+    },
+  ],
+  nativePreferences: [
+    { guid: "browser-preferences-output", parentGuid: null, name: "Output", path: ["Playback", "Output"] },
+    { guid: "browser-preferences-devices", parentGuid: "browser-preferences-output", name: "Devices", path: ["Playback", "Output", "Devices"] },
+    { guid: "browser-preferences-dsp", parentGuid: null, name: "DSP Manager", path: ["Playback", "DSP Manager"] },
+    { guid: "browser-preferences-decoding", parentGuid: null, name: "Decoding", path: ["Playback", "Decoding"] },
+    { guid: "browser-preferences-networking", parentGuid: null, name: "Networking", path: ["Networking"] },
+    { guid: "browser-preferences-passwords", parentGuid: "browser-preferences-networking", name: "Saved Passwords", path: ["Networking", "Saved Passwords"] },
+    { guid: "browser-preferences-remote", parentGuid: "browser-preferences-networking", name: "Remote Control", path: ["Networking", "UPnP", "Remote Control"] },
+    { guid: "browser-preferences-streaming", parentGuid: "browser-preferences-networking", name: "Streaming to Devices", path: ["Networking", "UPnP", "Streaming to Devices"] },
+    { guid: "browser-preferences-advanced", parentGuid: null, name: "Advanced", path: ["Advanced"] },
+  ],
 };
 
 export function cloneAudioSettings(snapshot: AudioSettingsSnapshot): AudioSettingsSnapshot {
   return JSON.parse(JSON.stringify(snapshot)) as AudioSettingsSnapshot;
 }
+
+const cloneJson = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
 type JsonRecord = Record<string, unknown>;
 
@@ -653,6 +1101,191 @@ const asBoolean = (value: unknown, fallback: boolean): boolean =>
   typeof value === "boolean" ? value : fallback;
 
 const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+
+export const audioCapabilityForSettingsGroup = (
+  group: AudioSettingsGroup,
+): AudioSettingsCapability => `audio.${group}` as AudioSettingsCapability;
+
+const normalizeRestartRequirement = (value: unknown): AudioSettingsRestartRequirement =>
+  value === "playback" || value === "backend" ? value : "none";
+
+const asAdvancedValue = (value: unknown, fallback: AdvancedSettingValue): AdvancedSettingValue =>
+  typeof value === "boolean" || typeof value === "string" || (typeof value === "number" && Number.isFinite(value))
+    ? value
+    : fallback;
+
+const normalizeAdvancedSettings = (
+  value: unknown,
+  fallbackGroup: AdvancedSetting["group"],
+): AdvancedSetting[] =>
+  asArray(value).map((item, index) => {
+    const entry = asRecord(item);
+    const path = asArray(entry.path).filter((part): part is string => typeof part === "string" && part.length > 0);
+    const inferredValue = asAdvancedValue(entry.currentValue ?? entry.current, "");
+    const type: AdvancedSetting["type"] =
+      entry.type === "boolean" || entry.type === "integer" || entry.type === "string"
+        ? entry.type
+        : typeof inferredValue === "boolean"
+          ? "boolean"
+          : typeof inferredValue === "number"
+            ? "integer"
+            : "string";
+    const defaultForType: AdvancedSettingValue = type === "boolean" ? false : type === "integer" ? 0 : "";
+    const currentValue = asAdvancedValue(entry.currentValue ?? entry.current, defaultForType);
+    const defaultValue = asAdvancedValue(entry.defaultValue ?? entry.default, defaultForType);
+    const rawGroup = entry.group;
+    const group: AdvancedSetting["group"] =
+      rawGroup === "playback" || rawGroup === "buffering" || rawGroup === "decoding" ||
+      rawGroup === "network" || rawGroup === "output" || rawGroup === "advanced"
+        ? rawGroup
+        : fallbackGroup;
+    const constraintsRaw = asRecord(entry.constraints);
+    const allowed = asArray(constraintsRaw.allowed).filter(
+      (candidate): candidate is AdvancedSettingValue =>
+        typeof candidate === "boolean" || typeof candidate === "string" ||
+        (typeof candidate === "number" && Number.isFinite(candidate)),
+    );
+    const constraints = {
+      ...(typeof constraintsRaw.min === "number" && Number.isFinite(constraintsRaw.min)
+        ? { min: constraintsRaw.min }
+        : {}),
+      ...(typeof constraintsRaw.max === "number" && Number.isFinite(constraintsRaw.max)
+        ? { max: constraintsRaw.max }
+        : {}),
+      ...(allowed.length > 0 ? { allowed } : {}),
+    };
+    const guid =
+      asString(entry.guid, asString(entry.id, `${group}:${path.join("/") || index}`)) ??
+      `${group}:${index}`;
+    return {
+      guid,
+      parentGuid: asString(entry.parentGuid, asString(entry.parent, null)),
+      name: asString(entry.name, path[path.length - 1] ?? guid) ?? guid,
+      path,
+      group,
+      type,
+      currentValue,
+      defaultValue,
+      // Missing validation/write metadata is intentionally read-only. A UI
+      // must never infer that an opaque foobar preference is safe to mutate.
+      validated: asBoolean(entry.validated, false),
+      writable: asBoolean(entry.writable, false),
+      restartRequired: normalizeRestartRequirement(entry.restartRequired),
+      ...(Object.keys(constraints).length > 0 ? { constraints } : {}),
+    };
+  });
+
+const normalizeEntryGroup = (
+  value: unknown,
+  group: AdvancedSetting["group"],
+): AudioSettingsEntryGroup => {
+  const raw = asRecord(value);
+  return { ...raw, entries: normalizeAdvancedSettings(raw.entries, group) };
+};
+
+const normalizeNetworkSettings = (value: unknown): AudioNetworkSettings => {
+  const raw = asRecord(value);
+  const proxy = asRecord(raw.proxy);
+  const radioSongTitles = asRecord(raw.radioSongTitles);
+  const mode =
+    proxy.mode === "none" || proxy.mode === "system" || proxy.mode === "manual"
+      ? proxy.mode
+      : null;
+  return {
+    ...raw,
+    entries: normalizeAdvancedSettings(raw.entries, "network"),
+    proxy: {
+      supported: asBoolean(proxy.supported, false),
+      mode,
+      manualAddressConfigured: asBoolean(proxy.manualAddressConfigured, false),
+      ...(asString(proxy.reason, null) ? { reason: asString(proxy.reason, null) ?? undefined } : {}),
+    },
+    radioSongTitles: {
+      supported: asBoolean(radioSongTitles.supported, false),
+      enabled: asBoolean(radioSongTitles.enabled, false),
+      ...(asString(radioSongTitles.reason, null)
+        ? { reason: asString(radioSongTitles.reason, null) ?? undefined }
+        : {}),
+    },
+  };
+};
+
+const normalizeGroupAccess = (
+  value: unknown,
+  capabilities: AudioSettingsCapability[],
+): AudioSettingsGroupAccess => {
+  const raw = asRecord(value);
+  const normalized: AudioSettingsGroupAccess = {};
+  for (const [group, accessValue] of Object.entries(raw)) {
+    const access = asRecord(accessValue);
+    normalized[group] = {
+      read: asBoolean(access.read, false),
+      write: asBoolean(access.write, false),
+      ...(asString(access.reason, null) ? { reason: asString(access.reason, null) ?? undefined } : {}),
+    };
+  }
+  const hasLegacyRead = capabilities.includes("audio.settings.read") || capabilities.includes("audio.read") || capabilities.some(
+    (capability) => AUDIO_SETTINGS_GROUPS.some((group) => capability === audioCapabilityForSettingsGroup(group)),
+  );
+  const hasLegacyWrite = capabilities.includes("audio.settings.write") || capabilities.includes("audio.write");
+  for (const group of AUDIO_SETTINGS_GROUPS) {
+    if (!normalized[group]) {
+      const groupCapability = audioCapabilityForSettingsGroup(group);
+      normalized[group] = {
+        read: hasLegacyRead && capabilities.includes(groupCapability),
+        write: group !== "components" && hasLegacyWrite && capabilities.includes(groupCapability),
+        reason: "旧版 Bridge 未提供分组访问元数据。",
+      };
+    }
+    if (group === "components") normalized[group].write = false;
+  }
+  return normalized;
+};
+
+const normalizeComponents = (value: unknown): ComponentInfo[] =>
+  asArray(value).map((item, index) => {
+    const component = asRecord(item);
+    const file = asString(component.file, asString(component.fileName, `component-${index}`)) ?? `component-${index}`;
+    return {
+      ...component,
+      file,
+      name: asString(component.name, file) ?? file,
+      version: asString(component.version, "未知") ?? "未知",
+      loadStatus: asString(component.loadStatus, asString(component.status, "unknown")) ?? "unknown",
+      ...(asString(component.reason, null) ? { reason: asString(component.reason, null) ?? undefined } : {}),
+    };
+  });
+
+const normalizeDecoders = (value: unknown): AudioDecoderInfo[] =>
+  asArray(value).map((item, index) => {
+    const decoder = asRecord(item);
+    const guid = asString(decoder.guid, `decoder-${index}`) ?? `decoder-${index}`;
+    const rawPriority = decoder.priority;
+    return {
+      guid,
+      name: asString(decoder.name, guid) ?? guid,
+      enabled: asBoolean(decoder.enabled, false),
+      priority:
+        typeof rawPriority === "number" && Number.isInteger(rawPriority) && rawPriority >= 0
+          ? rawPriority
+          : null,
+      preferencesGuid: asString(decoder.preferencesGuid, null),
+      configurable: asBoolean(decoder.configurable, false),
+      lowMerit: asBoolean(decoder.lowMerit, false),
+    };
+  });
+
+const normalizeNativePreferences = (value: unknown): AudioNativePreferencePage[] =>
+  asArray(value).map((item, index) => {
+    const page = asRecord(item);
+    const guid = asString(page.guid, `preferences-${index}`) ?? `preferences-${index}`;
+    return {
+      guid,
+      parentGuid: asString(page.parentGuid, null),
+      name: asString(page.name, guid) ?? guid,
+      path: asArray(page.path).filter((part): part is string => typeof part === "string" && part.length > 0),
+    };
+  });
 
 const replayGainSource = (value: unknown): AudioReplayGainSourceMode => {
   if (value === "track" || value === "album" || value === "byPlaybackOrder" || value === "none") {
@@ -672,9 +1305,57 @@ const replayGainProcessing = (value: unknown): AudioReplayGainProcessingMode => 
   ] ?? "none";
 };
 
+const replayGainRangeConstraint = (value: unknown): AudioReplayGainRangeConstraint | undefined => {
+  const raw = asRecord(value);
+  const min = raw.min;
+  const max = raw.max;
+  const step = raw.step;
+  if (
+    typeof min !== "number" || !Number.isFinite(min) ||
+    typeof max !== "number" || !Number.isFinite(max) ||
+    typeof step !== "number" || !Number.isFinite(step) ||
+    min > max || step <= 0
+  ) {
+    return undefined;
+  }
+  return { min, max, step };
+};
+
+const normalizeFadingTimings = (value: unknown): AudioFadingTimings => {
+  const raw = asRecord(value);
+  const constraints = asRecord(raw.constraints);
+  const pauseStop = asRecord(raw.pauseStop);
+  const seek = asRecord(raw.seek);
+  const manualTrackChange = asRecord(raw.manualTrackChange);
+  return {
+    supported: asBoolean(raw.supported, false),
+    reason: asString(raw.reason, null) ?? undefined,
+    constraints: {
+      minMs: asNumber(constraints.minMs, 0),
+      maxMs: asNumber(constraints.maxMs, 10_000),
+      stepMs: asNumber(constraints.stepMs, 10),
+    },
+    pauseStop: {
+      fadeInMs: asNumber(pauseStop.fadeInMs, 100),
+      fadeOutMs: asNumber(pauseStop.fadeOutMs, 100),
+    },
+    seek: {
+      fadeInMs: asNumber(seek.fadeInMs, 100),
+      fadeOutMs: asNumber(seek.fadeOutMs, 100),
+    },
+    manualTrackChange: {
+      fadeInMs: asNumber(manualTrackChange.fadeInMs, 100),
+      fadeOutMs: asNumber(manualTrackChange.fadeOutMs, 100),
+    },
+  };
+};
+
 /** Normalize the current Rust/Bridge wire snapshot to the UI-facing contract. */
 export function normalizeAudioSettingsSnapshot(value: unknown): AudioSettingsSnapshot {
   const root = asRecord(value);
+  const capabilities = asArray(root.capabilities).filter(
+    (item): item is AudioSettingsCapability => typeof item === "string",
+  );
   const outputRaw = asRecord(root.output);
   const currentRaw = asRecord(outputRaw.current);
   const devices = asArray(outputRaw.devices).map((item, index) => {
@@ -689,6 +1370,7 @@ export function normalizeAudioSettingsSnapshot(value: unknown): AudioSettingsSna
       deviceId,
       displayName,
       name: asString(device.name, displayName) ?? displayName,
+      mode: asString(device.mode, null) ?? undefined,
       id,
     } as AudioOutputDevice;
   });
@@ -717,11 +1399,12 @@ export function normalizeAudioSettingsSnapshot(value: unknown): AudioSettingsSna
     ...outputRaw,
     devices,
     current,
+    fadingTimings: normalizeFadingTimings(outputRaw.fadingTimings),
     supports:
       Object.keys(supportsRaw).length > 0
         ? (supportsRaw as AudioOutputSupports)
         : {
-            buffer: { minMs: 0, maxMs: 2_000, stepMs: 10 },
+            buffer: { minMs: 50, maxMs: 30_000, stepMs: 10 },
             bitDepth: [],
             dither: [],
             fades: true,
@@ -734,6 +1417,10 @@ export function normalizeAudioSettingsSnapshot(value: unknown): AudioSettingsSna
     const entry = asRecord(item);
     const { data: _opaqueConfig, ...safeEntry } = entry;
     const ownerId = asString(entry.ownerId, asString(entry.owner, asString(entry.guid, `dsp-${index}`))) ?? `dsp-${index}`;
+    const paramsRaw = asRecord(entry.params);
+    const eqBands = asArray(paramsRaw.eqBands ?? entry.equalizerBands).filter(
+      (band): band is number => typeof band === "number" && Number.isFinite(band),
+    );
     return {
       ...safeEntry,
       instanceId: asString(entry.instanceId, `${ownerId}-${index}`) ?? `${ownerId}-${index}`,
@@ -741,6 +1428,11 @@ export function normalizeAudioSettingsSnapshot(value: unknown): AudioSettingsSna
       name: asString(entry.name, ownerId) ?? ownerId,
       configurable: asBoolean(entry.configurable, true),
       enabled: asBoolean(entry.enabled, true),
+      type: asString(entry.type, null) ?? undefined,
+      ...(Object.keys(paramsRaw).length > 0 || eqBands.length > 0
+        ? { params: { ...paramsRaw, ...(eqBands.length > 0 ? { eqBands } : {}) } }
+        : {}),
+      ...(eqBands.length > 0 ? { equalizerBands: eqBands } : {}),
       data: asString(entry.data, null) ?? undefined,
     } as AudioDspChainEntry;
   });
@@ -752,6 +1444,7 @@ export function normalizeAudioSettingsSnapshot(value: unknown): AudioSettingsSna
       ownerId,
       name: asString(entry.name, ownerId) ?? ownerId,
       configurable: asBoolean(entry.configurable, true),
+      type: asString(entry.type, null) ?? undefined,
     } as AudioDspAvailableEntry;
   });
   const presets = asArray(dspRaw.presets).map((item, index) => {
@@ -772,6 +1465,9 @@ export function normalizeAudioSettingsSnapshot(value: unknown): AudioSettingsSna
     selectedPreset,
   };
   const replayRaw = asRecord(root.replayGain);
+  const replayConstraintsRaw = asRecord(replayRaw.constraints);
+  const preampWithoutRgDbConstraint = replayGainRangeConstraint(replayConstraintsRaw.preampWithoutRgDb);
+  const preampWithRgDbConstraint = replayGainRangeConstraint(replayConstraintsRaw.preampWithRgDb);
   const replayGain: AudioReplayGainSettings = {
     ...replayRaw,
     sourceMode: replayGainSource(replayRaw.sourceMode),
@@ -780,6 +1476,14 @@ export function normalizeAudioSettingsSnapshot(value: unknown): AudioSettingsSna
     preampWithRgDb: asNumber(replayRaw.preampWithRgDb, asNumber(replayRaw.preampWithRg, 0)),
     preampWithoutRg: asNumber(replayRaw.preampWithoutRg, asNumber(replayRaw.preampWithoutRgDb, 0)),
     preampWithRg: asNumber(replayRaw.preampWithRg, asNumber(replayRaw.preampWithRgDb, 0)),
+    ...(preampWithoutRgDbConstraint || preampWithRgDbConstraint
+      ? {
+          constraints: {
+            ...(preampWithoutRgDbConstraint ? { preampWithoutRgDb: preampWithoutRgDbConstraint } : {}),
+            ...(preampWithRgDbConstraint ? { preampWithRgDb: preampWithRgDbConstraint } : {}),
+          },
+        }
+      : { constraints: undefined }),
   };
   const playbackRaw = asRecord(root.playback ?? root.playbackOrder);
   const orders = asArray(playbackRaw.orders ?? playbackRaw.modes).map((item, index) => {
@@ -800,20 +1504,51 @@ export function normalizeAudioSettingsSnapshot(value: unknown): AudioSettingsSna
     ...playbackRaw,
     orders,
     activeOrderId,
+    entries: normalizeAdvancedSettings(playbackRaw.entries, "playback"),
     active: typeof playbackRaw.active === "number" ? playbackRaw.active : null,
     activeName: asString(playbackRaw.activeName, null),
     activeGuid: asString(playbackRaw.activeGuid, null),
   };
-  const capabilities = asArray(root.capabilities).filter((item): item is string => typeof item === "string");
+  const decodingRaw = asRecord(root.decoding);
   return {
     ...root,
+    schemaVersion: asNumber(root.schemaVersion, 1),
     revision: asNumber(root.revision, 0),
     capabilities,
+    groupAccess: normalizeGroupAccess(root.groupAccess, capabilities),
     output,
     dsp,
     replayGain,
     playback,
-    nativeOnlyOptions: asArray(root.nativeOnlyOptions).filter((item): item is string => typeof item === "string"),
+    buffering: normalizeEntryGroup(root.buffering, "buffering"),
+    decoding: {
+      ...decodingRaw,
+      entries: normalizeAdvancedSettings(decodingRaw.entries, "decoding"),
+      decoders: normalizeDecoders(decodingRaw.decoders),
+    },
+    network: normalizeNetworkSettings(root.network),
+    advanced: normalizeEntryGroup(root.advanced, "advanced"),
+    components: normalizeComponents(root.components),
+    nativePreferences: normalizeNativePreferences(root.nativePreferences),
+  };
+}
+
+/** Normalize canonical apply envelopes while accepting legacy Bridges that return a bare snapshot. */
+export function normalizeAudioSettingsApplyResult(
+  value: unknown,
+  requestedGroups: readonly AudioSettingsWritableGroup[] = [],
+): AudioSettingsApplyResult {
+  const root = asRecord(value);
+  const hasEnvelope = Boolean(root.settings && typeof root.settings === "object" && !Array.isArray(root.settings));
+  const settings = normalizeAudioSettingsSnapshot(hasEnvelope ? root.settings : value);
+  const appliedGroups = ("appliedGroups" in root ? asArray(root.appliedGroups) : requestedGroups).filter(
+    (group): group is AudioSettingsWritableGroup =>
+      typeof group === "string" && AUDIO_SETTINGS_WRITABLE_GROUPS.includes(group as AudioSettingsWritableGroup),
+  );
+  return {
+    settings,
+    appliedGroups: [...new Set(appliedGroups)],
+    restartRequired: hasEnvelope ? normalizeRestartRequirement(root.restartRequired) : "none",
   };
 }
 
@@ -822,6 +1557,7 @@ export function toAudioSettingsWire(draft: Partial<AudioSettingsDraft>): JsonRec
   const payload = JSON.parse(JSON.stringify(draft)) as JsonRecord;
   const dsp = payload.dsp;
   if (dsp && typeof dsp === "object" && !Array.isArray(dsp)) {
+    const loadPreset = (dsp as JsonRecord).loadPreset;
     const chain = (dsp as JsonRecord).chain;
     if (Array.isArray(chain)) {
       (dsp as JsonRecord).chain = chain.map((item) => {
@@ -834,14 +1570,83 @@ export function toAudioSettingsWire(draft: Partial<AudioSettingsDraft>): JsonRec
           ...marker,
           ownerId: entry.ownerId,
           enabled: entry.enabled !== false,
+          ...(entry.params && typeof entry.params === "object" && !Array.isArray(entry.params)
+            ? { params: entry.params }
+            : {}),
+          ...(Array.isArray(entry.equalizerBands) ? { equalizerBands: entry.equalizerBands } : {}),
         };
       });
+    }
+    if (typeof loadPreset === "number" && Number.isInteger(loadPreset) && loadPreset >= 0) {
+      (dsp as JsonRecord).selectedPreset = loadPreset;
+      delete (dsp as JsonRecord).chain;
+    }
+    delete (dsp as JsonRecord).loadPreset;
+  }
+  const decoding = payload.decoding;
+  if (decoding && typeof decoding === "object" && !Array.isArray(decoding)) {
+    delete (decoding as JsonRecord).decoders;
+  }
+  const network = payload.network;
+  if (network && typeof network === "object" && !Array.isArray(network)) {
+    const networkRecord = network as JsonRecord;
+    const proxy = asRecord(networkRecord.proxy);
+    const radioSongTitles = asRecord(networkRecord.radioSongTitles);
+    if (proxy.supported === true &&
+        (proxy.mode === "none" || proxy.mode === "system" || proxy.mode === "manual")) {
+      networkRecord.proxy = { mode: proxy.mode };
+    } else {
+      delete networkRecord.proxy;
+    }
+    if (radioSongTitles.supported === true && typeof radioSongTitles.enabled === "boolean") {
+      networkRecord.radioSongTitles = { enabled: radioSongTitles.enabled };
+    } else {
+      delete networkRecord.radioSongTitles;
     }
   }
   return payload;
 }
 
 let browserAudioSettingsState = cloneAudioSettings(browserAudioSettings);
+
+const browserCanWriteAudioGroup = (
+  snapshot: AudioSettingsSnapshot,
+  group: AudioSettingsWritableGroup,
+): boolean =>
+  snapshot.capabilities.includes("audio.settings.write") &&
+  snapshot.capabilities.includes(audioCapabilityForSettingsGroup(group)) &&
+  snapshot.groupAccess[group]?.write === true;
+
+const restartRank: Record<AudioSettingsRestartRequirement, number> = {
+  none: 0,
+  playback: 1,
+  backend: 2,
+};
+
+const maxRestartRequirement = (
+  values: readonly AudioSettingsRestartRequirement[],
+): AudioSettingsRestartRequirement =>
+  values.reduce<AudioSettingsRestartRequirement>(
+    (highest, value) => restartRank[value] > restartRank[highest] ? value : highest,
+    "none",
+  );
+
+const browserRestartForGroup = (
+  group: AudioSettingsWritableGroup,
+  draft: Partial<AudioSettingsDraft>,
+): AudioSettingsRestartRequirement => {
+  if (group === "network") return "backend";
+  if (group === "output" || group === "dsp" || group === "buffering" || group === "decoding") {
+    return "playback";
+  }
+  if (group === "playback") {
+    return maxRestartRequirement((draft.playback?.entries ?? []).map((entry) => entry.restartRequired));
+  }
+  if (group === "advanced") {
+    return maxRestartRequirement((draft.advanced?.entries ?? []).map((entry) => entry.restartRequired));
+  }
+  return "none";
+};
 
 export function getBrowserAudioSettings(): AudioSettingsSnapshot {
   return cloneAudioSettings(browserAudioSettingsState);
@@ -898,62 +1703,12 @@ export function describeBackendError(error: unknown): string {
   return String(error);
 }
 
-// #region agent log
-const dbgInvokeWindow = new Map<string, { count: number; maxMs: number; totalMs: number }>();
-const dbgInFlight = new Map<number, { cmd: string; startedAt: number }>();
-let dbgInFlightSeq = 0;
-let dbgWatchdogTimer: ReturnType<typeof setInterval> | undefined;
-const dbgEnsureWatchdog = () => {
-  if (dbgWatchdogTimer !== undefined) return;
-  dbgWatchdogTimer = globalThis.setInterval(() => {
-    const now = performance.now();
-    const stuck = [...dbgInFlight.values()]
-      .filter((entry) => now - entry.startedAt >= 1_500)
-      .map((entry) => ({ cmd: entry.cmd, pendingMs: Math.round(now - entry.startedAt) }));
-    if (stuck.length === 0) return;
-    fetch('http://127.0.0.1:7793/ingest/d3d805fd-083f-4898-8085-6220888b2b38', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': '7f74a6' }, body: JSON.stringify({ sessionId: '7f74a6', runId: 'post-fix', hypothesisId: 'H-A/H-C', location: 'backend.ts:watchdog', message: 'invokes stuck in flight', data: { stuckCount: stuck.length, stuck: stuck.slice(0, 10) }, timestamp: Date.now() }) }).catch(() => {});
-  }, 2_000);
-};
-let dbgFlushTimer: ReturnType<typeof setTimeout> | undefined;
-const dbgFlushInvokeWindow = () => {
-  dbgFlushTimer = undefined;
-  const slow = [...dbgInvokeWindow.entries()]
-    .filter(([, stats]) => stats.maxMs >= 250)
-    .map(([cmd, stats]) => ({ cmd, count: stats.count, maxMs: Math.round(stats.maxMs), avgMs: Math.round(stats.totalMs / stats.count) }));
-  const totalResolved = [...dbgInvokeWindow.values()].reduce((sum, stats) => sum + stats.count, 0);
-  dbgInvokeWindow.clear();
-  if (slow.length === 0 && totalResolved < 40) return;
-  fetch('http://127.0.0.1:7793/ingest/d3d805fd-083f-4898-8085-6220888b2b38', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': '7f74a6' }, body: JSON.stringify({ sessionId: '7f74a6', runId: 'post-fix', hypothesisId: 'H-A/H-C/H-D', location: 'backend.ts:call', message: 'invoke latency window (1s)', data: { totalResolved, slow }, timestamp: Date.now() }) }).catch(() => {});
-};
-const dbgRecordInvoke = (command: string, elapsedMs: number) => {
-  const entry = dbgInvokeWindow.get(command) ?? { count: 0, maxMs: 0, totalMs: 0 };
-  entry.count += 1;
-  entry.maxMs = Math.max(entry.maxMs, elapsedMs);
-  entry.totalMs += elapsedMs;
-  dbgInvokeWindow.set(command, entry);
-  if (dbgFlushTimer === undefined) dbgFlushTimer = globalThis.setTimeout(dbgFlushInvokeWindow, 1_000);
-};
-// #endregion
-
 async function call<T>(
   command: string,
   args?: Record<string, unknown>,
   fallback?: () => T | Promise<T>,
 ) {
-  // #region agent log
-  if (isTauri()) {
-    dbgEnsureWatchdog();
-    const dbgStarted = performance.now();
-    const dbgId = ++dbgInFlightSeq;
-    dbgInFlight.set(dbgId, { cmd: command, startedAt: dbgStarted });
-    try {
-      return await invoke<T>(command, args);
-    } finally {
-      dbgInFlight.delete(dbgId);
-      dbgRecordInvoke(command, performance.now() - dbgStarted);
-    }
-  }
-  // #endregion
+  if (isTauri()) return invoke<T>(command, args);
   if (!fallback) throw new Error(`${command} 在浏览器预览中不可用`);
   await new Promise((resolve) => globalThis.setTimeout(resolve, 40));
   return fallback();
@@ -1416,6 +2171,11 @@ export const backend = {
             revision: expectedRevision ?? browserAudioSettingsState.revision,
       draft: request,
           };
+    const requestedGroups = Object.keys(normalized.draft).filter(
+      (group): group is AudioSettingsWritableGroup =>
+        AUDIO_SETTINGS_WRITABLE_GROUPS.includes(group as AudioSettingsWritableGroup) &&
+        normalized.draft[group as keyof AudioSettingsDraft] !== undefined,
+    );
     return call<unknown>(
       "audio_apply_settings",
       { revision: normalized.revision, settings: toAudioSettingsWire(normalized.draft) },
@@ -1424,31 +2184,50 @@ export const backend = {
         if (normalized.revision !== current.revision) {
           throw makeStateConflictError(normalized.revision, current.revision);
         }
-        const mergedDraft: AudioSettingsDraft = {
-          ...current,
-          ...normalized.draft,
-        };
+        const deniedGroup = requestedGroups.find((group) => !browserCanWriteAudioGroup(current, group));
+        if (deniedGroup) {
+          throw {
+            code: "UNSUPPORTED",
+            message: current.groupAccess[deniedGroup]?.reason ?? `当前 Bridge 不允许写入 ${deniedGroup} 设置。`,
+          } satisfies BackendErrorShape;
+        }
+        const settingsPatch = Object.fromEntries(
+          requestedGroups.map((group) => [group, cloneJson((normalized.draft as AudioSettingsDraft)[group])]),
+        ) as Partial<AudioSettingsDraft>;
         browserAudioSettingsState = {
           ...cloneAudioSettings({
-            ...mergedDraft,
+            ...current,
+            ...settingsPatch,
             revision: current.revision,
-            capabilities: current.capabilities,
           }),
           revision: current.revision + 1,
+          schemaVersion: current.schemaVersion,
           capabilities: [...current.capabilities],
+          groupAccess: cloneJson(current.groupAccess),
+          components: cloneJson(current.components),
         };
-        return getBrowserAudioSettings();
+        return {
+          settings: getBrowserAudioSettings(),
+          appliedGroups: requestedGroups,
+          restartRequired: maxRestartRequirement(
+            requestedGroups.map((group) => browserRestartForGroup(group, normalized.draft)),
+          ),
+        } satisfies AudioSettingsApplyResult;
       },
-    ).then(normalizeAudioSettingsSnapshot);
+    ).then((result) => normalizeAudioSettingsApplyResult(result, requestedGroups));
   },
 
   /** Open foobar's native preferences for component-owned options. */
-  audioOpenNativePreferences: (page?: NativePreferencesPage) =>
-    call<AudioNativePreferencesResult>("audio_open_native_preferences", page ? { page } : undefined, () => ({
-      opened: true,
-      fallback: true,
-      message: "浏览器预览无法打开原生设置。",
-    })),
+  audioOpenNativePreferences: (page?: NativePreferencesPage, pageGuid?: string) =>
+    call<AudioNativePreferencesResult>(
+      "audio_open_native_preferences",
+      page || pageGuid ? { page, pageGuid } : undefined,
+      () => ({
+        opened: true,
+        fallback: true,
+        message: "浏览器预览无法打开原生设置。",
+      }),
+    ),
 
   /** Subscribe to authoritative settings changes emitted by Tauri. */
   onAudioSettings: (callback: (snapshot: AudioSettingsSnapshot) => void) => {
@@ -1471,6 +2250,40 @@ export const backend = {
 
   backendGetStatus: () =>
     call<BackendStatus>("backend_get_status", undefined, () => browserBackend),
+
+  backendGetDiagnostics: () =>
+    call<BackendDiagnostics>("backend_get_diagnostics", undefined, () => browserDiagnostics),
+
+  diagnosticsOpenDirectory: (kind: "data" | "logs") =>
+    call<void>("diagnostics_open_directory", { kind }, () => undefined),
+
+  cacheGetStatus: () =>
+    call<CacheDiagnostics>("cache_get_status", undefined, () => browserCacheDiagnostics),
+
+  cacheClearArtwork: () =>
+    call<CacheOperationResult>("cache_clear_artwork", undefined, () => ({
+      removedFiles: 0,
+      removedBytes: 0,
+      snapshot: browserCacheDiagnostics,
+    })),
+
+  cacheRetryMissing: () =>
+    call<CacheOperationResult>("cache_retry_missing", undefined, () => ({
+      removedFiles: browserCacheDiagnostics.missingMarkers,
+      removedBytes: 0,
+      snapshot: { ...browserCacheDiagnostics, missingMarkers: 0 },
+    })),
+
+  equalizerListPresets: () =>
+    call<EqualizerPreset[]>("equalizer_list_presets", undefined, () => []),
+
+  equalizerImportFoobakaPresets: () =>
+    call<EqualizerImportReport>("equalizer_import_foobaka_presets", undefined, () => ({
+      presets: [],
+      importedCount: 0,
+      unchangedCount: 0,
+      targetUpdated: false,
+    })),
 
   backendInstall: (confirmed: boolean) =>
     call<{
@@ -1985,6 +2798,27 @@ export const backend = {
     callCompat<PlaylistSummary | void>("playlist_remove_items", request, () => {
       const removed = new Set(request.positions);
       browserPlaylistItems.set(request.playlistId, (browserPlaylistItems.get(request.playlistId) ?? []).filter((_, index) => !removed.has(index)));
+    }),
+
+  playlistMoveItem: (request: { playlistId: string; fromPosition: number; toPosition: number; expectedTrackId?: string }) =>
+    callCompat<PlaylistSummary | void>("playlist_move_item", request, () => {
+      const current = [...(browserPlaylistItems.get(request.playlistId) ?? [])];
+      const { fromPosition, toPosition } = request;
+      if (fromPosition < 0 || toPosition < 0 || fromPosition >= current.length || toPosition >= current.length) {
+        throw new Error("歌单移动位置超出范围");
+      }
+      if (request.expectedTrackId && current[fromPosition]?.id !== request.expectedTrackId) {
+        throw new Error("歌单顺序已更新，请重试刚才的操作");
+      }
+      const [item] = current.splice(fromPosition, 1);
+      if (item) current.splice(toPosition, 0, item);
+      browserPlaylistItems.set(request.playlistId, current);
+      const summary = browserPlaylists.find((playlist) => playlist.id === request.playlistId);
+      if (summary) {
+        const updated = { ...summary, updatedAt: new Date().toISOString() };
+        browserPlaylists = [updated, ...browserPlaylists.filter((playlist) => playlist.id !== request.playlistId)];
+        return updated;
+      }
     }),
 
   listQueue: () =>

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { useMotionIn } from "../hooks/useMotionIn";
 import { EMPTY_TRACK_ID, playerActions, usePlayerStore } from "../store/playerStore";
@@ -14,11 +14,33 @@ import { RealtimeSpectrum } from "../components/ui/RealtimeSpectrum";
 import { promptDialog } from "../components/ui/DialogSurface";
 import { MenuSurface } from "../components/ui/MenuSurface";
 import { backend } from "../services/backend";
+import { beatPulse } from "../services/beatPulse";
 import type { Artist } from "../data/library";
 
 const formatDuration = (seconds: number) => {
   const total = Math.max(0, Math.floor(seconds));
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+};
+
+/** Deterministic per-burst spark trajectories (id-seeded, no Math.random at render). */
+const sparkParticles = (burst: { id: number; dir: 1 | -1; big: boolean }) => {
+  const count = burst.big ? 10 : 7;
+  return Array.from({ length: count }, (_, index) => {
+    const rand = (salt: number) => {
+      const value = Math.sin(burst.id * 97 + index * 31 + salt * 13) * 10_000;
+      return value - Math.floor(value);
+    };
+    const distance = (burst.big ? 24 : 16) + rand(1) * (burst.big ? 64 : 44);
+    const lift = (rand(2) - 0.5) * (burst.big ? 38 : 30) - (burst.big ? 8 : 6);
+    return {
+      "--dx": `${(-burst.dir * distance).toFixed(1)}px`,
+      "--dy": `${lift.toFixed(1)}px`,
+      "--rot": `${((rand(3) - 0.5) * 140).toFixed(0)}deg`,
+      "--dur": `${Math.round((burst.big ? 500 : 420) + rand(4) * 300)}ms`,
+      "--delay": `${Math.round(rand(5) * (burst.big ? 140 : 110))}ms`,
+      width: rand(6) > 0.4 ? "3px" : "2px",
+    } as React.CSSProperties;
+  });
 };
 
 export function HomePage() {
@@ -63,6 +85,49 @@ export function HomePage() {
 
   const currentSeconds = currentTrack.seconds * progress;
   const hasCurrentTrack = currentTrack.id !== EMPTY_TRACK_ID;
+
+  // Friction sparks: significant marker movement throws white sparks opposite
+  // to the direction of travel (forward motion throws backward, and vice
+  // versa). Seeks burst on the progress delta; while playing, the trickle
+  // fires on detected beat onsets so the cadence follows the song's tempo.
+  const [sparkBursts, setSparkBursts] = useState<Array<{ id: number; dir: 1 | -1; big: boolean }>>([]);
+  const progressRef = useRef(progress);
+  const lastSparkRef = useRef(0);
+  const sparkIdRef = useRef(0);
+  const fireSpark = useCallback((dir: 1 | -1, big: boolean) => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const now = performance.now();
+    if (now - lastSparkRef.current < (big ? 300 : 240)) return;
+    lastSparkRef.current = now;
+    const id = ++sparkIdRef.current;
+    setSparkBursts((current) => [...current.slice(-4), { id, dir, big }]);
+    window.setTimeout(() => {
+      setSparkBursts((current) => current.filter((burst) => burst.id !== id));
+    }, 1_000);
+  }, []);
+
+  // Seeks and other large jumps burst on the progress delta itself.
+  useEffect(() => {
+    const previous = progressRef.current;
+    progressRef.current = progress;
+    const delta = progress - previous;
+    if (Math.abs(delta) < 0.006) return;
+    fireSpark(delta > 0 ? 1 : -1, true);
+  }, [fireSpark, progress]);
+
+  // Normal playback creeps forward; spark on each detected beat, with a
+  // baseline cadence so low-BPM tracks still get a steady trickle.
+  useEffect(() => {
+    if (!playing) return;
+    const unsubscribe = beatPulse.subscribeBeat(() => fireSpark(1, false));
+    const baseline = window.setInterval(() => {
+      if (performance.now() - lastSparkRef.current >= 700) fireSpark(1, false);
+    }, 240);
+    return () => {
+      unsubscribe();
+      window.clearInterval(baseline);
+    };
+  }, [fireSpark, playing]);
 
   const clearResume = async () => {
     await clearAll();
@@ -149,6 +214,28 @@ export function HomePage() {
   const visibleArtists = topArtists.length > 0 ? topArtists : fallbackArtists;
   const artistsPersonalized = topArtists.length > 0 && !historyError;
 
+  // The marker's horizontal range is the meter's own span (the range input's
+  // width — the segment the cover does NOT overlap); its vertical anchor is
+  // the frame's bottom divider. Measure the meter into CSS vars so the marker
+  // track overlays exactly that segment.
+  const frameRef = useRef<HTMLDivElement>(null);
+  const meterRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const frame = frameRef.current;
+    const meter = meterRef.current;
+    if (!frame || !meter) return;
+    const sync = () => {
+      const frameRect = frame.getBoundingClientRect();
+      const meterRect = meter.getBoundingClientRect();
+      frame.style.setProperty("--progress-left", `${(meterRect.left - frameRect.left).toFixed(1)}px`);
+      frame.style.setProperty("--progress-width", `${meterRect.width.toFixed(1)}px`);
+    };
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(meter);
+    return () => observer.disconnect();
+  }, [currentTrack.id, hasCurrentTrack]);
+
   return (
     <div className="page page-home editorial-home" data-testid="page-home" ref={pageRef}>
       <header className="editorial-home__header">
@@ -158,7 +245,7 @@ export function HomePage() {
         </div>
       </header>
 
-      <div className="home-now-playing-frame" aria-live="polite">
+      <div className="home-now-playing-frame" aria-live="polite" ref={frameRef}>
         <AnimatePresence initial={false}>
           {hasCurrentTrack ? (
             <motion.section
@@ -199,17 +286,11 @@ export function HomePage() {
                   </div>
                 </div>
                 <RealtimeSpectrum active={playing} />
-                <div className="home-now-playing__meter">
+                <div className="home-now-playing__meter" ref={meterRef}>
                   <div className="home-now-playing__timing">
                     <span>播放进度</span>
                     <span className="home-now-playing__duration" data-testid="home-hero-duration">{formatDuration(currentSeconds)} / {currentTrack.duration}</span>
                   </div>
-                  <span
-                    aria-hidden="true"
-                    className="home-now-playing__progress-marker"
-                    data-testid="home-hero-progress-marker"
-                    style={{ left: `clamp(8px, ${progress * 100}%, calc(100% - 8px))` }}
-                  />
                   <input
                     aria-label="播放进度"
                     className="range"
@@ -245,6 +326,23 @@ export function HomePage() {
             </motion.section>
           )}
         </AnimatePresence>
+        {hasCurrentTrack && (
+          <span aria-hidden="true" className="home-now-playing__marker-track">
+            <span
+              className="home-now-playing__progress-marker"
+              data-testid="home-hero-progress-marker"
+              style={{ left: `clamp(8px, ${progress * 100}%, calc(100% - 8px))` }}
+            >
+              {sparkBursts.map((burst) => (
+                <span className="home-now-playing__spark-group" key={burst.id}>
+                  {sparkParticles(burst).map((style, index) => (
+                    <span className="home-now-playing__spark" key={index} style={style} />
+                  ))}
+                </span>
+              ))}
+            </span>
+          </span>
+        )}
       </div>
 
       <section className="editorial-section">

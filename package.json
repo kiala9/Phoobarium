@@ -20,8 +20,11 @@
     "check:bridge-resource": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-bridge-binary.ps1 -Path src-tauri/resources/bridge/foo_phoobarium_bridge.dll",
     "build:icons": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-icons.ps1",
     "build:bridge-sdk": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-bridge-sdk.ps1",
-    "test:bridge-live": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-live-bridge.ps1",
+    "test:bridge-live": "pnpm build:bridge-sdk && cargo build --manifest-path src-tauri/Cargo.toml --release && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-live-bridge.ps1 -TauriExe src-tauri/target/release/foobaka-next.exe",
     "package:nsis": "pnpm build:bridge-sdk && tauri build --bundles nsis",
+    "test:nsis-smoke": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-nsis-smoke.ps1 -Confirmed",
+    "test:soak:active": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-daily-beta-soak.ps1 -Mode active",
+    "test:soak:overnight": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-daily-beta-soak.ps1 -Mode overnight",
     "check": "pnpm typecheck && pnpm test:unit && pnpm build && pnpm check:rust",
     "tauri": "tauri"
   },

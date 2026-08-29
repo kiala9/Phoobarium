@@ -8,7 +8,7 @@ use crate::{
         QueuePayload, TopArtistItem, Track,
     },
 };
-use rusqlite::{params, Connection, OptionalExtension, Params, Row};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Params, Row};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -21,6 +21,26 @@ use rusqlite::Transaction;
 
 const LEGACY_DEMO_TRACK_PATH_PATTERN: &str = "demo://%";
 const LEGACY_DEMO_PLAYLIST_IDS: [&str; 2] = ["demo-focus", "demo-night"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DatabaseHealth {
+    Healthy,
+    IntegrityCheckFailed { reason: String },
+    ReadOnly { reason: String },
+    Unavailable { reason: String },
+}
+
+impl DatabaseHealth {
+    pub fn is_writable(&self) -> bool {
+        matches!(self, Self::Healthy)
+    }
+}
+
+pub struct OpenedDatabase {
+    pub connection: Connection,
+    pub health: DatabaseHealth,
+}
 
 #[cfg(test)]
 const DEMO_TRACKS: &[(&str, &str, &str, &str, u64, i32, &str)] = &[
@@ -134,19 +154,207 @@ const DEMO_TRACKS: &[(&str, &str, &str, &str, u64, i32, &str)] = &[
     ),
 ];
 
-pub fn open(path: &Path) -> ApiResult<Connection> {
+pub fn open(path: &Path) -> ApiResult<OpenedDatabase> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let connection = Connection::open(path)?;
-    connection.pragma_update(None, "journal_mode", "WAL")?;
+
+    if path.exists() {
+        let read_only = match open_read_only(path) {
+            Ok(connection) => connection,
+            Err(error) => {
+                return open_ephemeral_database(DatabaseHealth::Unavailable {
+                    reason: bounded_health_reason(format!(
+                        "database could not be opened for its preflight integrity check: {error}"
+                    )),
+                });
+            }
+        };
+        if let Err(error) = quick_check(&read_only) {
+            drop(read_only);
+            // Keep the corrupt original byte-for-byte and use a query-only,
+            // in-memory schema so the shell and diagnostics remain usable.
+            return open_ephemeral_database(DatabaseHealth::IntegrityCheckFailed {
+                reason: bounded_health_reason(error.to_string()),
+            });
+        }
+    }
+
+    let connection = match Connection::open(path) {
+        Ok(connection) => connection,
+        Err(error) => {
+            return open_degraded_database(
+                path,
+                DatabaseHealth::ReadOnly {
+                    reason: bounded_health_reason(format!(
+                        "database passed its integrity check but writable access failed: {error}"
+                    )),
+                },
+            );
+        }
+    };
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.busy_timeout(std::time::Duration::from_secs(3))?;
-    migrate(&connection)?;
+    if let Err(error) = migrate_and_verify(&connection) {
+        drop(connection);
+        let health = if error.code == "database_integrity_error" {
+            DatabaseHealth::IntegrityCheckFailed {
+                reason: bounded_health_reason(error.to_string()),
+            }
+        } else {
+            DatabaseHealth::ReadOnly {
+                reason: bounded_health_reason(format!(
+                    "database migration was rolled back: {error}"
+                )),
+            }
+        };
+        return open_degraded_database(path, health);
+    }
+    if let Err(error) = connection.pragma_update(None, "journal_mode", "WAL") {
+        drop(connection);
+        return open_degraded_database(
+            path,
+            DatabaseHealth::ReadOnly {
+                reason: bounded_health_reason(format!(
+                    "database is healthy but WAL mode could not be enabled: {error}"
+                )),
+            },
+        );
+    }
+    Ok(OpenedDatabase {
+        connection,
+        health: DatabaseHealth::Healthy,
+    })
+}
+
+fn open_read_only(path: &Path) -> ApiResult<Connection> {
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(std::time::Duration::from_secs(3))?;
+    connection.pragma_update(None, "query_only", "ON")?;
     Ok(connection)
 }
 
+fn open_degraded_database(path: &Path, health: DatabaseHealth) -> ApiResult<OpenedDatabase> {
+    match open_read_only(path) {
+        Ok(connection) => Ok(OpenedDatabase { connection, health }),
+        Err(error) => open_ephemeral_database(DatabaseHealth::Unavailable {
+            reason: bounded_health_reason(format!(
+                "the original database is unavailable even for read-only access: {error}"
+            )),
+        }),
+    }
+}
+
+fn open_ephemeral_database(health: DatabaseHealth) -> ApiResult<OpenedDatabase> {
+    let connection = Connection::open_in_memory()?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.busy_timeout(std::time::Duration::from_secs(3))?;
+    migrate_and_verify(&connection)?;
+    connection.pragma_update(None, "query_only", "ON")?;
+    Ok(OpenedDatabase { connection, health })
+}
+
+fn bounded_health_reason(reason: impl AsRef<str>) -> String {
+    const MAX_REASON_CHARS: usize = 512;
+    let reason = reason.as_ref();
+    if reason.chars().count() <= MAX_REASON_CHARS {
+        reason.to_owned()
+    } else {
+        reason
+            .chars()
+            .take(MAX_REASON_CHARS.saturating_sub(3))
+            .chain("...".chars())
+            .collect()
+    }
+}
+
+pub fn quick_check(connection: &Connection) -> ApiResult<()> {
+    let mut statement = connection.prepare("PRAGMA quick_check")?;
+    let mut rows = statement.query([])?;
+    let mut findings = Vec::new();
+    let mut reported_ok = false;
+    while let Some(row) = rows.next()? {
+        let finding = row.get::<_, String>(0)?;
+        if finding.eq_ignore_ascii_case("ok") {
+            reported_ok = true;
+        } else {
+            findings.push(finding);
+        }
+    }
+    if findings.is_empty() && reported_ok {
+        Ok(())
+    } else {
+        if findings.is_empty() {
+            findings.push("quick_check returned no result".into());
+        }
+        Err(ApiError::new(
+            "database_integrity_error",
+            bounded_health_reason(findings.join("; ")),
+        ))
+    }
+}
+
+fn migrate_and_verify(connection: &Connection) -> ApiResult<()> {
+    migrate_transactionally(connection)
+}
+
+fn migrate_transactionally(connection: &Connection) -> ApiResult<()> {
+    let foreign_keys_enabled: bool =
+        connection.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    if foreign_keys_enabled {
+        connection.pragma_update(None, "foreign_keys", "OFF")?;
+    }
+    if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
+        if foreign_keys_enabled {
+            let _ = connection.pragma_update(None, "foreign_keys", "ON");
+        }
+        return Err(error.into());
+    }
+
+    let migration = migrate_body(connection).and_then(|_| quick_check(connection));
+    let result: ApiResult<()> = match migration {
+        Ok(()) => match connection.execute_batch("COMMIT") {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = connection.execute_batch("ROLLBACK");
+                Err(error.into())
+            }
+        },
+        Err(error) => {
+            if let Err(rollback_error) = connection.execute_batch("ROLLBACK") {
+                tracing::error!(%rollback_error, "database migration rollback failed");
+            }
+            Err(error)
+        }
+    };
+    let restore_foreign_keys = if foreign_keys_enabled {
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .map_err(ApiError::from)
+    } else {
+        Ok(())
+    };
+    match (result, restore_foreign_keys) {
+        (Err(error), Err(restore_error)) => {
+            tracing::error!(%restore_error, "could not restore database foreign-key enforcement");
+            Err(error)
+        }
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+#[cfg(test)]
 fn migrate(connection: &Connection) -> ApiResult<()> {
+    if connection.is_autocommit() {
+        migrate_transactionally(connection)
+    } else {
+        migrate_body(connection)
+    }
+}
+
+fn migrate_body(connection: &Connection) -> ApiResult<()> {
     connection.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS tracks (
@@ -466,23 +674,40 @@ fn ensure_queue_schema_v2(connection: &Connection) -> ApiResult<()> {
         return Ok(());
     }
 
-    let transaction = connection.unchecked_transaction()?;
-    let id = Uuid::new_v4().to_string();
-    let revision = cache_revision(&transaction, "queue_revision")?;
-    transaction.execute(
-        "INSERT INTO queue_generations(id, revision, active, created_at) VALUES (?1, ?2, 1, ?3)",
-        params![id, revision, chrono::Utc::now().to_rfc3339()],
-    )?;
-    transaction.execute(
-        r#"
-        INSERT INTO queue_generation_items(generation_id, position, track_id)
-        SELECT ?1, position, track_id FROM queue ORDER BY position
-        "#,
-        params![id],
-    )?;
-    transaction.execute("DELETE FROM queue", [])?;
-    transaction.commit()?;
-    Ok(())
+    let owns_transaction = connection.is_autocommit();
+    if owns_transaction {
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+    }
+    let result = (|| {
+        let id = Uuid::new_v4().to_string();
+        let revision = cache_revision(connection, "queue_revision")?;
+        connection.execute(
+            "INSERT INTO queue_generations(id, revision, active, created_at) VALUES (?1, ?2, 1, ?3)",
+            params![id, revision, chrono::Utc::now().to_rfc3339()],
+        )?;
+        connection.execute(
+            r#"
+            INSERT INTO queue_generation_items(generation_id, position, track_id)
+            SELECT ?1, position, track_id FROM queue ORDER BY position
+            "#,
+            params![id],
+        )?;
+        connection.execute("DELETE FROM queue", [])?;
+        Ok(())
+    })();
+    if !owns_transaction {
+        return result;
+    }
+    match result {
+        Ok(()) => {
+            connection.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
 }
 
 fn has_column(connection: &Connection, table: &str, column: &str) -> ApiResult<bool> {
@@ -504,10 +729,8 @@ fn ensure_playback_context_schema(connection: &Connection) -> ApiResult<()> {
         )?;
     }
     if !has_column(connection, "playback_resume", "context_id")? {
-        connection.pragma_update(None, "foreign_keys", "OFF")?;
-        let migration = connection.execute_batch(
+        connection.execute_batch(
             r#"
-            BEGIN IMMEDIATE;
             CREATE TABLE playback_resume_v2 (
               context_id TEXT PRIMARY KEY,
               track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
@@ -527,11 +750,8 @@ fn ensure_playback_context_schema(connection: &Connection) -> ApiResult<()> {
             ALTER TABLE playback_resume_v2 RENAME TO playback_resume;
             CREATE INDEX IF NOT EXISTS idx_playback_resume_updated
               ON playback_resume(updated_at DESC);
-            COMMIT;
             "#,
-        );
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-        migration?;
+        )?;
     }
     if !has_column(connection, "playback_last_session", "source_json")? {
         connection.execute(
@@ -560,11 +780,8 @@ fn ensure_track_schema_v2(connection: &Connection) -> ApiResult<()> {
         return Ok(());
     }
 
-    connection.pragma_update(None, "foreign_keys", "OFF")?;
-    let migration = connection.execute_batch(
+    connection.execute_batch(
         r#"
-        BEGIN IMMEDIATE;
-
         CREATE TABLE tracks_v2 (
           id TEXT PRIMARY KEY,
           title TEXT NOT NULL,
@@ -635,11 +852,9 @@ fn ensure_track_schema_v2(connection: &Connection) -> ApiResult<()> {
 
         CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
         CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
-        COMMIT;
         "#,
-    );
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    migration.map_err(Into::into)
+    )?;
+    Ok(())
 }
 
 fn ensure_fts_schema_v2(connection: &Connection) -> ApiResult<()> {
@@ -649,7 +864,6 @@ fn ensure_fts_schema_v2(connection: &Connection) -> ApiResult<()> {
 
     connection.execute_batch(
         r#"
-        BEGIN IMMEDIATE;
         DROP TABLE tracks_fts;
         CREATE VIRTUAL TABLE tracks_fts USING fts5(
           id UNINDEXED,
@@ -662,7 +876,6 @@ fn ensure_fts_schema_v2(connection: &Connection) -> ApiResult<()> {
         );
         INSERT INTO tracks_fts(id, title, artist, album, genre, path)
         SELECT id, title, artist, album, COALESCE(genre, ''), path FROM tracks;
-        COMMIT;
         "#,
     )?;
     Ok(())
@@ -2115,6 +2328,58 @@ pub fn remove_playlist_items(
         params![playlist_id],
     )?;
     for (position, track_id) in retained.iter().enumerate() {
+        transaction.execute(
+            "INSERT INTO playlist_tracks(playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+            params![playlist_id, track_id, position as u64],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE playlists SET updated_at=?2 WHERE id=?1",
+        params![playlist_id, chrono::Utc::now().to_rfc3339()],
+    )?;
+    transaction.commit()?;
+    playlist_summary(connection, playlist_id)
+}
+
+pub fn move_playlist_item(
+    connection: &mut Connection,
+    playlist_id: &str,
+    from_position: u64,
+    to_position: u64,
+    expected_track_id: Option<&str>,
+) -> ApiResult<PlaylistSummary> {
+    ensure_playlist_exists(connection, playlist_id)?;
+    let mut current = collect_string_column(
+        connection,
+        "SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position",
+        params![playlist_id],
+    )?;
+    let length = current.len() as u64;
+    if from_position >= length || to_position >= length {
+        return Err(ApiError::invalid("playlist move position is out of range"));
+    }
+    if expected_track_id.is_some_and(|expected| {
+        current
+            .get(from_position as usize)
+            .is_none_or(|track_id| track_id != expected)
+    }) {
+        return Err(ApiError::new(
+            "STATE_CONFLICT",
+            "歌单顺序已更新，请重试刚才的操作",
+        ));
+    }
+    if from_position == to_position {
+        return playlist_summary(connection, playlist_id);
+    }
+
+    let item = current.remove(from_position as usize);
+    current.insert(to_position as usize, item);
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "DELETE FROM playlist_tracks WHERE playlist_id=?1",
+        params![playlist_id],
+    )?;
+    for (position, track_id) in current.iter().enumerate() {
         transaction.execute(
             "INSERT INTO playlist_tracks(playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
             params![playlist_id, track_id, position as u64],
@@ -4050,29 +4315,26 @@ pub fn list_playback_resume(
         "#
     );
     let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(
-        params![candidate_limit],
-        |row| {
-            let position_ms: u64 = row.get(2)?;
-            let duration_ms: u64 = row.get(3)?;
-            let completed: bool = row.get(5)?;
-            Ok(PlaybackResumeItem {
-                context_id: row.get(0)?,
-                track_id: row.get(1)?,
-                position_ms,
-                duration_ms,
-                updated_at: row.get(4)?,
-                completed,
-                source: row
-                    .get::<_, Option<String>>(6)?
-                    .and_then(|value| serde_json::from_str(&value).ok()),
-                context_source: None,
-                preview_tracks: Vec::new(),
-                track_count: 0,
-                track: track_from_row_offset(row, 7)?,
-            })
-        },
-    )?;
+    let rows = statement.query_map(params![candidate_limit], |row| {
+        let position_ms: u64 = row.get(2)?;
+        let duration_ms: u64 = row.get(3)?;
+        let completed: bool = row.get(5)?;
+        Ok(PlaybackResumeItem {
+            context_id: row.get(0)?,
+            track_id: row.get(1)?,
+            position_ms,
+            duration_ms,
+            updated_at: row.get(4)?,
+            completed,
+            source: row
+                .get::<_, Option<String>>(6)?
+                .and_then(|value| serde_json::from_str(&value).ok()),
+            context_source: None,
+            preview_tracks: Vec::new(),
+            track_count: 0,
+            track: track_from_row_offset(row, 7)?,
+        })
+    })?;
     let mut items = rows.collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     let last_session = get_last_playback_session(connection)?;
@@ -4091,34 +4353,24 @@ pub fn list_playback_resume(
                 track_ids: vec![item.track_id.clone()],
             },
         };
-        if let Some(last_session) = last_session
-            .as_ref()
-            .filter(|session| {
-                if session.context_id.as_deref() != Some(item.context_id.as_str()) {
-                    return false;
-                }
-                // Only merge a live session that provably belongs to this
-                // context: both queues must agree up to and including the
-                // live track. A stale active-context marker points at a
-                // different queue whose ids diverge immediately, so a foreign
-                // session can no longer borrow this row's identity while
-                // replacing its anchor, count, and artwork.
-                let row_track_ids =
-                    resolve_playback_source(connection, &source).unwrap_or_default();
-                let session_track_ids = session
-                    .source
-                    .as_ref()
-                    .and_then(|session_source| {
-                        resolve_playback_source(connection, session_source).ok()
-                    })
-                    .unwrap_or_default();
-                resume_session_belongs_to_context(
-                    &row_track_ids,
-                    &session_track_ids,
-                    &session.track_id,
-                )
-            })
-        {
+        if let Some(last_session) = last_session.as_ref().filter(|session| {
+            if session.context_id.as_deref() != Some(item.context_id.as_str()) {
+                return false;
+            }
+            // Only merge a live session that provably belongs to this
+            // context: both queues must agree up to and including the
+            // live track. A stale active-context marker points at a
+            // different queue whose ids diverge immediately, so a foreign
+            // session can no longer borrow this row's identity while
+            // replacing its anchor, count, and artwork.
+            let row_track_ids = resolve_playback_source(connection, &source).unwrap_or_default();
+            let session_track_ids = session
+                .source
+                .as_ref()
+                .and_then(|session_source| resolve_playback_source(connection, session_source).ok())
+                .unwrap_or_default();
+            resume_session_belongs_to_context(&row_track_ids, &session_track_ids, &session.track_id)
+        }) {
             // The context owns queue identity; the independently persisted last
             // session owns the live anchor, progress, and latest executable
             // snapshot within that queue. Heartbeat may replace the tail without
@@ -4191,8 +4443,7 @@ fn resume_session_belongs_to_context(
     else {
         return false;
     };
-    row_track_ids.len() > position
-        && row_track_ids[..=position] == session_track_ids[..=position]
+    row_track_ids.len() > position && row_track_ids[..=position] == session_track_ids[..=position]
 }
 
 fn resume_executable_queue_key(item: &PlaybackResumeItem) -> Option<String> {
@@ -4508,6 +4759,62 @@ mod tests {
         connection
     }
 
+    fn temporary_database_path(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "phoobarium-db-{label}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory.join("library.sqlite3")
+    }
+
+    #[test]
+    fn database_open_runs_integrity_checks_and_returns_a_writable_healthy_connection() {
+        let path = temporary_database_path("healthy");
+
+        let opened = open(&path).unwrap();
+
+        assert_eq!(opened.health, DatabaseHealth::Healthy);
+        assert!(opened.health.is_writable());
+        quick_check(&opened.connection).unwrap();
+        opened
+            .connection
+            .execute(
+                "INSERT INTO cache_meta(key, value) VALUES ('health-test', 'ok')",
+                [],
+            )
+            .unwrap();
+        drop(opened);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn corrupt_database_is_left_untouched_and_exposed_read_only() {
+        let path = temporary_database_path("corrupt");
+        let original = b"not a sqlite database; preserve these exact bytes".to_vec();
+        std::fs::write(&path, &original).unwrap();
+
+        let opened = open(&path).unwrap();
+
+        assert!(matches!(
+            opened.health,
+            DatabaseHealth::IntegrityCheckFailed { .. }
+        ));
+        assert!(!opened.health.is_writable());
+        assert!(opened
+            .connection
+            .execute("CREATE TABLE should_not_exist(value INTEGER)", [])
+            .is_err());
+        drop(opened);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     fn insert_numbered_tracks(connection: &mut Connection, count: usize) -> Vec<String> {
         let transaction = connection.transaction().unwrap();
         let mut ids = Vec::with_capacity(count);
@@ -4707,6 +5014,61 @@ mod tests {
     }
 
     #[test]
+    fn legacy_track_and_fts_schema_migrate_inside_the_verified_transaction() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE tracks (
+                  id TEXT PRIMARY KEY,
+                  title TEXT NOT NULL,
+                  artist TEXT NOT NULL,
+                  album TEXT NOT NULL,
+                  duration_ms INTEGER NOT NULL DEFAULT 0,
+                  path TEXT NOT NULL UNIQUE,
+                  artwork_url TEXT,
+                  track_number INTEGER,
+                  disc_number INTEGER,
+                  year INTEGER,
+                  genre TEXT,
+                  favorite INTEGER NOT NULL DEFAULT 0,
+                  added_at TEXT NOT NULL
+                );
+                CREATE TABLE snapshot_tracks AS SELECT * FROM tracks WHERE 0;
+                CREATE VIRTUAL TABLE tracks_fts USING fts5(
+                  id UNINDEXED, title, artist, album, path
+                );
+                INSERT INTO tracks(
+                  id, title, artist, album, duration_ms, path, favorite, added_at
+                ) VALUES (
+                  'legacy-track', 'Legacy', 'Artist', 'Album', 1000,
+                  'C:\Music\legacy.flac', 0, '2026-08-08T00:00:00Z'
+                );
+                INSERT INTO tracks_fts(id, title, artist, album, path)
+                VALUES ('legacy-track', 'Legacy', 'Artist', 'Album', 'C:\Music\legacy.flac');
+                PRAGMA user_version = 1;
+                "#,
+            )
+            .unwrap();
+
+        migrate(&connection).unwrap();
+
+        assert!(has_column(&connection, "tracks", "subsong").unwrap());
+        assert!(has_column(&connection, "tracks_fts", "genre").unwrap());
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT path FROM tracks WHERE id='legacy-track'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            r"C:\Music\legacy.flac"
+        );
+        quick_check(&connection).unwrap();
+    }
+
+    #[test]
     fn playback_resume_and_listening_artists_are_persisted_separately() {
         let connection = database();
         let queue_ids = queue_track_ids(&connection).unwrap();
@@ -4867,9 +5229,7 @@ mod tests {
                 &start_id,
                 20_000,
                 first.duration_ms.max(80_000),
-                Some(PlaybackSource::Explicit {
-                    track_ids: pair,
-                }),
+                Some(PlaybackSource::Explicit { track_ids: pair }),
             )
             .unwrap();
         }
@@ -4892,9 +5252,7 @@ mod tests {
             &available[3],
             21_000,
             second.duration_ms.max(80_000),
-            Some(PlaybackSource::Explicit {
-                track_ids: pair_3,
-            }),
+            Some(PlaybackSource::Explicit { track_ids: pair_3 }),
         )
         .unwrap();
         let contexts = list_playback_resume(&connection, 5).unwrap();
@@ -4938,10 +5296,7 @@ mod tests {
             .unwrap();
         }
         for index in 0..5 {
-            let pair = vec![
-                available[index].clone(),
-                available[index + 1].clone(),
-            ];
+            let pair = vec![available[index].clone(), available[index + 1].clone()];
             replace_queue(&mut connection, &pair).unwrap();
             let track = get_track(&connection, &pair[0]).unwrap().unwrap();
             replace_playback_resume_context(
@@ -4950,9 +5305,7 @@ mod tests {
                 &track.id,
                 20_000,
                 track.duration_ms.max(80_000),
-                Some(PlaybackSource::Explicit {
-                    track_ids: pair,
-                }),
+                Some(PlaybackSource::Explicit { track_ids: pair }),
             )
             .unwrap();
         }
@@ -4965,7 +5318,9 @@ mod tests {
         let contexts = list_playback_resume(&connection, 5).unwrap();
         assert_eq!(contexts.len(), 5);
         assert!(contexts.iter().all(|item| item.track_count > 1));
-        assert!(contexts.iter().all(|item| item.context_id.starts_with("queue-")));
+        assert!(contexts
+            .iter()
+            .all(|item| item.context_id.starts_with("queue-")));
     }
 
     #[test]
@@ -5044,10 +5399,14 @@ mod tests {
             .iter()
             .filter(|item| item.track_count == queue_ids.len() as u64)
             .count();
-        assert_eq!(matching, 1, "identical executable queues must collapse to one resume row");
-        let explicit_id =
-            serde_json::to_string(&PlaybackSource::Explicit { track_ids: queue_ids.clone() })
-                .unwrap();
+        assert_eq!(
+            matching, 1,
+            "identical executable queues must collapse to one resume row"
+        );
+        let explicit_id = serde_json::to_string(&PlaybackSource::Explicit {
+            track_ids: queue_ids.clone(),
+        })
+        .unwrap();
         // The Explicit write is active, so it wins over the named twin.
         assert_eq!(contexts[0].context_id, explicit_id);
         assert_eq!(contexts[0].track_count, queue_ids.len() as u64);
@@ -5101,7 +5460,9 @@ mod tests {
         let contexts = list_playback_resume(&connection, 5).unwrap();
         assert!(contexts.len() >= 2);
         assert_eq!(contexts[0].context_id, "context-active");
-        assert!(contexts.iter().any(|item| item.context_id == "context-older"));
+        assert!(contexts
+            .iter()
+            .any(|item| item.context_id == "context-older"));
     }
 
     #[test]
@@ -5171,7 +5532,10 @@ mod tests {
             .iter()
             .find(|item| item.context_id == "context-victim")
             .unwrap();
-        assert_eq!(victim.track_id, victim_anchor, "foreign session must not move the row's anchor");
+        assert_eq!(
+            victim.track_id, victim_anchor,
+            "foreign session must not move the row's anchor"
+        );
         assert_eq!(
             victim.source,
             Some(PlaybackSource::Explicit {
@@ -5193,7 +5557,10 @@ mod tests {
             .iter()
             .find(|item| item.context_id == "context-live")
             .unwrap();
-        assert_eq!(live.track_id, live_ids[1], "in-queue advancement still follows the live track");
+        assert_eq!(
+            live.track_id, live_ids[1],
+            "in-queue advancement still follows the live track"
+        );
     }
 
     #[test]
@@ -5794,6 +6161,30 @@ mod tests {
         assert_eq!(page.total, 5);
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].position, 1);
+
+        let moved = move_playlist_item(&mut connection, &first.id, 0, 4, Some(&ids[0])).unwrap();
+        let reordered = playlist_items(&connection, &first.id, 0, 10).unwrap();
+        assert_eq!(moved.track_count, 5);
+        assert_eq!(
+            reordered
+                .items
+                .iter()
+                .map(|item| item.track.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                ids[1].as_str(),
+                ids[2].as_str(),
+                ids[3].as_str(),
+                ids[4].as_str(),
+                ids[0].as_str(),
+            ]
+        );
+        assert_eq!(
+            move_playlist_item(&mut connection, &first.id, 0, 1, Some(&ids[0]))
+                .unwrap_err()
+                .code,
+            "STATE_CONFLICT"
+        );
 
         let removed = remove_playlist_items(&mut connection, &first.id, &[1, 3]).unwrap();
         let compacted = playlist_items(&connection, &first.id, 0, 10).unwrap();

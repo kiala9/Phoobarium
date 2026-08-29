@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   backend,
+  type BackendDiagnostics,
   type BackendStatus,
+  type CacheDiagnostics,
   type LibraryRoot,
   type MigrationInspection,
   type MigrationStatus,
@@ -24,6 +26,12 @@ const rootStateLabel = (root: LibraryRoot) => {
   return root.state || "等待";
 };
 
+const formatBytes = (value: number) => {
+  if (value < 1_024) return `${value} B`;
+  if (value < 1_048_576) return `${(value / 1_024).toFixed(1)} KiB`;
+  return `${(value / 1_048_576).toFixed(1)} MiB`;
+};
+
 const migrationLabel: Record<MigrationStatus["state"], string> = {
   idle: "未开始",
   inspecting: "检查中",
@@ -39,20 +47,26 @@ export function LibraryPage() {
   const activeTab = usePlayerStore((state) => state.libraryTab);
   const [roots, setRoots] = useState<LibraryRoot[]>([]);
   const [status, setStatus] = useState<BackendStatus | null>(null);
+  const [diagnostics, setDiagnostics] = useState<BackendDiagnostics | null>(null);
+  const [cache, setCache] = useState<CacheDiagnostics | null>(null);
   const [inspection, setInspection] = useState<MigrationInspection | null>(null);
   const [migration, setMigration] = useState<MigrationStatus | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    const [nextRoots, nextStatus, nextMigration] = await Promise.all([
+    const [nextRoots, nextStatus, nextMigration, nextDiagnostics, nextCache] = await Promise.all([
       backend.libraryListRoots(),
       backend.backendGetStatus(),
       backend.migrationGetStatus(),
+      backend.backendGetDiagnostics(),
+      backend.cacheGetStatus(),
     ]);
     setRoots(nextRoots);
     setStatus(nextStatus);
     setMigration(nextMigration);
+    setDiagnostics(nextDiagnostics);
+    setCache(nextCache);
   }, []);
 
   useEffect(() => {
@@ -98,7 +112,28 @@ export function LibraryPage() {
     });
   };
 
+  const clearArtworkCache = async () => {
+    if (!(await confirmDialog(
+      "只会删除可重新生成的 WebP 封面缩略图；媒体文件、歌词和缺图标记不会删除。",
+      "清理封面缓存",
+      "清理",
+    ))) return;
+    void run("clear-artwork", async () => {
+      const result = await backend.cacheClearArtwork();
+      setCache(result.snapshot);
+      setNotice(`已清理 ${result.removedFiles} 个封面文件（${formatBytes(result.removedBytes)}）。`);
+    });
+  };
+
+  const retryMissingArtwork = () =>
+    void run("retry-missing", async () => {
+      const result = await backend.cacheRetryMissing();
+      setCache(result.snapshot);
+      setNotice(`已重置 ${result.removedFiles} 个缺图标记，将在下次浏览时重新尝试。`);
+    });
+
   const totalTracks = useMemo(() => roots.reduce((total, root) => total + root.trackCount, 0), [roots]);
+  const databaseWritable = diagnostics?.database.writable === true;
   const activeMigration = migration && migration.state !== "idle";
   const migrationProgress = migration && migration.discoveredTracks > 0
     ? Math.min(1, migration.importedTracks / migration.discoveredTracks)
@@ -114,7 +149,7 @@ export function LibraryPage() {
         </div>
         <div className="library-page__header-actions">
           <span className={`health-chip health-chip--${status?.state ?? "unknown"}`}><i /> {status?.state === "ready" ? "私有后端已连接" : status?.state ?? "状态未知"}</span>
-          <button className="primary-button primary-button--compact" disabled={busy !== null} onClick={() => void run("add-root", async () => {
+          <button className="primary-button primary-button--compact" disabled={busy !== null || !databaseWritable} title={databaseWritable ? undefined : "数据库处于只读降级状态"} onClick={() => void run("add-root", async () => {
             const root = await backend.libraryAddRoot();
             if (root) await backend.libraryRescan(root.id);
           }, undefined, true)}>
@@ -148,8 +183,8 @@ export function LibraryPage() {
                   <span>{root.trackCount.toLocaleString("zh-CN")}</span>
                   <span>{formatScanTime(root.lastScanAt)}</span>
                   <span className="library-root-row__actions">
-                    <button disabled={busy !== null} onClick={() => void run(`scan-${root.id}`, () => backend.libraryRescan(root.id), undefined, true)}>扫描</button>
-                    <button aria-label={`更多操作：${root.displayName}`} className="icon-button icon-button--quiet" disabled={busy !== null} onClick={async () => {
+                    <button disabled={busy !== null || !databaseWritable} onClick={() => void run(`scan-${root.id}`, () => backend.libraryRescan(root.id), undefined, true)}>扫描</button>
+                    <button aria-label={`更多操作：${root.displayName}`} className="icon-button icon-button--quiet" disabled={busy !== null || !databaseWritable} onClick={async () => {
                       if (await confirmDialog(`移除“${root.displayName}”及其 Phoobarium 缓存条目？原文件不会删除。`, "移除媒体目录", "移除")) {
                         void run(`remove-${root.id}`, () => backend.libraryRemoveRoot(root.id), undefined, true);
                       }
@@ -181,15 +216,41 @@ export function LibraryPage() {
             {activeMigration && migration && (
               <div className="migration-status-row"><span><b>{migrationLabel[migration.state]}</b><small>{migration.phase}</small></span><div className="progress-track"><i style={{ width: `${migrationProgress * 100}%` }} /></div><span>{migration.importedTracks.toLocaleString("zh-CN")} / {migration.discoveredTracks.toLocaleString("zh-CN")} 首</span>{migration.cancellable && migration.id && <button className="secondary-button" onClick={() => void run("cancel-migration", () => backend.migrationCancel(migration.id!))}>取消</button>}</div>
             )}
-            <div className="migration-panel__footer"><span><Icon name="settings" size={15} /> 使用 staging 验证 · 不会修改旧 foobar</span><button className="primary-button primary-button--compact" disabled={busy !== null || (inspection !== null && !inspection.available)} onClick={startMigration}>{busy === "migration" ? "开始导入…" : "确认并开始导入"}</button></div>
+            <div className="migration-panel__footer"><span><Icon name="settings" size={15} /> 使用 staging 验证 · 不会修改旧 foobar</span><button className="primary-button primary-button--compact" disabled={busy !== null || !databaseWritable || (inspection !== null && !inspection.available)} onClick={startMigration}>{busy === "migration" ? "开始导入…" : "确认并开始导入"}</button></div>
           </section>}
 
-          {activeTab === "cache" && <section className="library-panel"><div className="library-panel__heading"><div><span className="eyebrow">LOCAL CACHE</span><h2>封面与歌词缓存</h2><p>缓存按需生成；播放和浏览时会自动更新，无需手动维护。</p></div></div><div className="library-empty">当前没有需要处理的缓存任务。</div></section>}
+          {activeTab === "cache" && <section className="library-panel">
+            <div className="library-panel__heading"><div><span className="eyebrow">LOCAL CACHE</span><h2>封面与歌词缓存</h2><p>展示真实缓存与覆盖状态；安全操作只触碰可再生成的封面数据。</p></div></div>
+            <div className="backend-health__details">
+              <span><b>封面缓存</b><small>{cache ? `${cache.artworkFiles.toLocaleString("zh-CN")} 个 · ${formatBytes(cache.artworkBytes)}` : "读取中…"}</small></span>
+              <span><b>缺图标记</b><small>{cache?.missingMarkers.toLocaleString("zh-CN") ?? "—"}</small></span>
+              <span><b>歌词覆盖率</b><small>{cache ? `${cache.lyricsTracks.toLocaleString("zh-CN")} / ${cache.totalTracks.toLocaleString("zh-CN")} · ${(cache.lyricsCoverage * 100).toFixed(1)}%` : "—"}</small></span>
+              <span><b>遗留 staging</b><small>{cache ? `${cache.stagingFiles.toLocaleString("zh-CN")} 个 · ${formatBytes(cache.stagingBytes)}` : "—"}</small></span>
+            </div>
+            <div className="backend-health__actions">
+              <button className="secondary-button" disabled={busy !== null || !databaseWritable || !cache || cache.artworkFiles === 0} onClick={clearArtworkCache}>{busy === "clear-artwork" ? "清理中…" : "清理可再生成封面"}</button>
+              <button className="secondary-button" disabled={busy !== null || !databaseWritable || !cache || cache.missingMarkers === 0} onClick={retryMissingArtwork}>{busy === "retry-missing" ? "处理中…" : "重试缺图"}</button>
+            </div>
+            {!databaseWritable && <div className="library-empty">数据库 quick_check 未通过或当前不可写；缓存修改已禁用，原数据库不会被重建或覆盖。</div>}
+          </section>}
 
           {activeTab === "backend" && <section className="library-panel backend-health-panel">
             <div className="library-panel__heading"><div><span className="eyebrow">PRIVATE PLAYBACK ENGINE</span><h2>后端健康状态</h2><p>Phoobarium 管理媒体库、歌单、队列、搜索、封面和歌词；foobar 仅作为隐藏播放内核。</p></div><span className={`health-chip health-chip--${status?.state ?? "unknown"}`}><i /> {status?.state ?? "unknown"}</span></div>
-            <div className="backend-health__details"><span><b>Phoobarium Core</b><small>Bridge {status?.bridgeConnected ? "已连接" : "等待连接"}</small></span><span><b>版本</b><small>{status?.version ? `foobar ${status.version}` : "等待后端"}</small></span><span><b>进程</b><small>{status?.processId ?? "—"}</small></span><span><b>所有权</b><small>{status?.ownedProcess ? "Phoobarium 管理" : "外部启动"}</small></span></div>
+            <div className="backend-health__details">
+              <span><b>数据库</b><small>{diagnostics ? `${diagnostics.database.state} · quick_check: ${diagnostics.database.quickCheck}` : "读取中…"}</small></span>
+              <span><b>数据库模式</b><small>{diagnostics?.database.writable ? "可写" : "只读降级"}</small></span>
+              <span><b>foobar / Bridge</b><small>{diagnostics ? `${diagnostics.bridge.foobarVersion ?? diagnostics.backend.version ?? "—"} / ${diagnostics.bridge.bridgeVersion ?? "—"}` : "—"}</small></span>
+              <span><b>进程 / 所有权</b><small>{status?.processId ?? "—"} · {status?.ownedProcess ? "Phoobarium 管理" : "外部启动"}</small></span>
+              <span><b>恢复重试</b><small>{diagnostics?.retryCount ?? status?.retryAttempt ?? 0} 次</small></span>
+              <span><b>最后规范同步</b><small>{formatScanTime(diagnostics?.lastCanonicalSync ?? null)}</small></span>
+              <span><b>能力清单</b><small>{diagnostics?.capabilities.length ? diagnostics.capabilities.join(" · ") : "未协商能力"}</small></span>
+              <span><b>数据库路径</b><small>{diagnostics?.database.path ?? "—"}</small></span>
+            </div>
+            {diagnostics?.scanErrors.length ? <div className="library-empty">扫描错误：{diagnostics.scanErrors.join("；")}</div> : null}
+            {!databaseWritable && diagnostics && <div className="library-empty">数据库原件已保留，扫描与写入任务不会启动。请先从数据目录复制原件并查看日志；应用不会自动重建。</div>}
             <div className="backend-health__actions">
+              <button className="secondary-button" disabled={busy !== null} onClick={() => void run("open-data", () => backend.diagnosticsOpenDirectory("data"))}>打开数据目录</button>
+              <button className="secondary-button" disabled={busy !== null} onClick={() => void run("open-logs", () => backend.diagnosticsOpenDirectory("logs"))}>打开日志目录</button>
               {status?.state === "uninstalled" ? (
                 <button className="primary-button primary-button--compact" disabled={busy !== null} onClick={installBackend}>{busy === "install" ? "正在安装…" : "一键安装后端"}</button>
               ) : (

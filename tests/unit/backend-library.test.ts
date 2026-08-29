@@ -32,6 +32,27 @@ describe("paged browser backend contract", () => {
     expect((await backend.listPlaylists()).some((playlist) => playlist.id === created.id)).toBe(false);
   });
 
+  it("persists playlist item moves in browser mode", async () => {
+    const sourceTracks = (await backend.libraryListTracks({ offset: 0, limit: 3 })).items;
+    const created = await backend.playlistCreate({ name: "Reorder playlist" });
+    await backend.playlistAddTracks({ playlistId: created.id, trackIds: sourceTracks.map((track) => track.id) });
+
+    await backend.playlistMoveItem({
+      playlistId: created.id,
+      fromPosition: 0,
+      toPosition: 2,
+      expectedTrackId: sourceTracks[0].id,
+    });
+
+    const detail = await backend.playlistGetItems({ playlistId: created.id, offset: 0, limit: 10 });
+    expect(detail.items.map((item) => item.track.id)).toEqual([
+      sourceTracks[1].id,
+      sourceTracks[2].id,
+      sourceTracks[0].id,
+    ]);
+    await backend.playlistDelete(created.id);
+  });
+
   it("rebuilds the browser heartbeat tail instead of returning a no-op mock", async () => {
     const before = await backend.queueGetPage({ offset: 0, limit: 50 });
     expect(before.items.length).toBeGreaterThan(1);

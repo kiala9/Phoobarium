@@ -1,0 +1,18 @@
+{
+  "type": "design",
+  "designSystems": [],
+  "primaryDesignSystem": null,
+  "assets": {
+    "Playlist Reorder Feedback": {
+      "versions": [
+        {
+          "path": "Playlist Reorder Feedback.html",
+          "createdAt": "2026-08-26T10:08:35.956Z",
+          "status": "approved"
+        }
+      ]
+    }
+  },
+  "createdAt": "2026-08-26T10:08:35.956Z",
+  "updatedAt": "2026-08-26T10:13:09.368Z"
+}

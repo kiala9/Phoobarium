@@ -101,15 +101,26 @@ export function PlaylistCard({ playlist, onOpen }: { playlist: Playlist; onOpen?
   const selected = playlist.systemView
     ? source?.type === "library" && source.view === playlist.systemView
     : source?.type === "playlist" && source.playlistId === playlist.id;
+  const capturePointerLocation = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.button === 0) onOpen?.(playlist);
+  };
+  const captureKeyboardLocation = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === "Enter" || event.key === " ") onOpen?.(playlist);
+  };
+  const openPlaylist = (event: React.MouseEvent<HTMLButtonElement>) => {
+    // Assistive-technology/programmatic clicks have no preceding pointer event.
+    if (event.detail === 0) onOpen?.(playlist);
+    playerActions.openPlaylist(playlist.id);
+  };
   return (
     <article aria-current={selected ? "true" : undefined} className={`media-card playlist-card ${playlist.systemView ? "is-system-playlist" : ""} ${selected ? "is-selected" : ""}`} data-context-id={playlist.id} data-context-title={playlist.name} data-context-type={playlist.systemView ? "system-playlist" : "playlist"}>
       <div className="media-card__cover-wrap">
-        <button aria-label={`打开歌单 ${playlist.name}`} className="media-card__open-cover" onClick={() => { onOpen?.(playlist); playerActions.openPlaylist(playlist.id); }}>
+        <button aria-label={`打开歌单 ${playlist.name}`} className="media-card__open-cover" onClick={openPlaylist} onKeyDown={captureKeyboardLocation} onPointerDown={capturePointerLocation}>
           <PlaylistArtwork playlist={playlist} />
         </button>
         <button aria-label={`播放歌单 ${playlist.name}`} className="media-card__play" onClick={() => playerActions.playSource(playbackSource)}><Icon name="play" size={18} /></button>
       </div>
-      <div className="media-card__title-row"><button className="media-card__open" onClick={() => { onOpen?.(playlist); playerActions.openPlaylist(playlist.id); }}>{playlist.name}</button>{!playlist.systemView && <MenuButton ariaLabel={`歌单操作：${playlist.name}`} items={playlistMenuItems(playlist)}><Icon name="more" size={16} /></MenuButton>}</div>
+      <div className="media-card__title-row"><button className="media-card__open" onClick={openPlaylist} onKeyDown={captureKeyboardLocation} onPointerDown={capturePointerLocation}>{playlist.name}</button>{!playlist.systemView && <MenuButton ariaLabel={`歌单操作：${playlist.name}`} items={playlistMenuItems(playlist)}><Icon name="more" size={16} /></MenuButton>}</div>
       <span>{playlist.subtitle}</span><small>{playlist.count} 首歌曲{playlist.playCount ? ` · 播放 ${formatCompactCount(playlist.playCount)}` : ""}</small>
     </article>
   );

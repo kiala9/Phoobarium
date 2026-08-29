@@ -75,8 +75,15 @@ class PhoobariumBridgeLifecycle : public initquit {
     options.capabilities.push_back("audio.replayGain");
     options.capabilities.push_back("audio.playbackOrder");
     options.capabilities.push_back("audio.playback");
+    options.capabilities.push_back("audio.buffering");
+    options.capabilities.push_back("audio.decoding");
+    options.capabilities.push_back("audio.decoding.inventory");
+    options.capabilities.push_back("audio.network");
+    options.capabilities.push_back("audio.advanced");
+    options.capabilities.push_back("audio.components");
     options.capabilities.push_back("audio.spectrum");
     options.capabilities.push_back("host.openPreferences");
+    options.capabilities.push_back("host.preferences.catalog");
 #endif
     runtime_ = std::make_unique<phoobarium::bridge::BridgeRuntime>(
         phoobarium::bridge::make_named_pipe_client_transport(), adapter_,

@@ -3,7 +3,10 @@ mod windows {
     use crate::{
         backend::BackendManager,
         commands, db,
-        models::{BridgeLifecycle, BridgeStatus, PlaybackStatus, PlayerState},
+        models::{
+            AudioSettings, AudioSettingsApplyResult, BridgeLifecycle, BridgeStatus, PlaybackStatus,
+            PlayerState,
+        },
         protocol::{read_client_frame, write_server_frame, ClientFrame, ServerFrame},
         rpc::{normalize_bridge_error_code, BridgeRpc},
         session::SessionDescriptor,
@@ -19,7 +22,7 @@ mod windows {
         ptr,
         sync::{
             atomic::{AtomicBool, AtomicU64, Ordering},
-            Arc,
+            Arc, OnceLock,
         },
         time::Duration,
     };
@@ -45,6 +48,20 @@ mod windows {
     const EXPECTED_BRIDGE_ARCHITECTURE: &str = "x64";
     const REQUIRED_BRIDGE_CAPABILITIES: &[&str] = &["bridge.core", "bridge.v2"];
     static PLAYER_REFRESH_REVISION: AtomicU64 = AtomicU64::new(0);
+    static LAST_CANONICAL_SYNC: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+    fn mark_canonical_sync() {
+        *LAST_CANONICAL_SYNC
+            .get_or_init(|| RwLock::new(None))
+            .write() = Some(chrono::Utc::now().to_rfc3339());
+    }
+
+    pub fn last_canonical_sync() -> Option<String> {
+        LAST_CANONICAL_SYNC
+            .get_or_init(|| RwLock::new(None))
+            .read()
+            .clone()
+    }
 
     fn should_retain_previous_position(status: &PlaybackStatus) -> bool {
         !matches!(status, PlaybackStatus::Stopped)
@@ -73,7 +90,14 @@ mod windows {
         "audio.replayGain",
         "audio.playbackOrder",
         "audio.playback",
+        "audio.buffering",
+        "audio.decoding",
+        "audio.decoding.inventory",
+        "audio.network",
+        "audio.advanced",
+        "audio.components",
         "host.openPreferences",
+        "host.preferences.catalog",
         "host.lifecycle",
     ];
 
@@ -458,6 +482,7 @@ mod windows {
             queue_mutation.clone(),
             rpc.clone(),
         );
+        request_audio_settings_refresh(app.clone(), rpc.clone());
 
         // A framed read must not be cancelled after consuming a partial prefix.
         // Keep reads uninterrupted and dedicate a task to the bounded writer queue.
@@ -509,10 +534,19 @@ mod windows {
                         message,
                         details.clone(),
                     ) {
-                        tracing::debug!(request_id = %id, ?details, "late bridge error");
+                        tracing::debug!(
+                            request_id = %id,
+                            details_present = !details.is_null(),
+                            "late bridge error"
+                        );
                     }
                 } else {
-                    tracing::warn!(code = %normalize_bridge_error_code(&code), %message, ?details, "bridge protocol error");
+                    tracing::warn!(
+                        code = %normalize_bridge_error_code(&code),
+                        message_bytes = message.len(),
+                        details_present = !details.is_null(),
+                        "bridge protocol error"
+                    );
                 }
             }
             ClientFrame::Event {
@@ -626,10 +660,231 @@ mod windows {
                         !matches!(next_player.status, crate::models::PlaybackStatus::Stopped);
                     *current = next_player.clone();
                     drop(current);
-                    let _ = app.emit("player-state", next_player);
+                    mark_canonical_sync();
+                    crate::tray::broadcast_player_state(&app, &next_player);
                 }
                 Err(error) => {
                     tracing::warn!(%error, "player.getState returned an invalid snapshot");
+                }
+            }
+        });
+    }
+
+    async fn run_live_fading_roundtrip(
+        rpc: &BridgeRpc,
+        original: &AudioSettings,
+    ) -> Result<AudioSettings, String> {
+        let timings = &original.output.fading_timings;
+        if !timings.supported || timings.constraints.step_ms == 0 {
+            return Err("Bridge did not expose writable Fading timings".into());
+        }
+        let current = timings.pause_stop.fade_in_ms;
+        let step = timings.constraints.step_ms;
+        let candidate = current
+            .checked_add(step)
+            .filter(|value| *value <= timings.constraints.max_ms)
+            .or_else(|| current.checked_sub(step))
+            .filter(|value| *value >= timings.constraints.min_ms)
+            .ok_or_else(|| "Fading constraints contain no reversible test value".to_string())?;
+
+        let mut changed_output = original.output.clone();
+        changed_output.fading_timings.pause_stop.fade_in_ms = candidate;
+        let changed_value = rpc
+            .call(
+                "audio.applySettings",
+                serde_json::json!({
+                    "revision": original.revision,
+                    "draft": { "output": changed_output },
+                }),
+            )
+            .await
+            .map_err(|error| format!("Fading test apply failed: {error}"))?;
+        let changed: AudioSettingsApplyResult = serde_json::from_value(changed_value)
+            .map_err(|error| format!("Fading test apply returned invalid JSON: {error}"))?;
+        if changed.settings.output.fading_timings.pause_stop.fade_in_ms != candidate
+            || changed.applied_groups != ["output"]
+        {
+            return Err(format!(
+                "Fading test apply readback mismatch: requested_pause_stop_in_ms={candidate}, actual_pause_stop_in_ms={}, applied_groups={:?}, revision={}",
+                changed
+                    .settings
+                    .output
+                    .fading_timings
+                    .pause_stop
+                    .fade_in_ms,
+                changed.applied_groups,
+                changed.settings.revision,
+            ));
+        }
+
+        let restored_value = rpc
+            .call(
+                "audio.applySettings",
+                serde_json::json!({
+                    "revision": changed.settings.revision,
+                    "draft": { "output": original.output.clone() },
+                }),
+            )
+            .await
+            .map_err(|error| format!("Fading test restore failed: {error}"))?;
+        let restored: AudioSettingsApplyResult = serde_json::from_value(restored_value)
+            .map_err(|error| format!("Fading test restore returned invalid JSON: {error}"))?;
+        if serde_json::to_value(&restored.settings.output).ok()
+            != serde_json::to_value(&original.output).ok()
+        {
+            return Err("Fading test restore readback did not match the preimage".into());
+        }
+        Ok(restored.settings)
+    }
+
+    async fn run_live_network_roundtrip(
+        rpc: &BridgeRpc,
+        original: &AudioSettings,
+    ) -> Result<AudioSettings, String> {
+        if !original.network.proxy.supported || !original.network.radio_song_titles.supported {
+            return Err("Bridge did not expose writable typed Networking settings".into());
+        }
+        let original_mode = original
+            .network
+            .proxy
+            .mode
+            .as_deref()
+            .ok_or_else(|| "Bridge returned no canonical proxy mode".to_string())?;
+        let candidate_mode = if original_mode == "system" {
+            "none"
+        } else {
+            "system"
+        };
+        let candidate_radio = !original.network.radio_song_titles.enabled;
+
+        let mut changed_network = original.network.clone();
+        changed_network.proxy.mode = Some(candidate_mode.into());
+        changed_network.radio_song_titles.enabled = candidate_radio;
+        let changed_value = rpc
+            .call(
+                "audio.applySettings",
+                serde_json::json!({
+                    "revision": original.revision,
+                    "draft": { "network": changed_network },
+                }),
+            )
+            .await
+            .map_err(|error| format!("Networking test apply failed: {error}"))?;
+        let changed: AudioSettingsApplyResult = serde_json::from_value(changed_value)
+            .map_err(|error| format!("Networking test apply returned invalid JSON: {error}"))?;
+        if changed.settings.network.proxy.mode.as_deref() != Some(candidate_mode)
+            || changed.settings.network.radio_song_titles.enabled != candidate_radio
+            || changed.applied_groups != ["network"]
+        {
+            return Err(format!(
+                "Networking test apply readback mismatch: requested_mode={candidate_mode}, actual_mode={:?}, requested_radio={candidate_radio}, actual_radio={}, applied_groups={:?}, revision={}",
+                changed.settings.network.proxy.mode,
+                changed.settings.network.radio_song_titles.enabled,
+                changed.applied_groups,
+                changed.settings.revision,
+            ));
+        }
+
+        let restored_value = rpc
+            .call(
+                "audio.applySettings",
+                serde_json::json!({
+                    "revision": changed.settings.revision,
+                    "draft": { "network": original.network.clone() },
+                }),
+            )
+            .await
+            .map_err(|error| format!("Networking test restore failed: {error}"))?;
+        let restored: AudioSettingsApplyResult = serde_json::from_value(restored_value)
+            .map_err(|error| format!("Networking test restore returned invalid JSON: {error}"))?;
+        if serde_json::to_value(&restored.settings.network).ok()
+            != serde_json::to_value(&original.network).ok()
+        {
+            return Err("Networking test restore readback did not match the preimage".into());
+        }
+        Ok(restored.settings)
+    }
+
+    fn request_audio_settings_refresh(app: AppHandle, rpc: BridgeRpc) {
+        tauri::async_runtime::spawn(async move {
+            if !rpc.supports("audio.settings.read") && !rpc.supports("audio.read") {
+                tracing::warn!(
+                    "skipping canonical audio settings refresh because the Bridge did not negotiate read capability"
+                );
+                return;
+            }
+            match rpc.call("audio.getSettings", serde_json::json!({})).await {
+                Ok(settings_value) => match serde_json::from_value::<AudioSettings>(settings_value)
+                {
+                    Ok(mut settings)
+                        if settings.schema_version >= 2 && !settings.capabilities.is_empty() =>
+                    {
+                        let live_roundtrip = std::env::var_os("PHOOBARIUM_TEST_ISOLATED")
+                            .as_deref()
+                            == Some("1".as_ref())
+                            && std::env::var_os("PHOOBARIUM_LIVE_SETTINGS_ROUNDTRIP").as_deref()
+                                == Some("1".as_ref());
+                        if live_roundtrip {
+                            match run_live_fading_roundtrip(&rpc, &settings).await {
+                                Ok(restored) => {
+                                    settings = restored;
+                                    append_operational_log(
+                                        "live Fading settings roundtrip restored",
+                                    );
+                                }
+                                Err(error) => {
+                                    append_operational_log(&format!(
+                                        "live Fading settings roundtrip failed: {error}"
+                                    ));
+                                }
+                            }
+                            match run_live_network_roundtrip(&rpc, &settings).await {
+                                Ok(restored) => {
+                                    settings = restored;
+                                    append_operational_log(
+                                        "live Networking settings roundtrip restored",
+                                    );
+                                }
+                                Err(error) => {
+                                    append_operational_log(&format!(
+                                        "live Networking settings roundtrip failed: {error}"
+                                    ));
+                                }
+                            }
+                        }
+                        append_operational_log(&format!(
+                            "canonical audio settings refreshed: schema={}, capabilities={}, output_devices={}, playback_orders={}, components={}, advanced_entries={}, decoders={}, preference_pages={}, advanced_writable={}, fading_timings={}, typed_network={}",
+                            settings.schema_version,
+                            settings.capabilities.len(),
+                            settings.output.devices.len(),
+                            settings.playback.orders.len(),
+                            settings.components.len(),
+                            settings.advanced.entries.len(),
+                            settings.decoding.decoders.len(),
+                            settings.native_preferences.len(),
+                            settings
+                                .advanced
+                                .entries
+                                .iter()
+                                .any(|entry| entry.validated && entry.writable),
+                            settings.output.fading_timings.supported,
+                            settings.network.proxy.supported
+                                && settings.network.radio_song_titles.supported,
+                        ));
+                        mark_canonical_sync();
+                        let _ = app.emit("audio-settings", settings);
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            "audio.getSettings returned an unsupported or capability-empty canonical snapshot"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "audio.getSettings returned an invalid canonical snapshot");
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "could not refresh canonical audio settings after Bridge connection");
                 }
             }
         });
@@ -696,7 +951,7 @@ mod windows {
                         total = snapshot.queue_total,
                         "restored the Phoobarium queue after Bridge connection"
                     );
-                    let _ = app.emit("player-state", snapshot);
+                    crate::tray::broadcast_player_state(&app, &snapshot);
                 }
                 Err(error) => {
                     tracing::warn!(%error, "could not restore the Phoobarium queue after Bridge connection");
@@ -912,9 +1167,7 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub use windows::spawn;
-#[cfg(windows)]
-pub use windows::spawn_migration_endpoint;
+pub use windows::{last_canonical_sync, spawn, spawn_migration_endpoint};
 
 #[cfg(not(windows))]
 pub fn spawn(
@@ -937,4 +1190,9 @@ pub fn spawn_migration_endpoint(
     _rpc: crate::rpc::BridgeRpc,
     _shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+}
+
+#[cfg(not(windows))]
+pub fn last_canonical_sync() -> Option<String> {
+    None
 }

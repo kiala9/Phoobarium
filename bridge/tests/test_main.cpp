@@ -16,6 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -364,6 +365,11 @@ void test_runtime_transport_contract() {
   TemporaryDirectory temporary;
   const auto session_path = write_session_file(
       temporary.path(), R"(\\.\pipe\phoobarium-next-runtime-test)");
+  const auto diagnostic_path = temporary.path() / "bridge.log";
+  {
+    std::ofstream stale(diagnostic_path, std::ios::binary | std::ios::trunc);
+    stale << std::string(300 * 1024, 'x');
+  }
 
   auto transport = std::make_unique<ScriptedTransport>();
   auto* scripted = transport.get();
@@ -400,6 +406,17 @@ void test_runtime_transport_contract() {
   CHECK(pong.payload_as_string() ==
         R"({"v":2,"type":"pong","seq":1,"id":"ping-1"})");
   runtime.stop();
+
+  std::ifstream diagnostic(diagnostic_path, std::ios::binary);
+  const std::string diagnostic_text{
+      std::istreambuf_iterator<char>(diagnostic),
+      std::istreambuf_iterator<char>()};
+  CHECK(diagnostic_text.size() < 256 * 1024);
+  CHECK(diagnostic_text.find("bridge runtime started") != std::string::npos);
+  CHECK(diagnostic_text.find("WELCOME accepted") != std::string::npos);
+  CHECK(diagnostic_text.find(session_path.string()) == std::string::npos);
+  CHECK(diagnostic_text.find("state-1") == std::string::npos);
+  CHECK(diagnostic_text.find("player.getState") == std::string::npos);
 }
 
 }  // namespace

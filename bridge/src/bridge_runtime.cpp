@@ -40,10 +40,32 @@ void wait_before_reconnect(std::stop_token stop,
 void append_runtime_diagnostic(const std::filesystem::path &session_file,
                                std::string_view message) noexcept {
   try {
+    constexpr std::uintmax_t kMaximumDiagnosticBytes = 256 * 1024;
+    constexpr std::size_t kMaximumDiagnosticLine = 512;
+    std::filesystem::create_directories(session_file.parent_path());
+    const auto path = session_file.parent_path() / "bridge.log";
+    std::error_code size_error;
+    const auto current_size = std::filesystem::file_size(path, size_error);
+    const auto mode = !size_error && current_size >= kMaximumDiagnosticBytes
+                          ? std::ios::binary | std::ios::trunc
+                          : std::ios::binary | std::ios::app;
+    std::ofstream output(path, mode);
+    std::string safe_line;
+    safe_line.reserve(std::min(message.size(), kMaximumDiagnosticLine));
+    for (const auto character : message) {
+      if (safe_line.size() >= kMaximumDiagnosticLine) break;
+      safe_line.push_back(character == '\r' || character == '\n' ? ' ' : character);
+    }
+    output << safe_line << '\n';
+  } catch (...) {
+  }
+}
+
+void reset_runtime_diagnostic(const std::filesystem::path &session_file) noexcept {
+  try {
     std::filesystem::create_directories(session_file.parent_path());
     std::ofstream output(session_file.parent_path() / "bridge.log",
-                         std::ios::binary | std::ios::app);
-    output << message << '\n';
+                         std::ios::binary | std::ios::trunc);
   } catch (...) {
   }
 }
@@ -75,6 +97,7 @@ void BridgeRuntime::start() {
     return;
   }
   sequence_.store(0);
+  reset_runtime_diagnostic(options_.session_file);
   adapter_.attach(*this);
   try {
     io_thread_ = std::jthread([this](std::stop_token stop) { io_loop(stop); });
@@ -107,10 +130,8 @@ SessionInfo BridgeRuntime::session() const {
 
 void BridgeRuntime::respond(std::string_view request_id,
                             std::string_view result_json) {
-  if (send_json(FrameKind::Response, make_response(request_id, result_json))) {
-    append_runtime_diagnostic(options_.session_file,
-                              "response sent: " + std::string(request_id));
-  }
+  static_cast<void>(
+      send_json(FrameKind::Response, make_response(request_id, result_json)));
 }
 
 void BridgeRuntime::fail(std::string_view request_id, ErrorCode code,
@@ -118,8 +139,7 @@ void BridgeRuntime::fail(std::string_view request_id, ErrorCode code,
                          std::string_view details_json) {
   if (send_json(FrameKind::Error,
                 make_error(request_id, code, message, details_json))) {
-    append_runtime_diagnostic(options_.session_file,
-                              "error sent: " + std::string(message));
+    append_runtime_diagnostic(options_.session_file, "error response sent");
   }
 }
 
@@ -158,9 +178,7 @@ void BridgeRuntime::publish_binary(std::uint64_t sequence,
 void BridgeRuntime::io_loop(std::stop_token stop) {
   std::string last_error;
   bool session_reported = false;
-  append_runtime_diagnostic(options_.session_file,
-                            "bridge runtime started; session=" +
-                                options_.session_file.string());
+  append_runtime_diagnostic(options_.session_file, "bridge runtime started");
   while (!stop.stop_requested()) {
     try {
       auto discovered = discover_session(options_.session_file);
@@ -212,7 +230,8 @@ void BridgeRuntime::io_loop(std::stop_token stop) {
       // broken deployment can be diagnosed without flooding the user's disk.
       if (last_error != error.what()) {
         last_error = error.what();
-        append_runtime_diagnostic(options_.session_file, last_error);
+        append_runtime_diagnostic(options_.session_file,
+                                  "bridge connection attempt failed");
       }
     }
 
@@ -244,8 +263,6 @@ void BridgeRuntime::handle_frame(const Frame &frame, bool &welcomed) {
   switch (frame.kind) {
   case FrameKind::Request: {
     auto request = parse_request(json);
-    append_runtime_diagnostic(options_.session_file,
-                              "request received: " + request.method);
     adapter_.handle_request(std::move(request));
   }
     return;
@@ -291,11 +308,6 @@ bool BridgeRuntime::send_frame(const Frame &frame) {
     std::scoped_lock lock(write_mutex_);
     if (connected_.load()) {
       transport_->write_all(packet);
-      append_runtime_diagnostic(
-          options_.session_file,
-          "frame write completed: kind=" +
-              std::to_string(static_cast<unsigned>(frame.kind)) +
-              " bytes=" + std::to_string(packet.size()));
     } else {
       append_runtime_diagnostic(
           options_.session_file,
@@ -303,10 +315,8 @@ bool BridgeRuntime::send_frame(const Frame &frame) {
       return false;
     }
     return true;
-  } catch (const std::exception &error) {
-    append_runtime_diagnostic(options_.session_file,
-                              "frame write failed: " +
-                                  std::string(error.what()));
+  } catch (const std::exception &) {
+    append_runtime_diagnostic(options_.session_file, "frame write failed");
     connected_.store(false);
     transport_->close();
     return false;

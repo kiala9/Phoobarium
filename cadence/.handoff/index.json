@@ -28,5 +28,11 @@
     "created_at": "2026-08-06T22:10:00+08:00",
     "topic": "继续播放列表 MRU 重写 — 顺序/超5/失踪垫底",
     "path": "cadence/.handoff/20260806T221000+0800-continue-play-mru.md"
+  },
+  {
+    "handoff_id": "20260812T123705+0800",
+    "created_at": "2026-08-12T12:37:05+08:00",
+    "topic": "“懂你”推荐与全局音乐 Assistant 方向交接",
+    "path": "cadence/.handoff/20260812T123705+0800.md"
   }
 ]

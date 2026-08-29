@@ -52,4 +52,36 @@ describe("Tauri playback persistence contract", () => {
       },
     ]);
   });
+
+  it("sends playlist moves to the persistent Rust command", async () => {
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { crypto: globalThis.crypto },
+      writable: true,
+    });
+    const calls: Array<{ command: string; args: unknown }> = [];
+    mockIPC((command, args) => {
+      calls.push({ command, args });
+      return undefined;
+    });
+
+    await backend.playlistMoveItem({
+      playlistId: "playlist-1",
+      fromPosition: 4,
+      toPosition: 1,
+      expectedTrackId: "track-5",
+    });
+
+    expect(calls).toEqual([
+      {
+        command: "playlist_move_item",
+        args: {
+          playlistId: "playlist-1",
+          fromPosition: 4,
+          toPosition: 1,
+          expectedTrackId: "track-5",
+        },
+      },
+    ]);
+  });
 });

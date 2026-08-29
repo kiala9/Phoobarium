@@ -181,7 +181,10 @@ Legacy migration reads:
 Host:
 
 - `host.exit`
-- `host.openPreferences`
+- `host.openPreferences` — accepts a legacy typed `page` alias (`output`,
+  `dsp`, `playback`, `components`, `decoding`, `advanced`) or a `pageGuid` from
+  the current `nativePreferences` catalog. Arbitrary, hidden, and stale GUIDs
+  are rejected rather than falling back to the wrong page.
 - `host.showNativeUi`, `host.hideNativeUi`
 
 Audio settings:
@@ -191,14 +194,49 @@ Audio settings:
   `fftSize` (256–4096). The response contains `available`, normalized `bands`
   in the 0–1 range, `sampleRate`, and the effective `fftSize`; unavailable
   backlog returns a zero frame instead of synthetic production data.
-- `audio.getSettings` — returns the current output, DSP chain/presets,
-  ReplayGain, and playback-order settings plus a monotonic `revision` and
-  negotiated `capabilities`. Output is normalized as `output.current`, DSP as
-  `chain`/`available`/`presets`, and playback as `orders`/`activeOrderId`.
+- `audio.getSettings` — returns `schemaVersion: 2`, a monotonic `revision`,
+  negotiated `capabilities`, strict per-group `groupAccess`, and the canonical
+  `output`, `dsp`, `replayGain`, `playback`, `buffering`, `decoding`, `network`,
+  `advanced`, and read-only `components` groups, plus a read-only
+  `nativePreferences` page catalog. `decoding.decoders` is the real ordered
+  `input_manager_v3` inventory with enabled state, priority, and optional
+  decoder Preferences GUID. Empty capabilities never imply
+  write access. Advanced entries carry stable GUID/parent/path, type, current
+  and default values, validation/write flags, constraints, and
+  `none|playback|backend` restart impact. Components carry file, name, version,
+  load status, and optional failure reason.
 - `audio.applySettings` — applies the normalized `settings` object when
   `revision` matches the current snapshot. The legacy `draft` key is accepted
-  as an input alias. A stale revision fails with `STATE_CONFLICT`; service
-  failures attempt a complete rollback and report `rolledBack` in error details.
+  as an input alias. Each supplied key must be a complete writable group. The
+  Bridge validates and materializes all requested values, captures every
+  touched SDK preimage, commits in deterministic order with output last, then
+  reads back every group before advancing the revision. Any validation, setter,
+  or readback failure restores and verifies all touched preimages. A stale
+  revision fails with `STATE_CONFLICT`; other failures report `rolledBack` and
+  `degraded` in error details. Success returns canonical `settings`, exact
+  `appliedGroups`, and `restartRequired` (`none|playback|backend`).
+- Built-in Equalizer parameters are typed as exactly 18 whole-dB values in
+  `[-20,20]`. Version-sensitive Advanced writes are permitted only when the
+  runtime reports either official 2.25.10 version-string form (`2.25.10` or
+  `foobar2000 v2.25.10`); previews and unknown versions remain readable but
+  those writes are disabled. The SDK exposes decoder order and enabled state
+  without a setter, so that inventory is intentionally read-only.
+  `outputCoreConfig_t` exposes the global fading enable flag; the six
+  pause/stop, seek and manual-track-change fade durations use an explicit
+  2.25.10-only `configStore` allowlist. They are integer milliseconds in the
+  `0..=10000` range with a 10 ms step, and participate in the same preimage,
+  readback and full-group rollback transaction. Networking uses the same pinned
+  transaction for the typed proxy mode (`none|system|manual`) and radio-song-
+  title toggle. `network.proxy.manualAddressConfigured` is only a boolean;
+  proxy addresses, usernames, passwords, and Saved Password contents never
+  cross the Bridge. Selecting manual mode is rejected until an address has been
+  configured in foobar's native Networking page. The per-device DSP/bit-depth
+  table remains partial and deep-links to the exact native page. Third-party
+  Preferences HWNDs require a dedicated adapter and
+  otherwise use `audio.openPreferences`.
+  Output buffer length mirrors the 2.25.10 native slider at `50..=30000` ms in
+  10 ms steps; complete Output-group validation accepts existing values across
+  that full range before applying an unrelated Fading change.
 - `audio.openPreferences` — opens the native foobar preferences page for
   component-specific options that Bridge v2 cannot model.
 

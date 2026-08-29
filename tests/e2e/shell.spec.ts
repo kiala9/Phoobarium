@@ -198,6 +198,41 @@ test.describe("desktop shell smoke", () => {
     await expect(page.locator(".now-playing__meta strong")).toHaveText(before);
   });
 
+  test("reorders a private playlist by drag and keeps the order after reopening", async ({ page }) => {
+    await page.getByTestId("nav-playlists").click();
+    const card = page.locator(".playlist-card:not(.is-system-playlist)").first();
+    const playlistId = await card.getAttribute("data-context-id");
+    expect(playlistId).toBeTruthy();
+    await card.locator(".media-card__open").click();
+
+    const rows = page.locator(".playlist-song-row");
+    await expect(rows.nth(2)).toBeVisible();
+    const firstTitle = await rows.nth(0).locator(".song-row__title strong").innerText();
+    const secondTitle = await rows.nth(1).locator(".song-row__title strong").innerText();
+    const thirdTitle = await rows.nth(2).locator(".song-row__title strong").innerText();
+    const thirdRowBox = await rows.nth(2).boundingBox();
+    expect(thirdRowBox).not.toBeNull();
+    await rows.nth(0).locator(".playlist-song-row__drag").dragTo(rows.nth(2), {
+      targetPosition: { x: 48, y: Math.max(1, thirdRowBox!.height - 3) },
+    });
+
+    await expect(rows.nth(0).locator(".song-row__title strong")).toHaveText(secondTitle);
+    await expect(rows.nth(1).locator(".song-row__title strong")).toHaveText(thirdTitle);
+    await expect(rows.nth(2).locator(".song-row__title strong")).toHaveText(firstTitle);
+    await expect(rows.nth(2)).toHaveClass(/is-reorder-confirmed/);
+    await expect(rows.nth(2)).not.toHaveClass(/is-reorder-confirmed/);
+
+    await page.getByRole("button", { name: "返回歌单" }).click();
+    await page.locator(`[data-context-id="${playlistId}"] .media-card__open`).click();
+    const reopenedRows = page.locator(".playlist-song-row");
+    await expect(reopenedRows.nth(2).locator(".song-row__title strong")).toHaveText(firstTitle);
+
+    await reopenedRows.nth(2).locator(".playlist-song-row__drag").press("ArrowUp");
+    await expect(reopenedRows.nth(1).locator(".song-row__title strong")).toHaveText(firstTitle);
+    await expect(reopenedRows.nth(1)).toHaveClass(/is-reorder-confirmed/);
+    await expect(reopenedRows.nth(1).locator(".playlist-song-row__drag")).toBeFocused();
+  });
+
   test("centers artist names independently from the adjacent action menu", async ({ page }) => {
     await page.getByTestId("nav-artists").click();
     const artistPage = page.getByTestId("page-artists");
@@ -347,16 +382,29 @@ test.describe("desktop shell smoke", () => {
     await page.getByTestId("nav-playlists").click();
     const playlistPage = page.getByTestId("page-playlists");
     const scroller = page.locator(".content-scroll");
-    await expect(playlistPage.locator(".playlist-card").last()).toBeVisible();
+    const targetCard = playlistPage.locator(".playlist-card").last();
+    await expect(targetCard).toBeVisible();
     await scroller.evaluate((element) => { element.scrollTop = element.scrollHeight; });
     const before = await scroller.evaluate((element) => element.scrollTop);
+    const beforeAnchorOffset = await targetCard.evaluate((element) => {
+      const container = element.closest<HTMLElement>(".content-scroll");
+      if (!container) throw new Error("playlist scroller missing");
+      return element.getBoundingClientRect().top - container.getBoundingClientRect().top;
+    });
     expect(before).toBeGreaterThan(0);
 
-    await playlistPage.locator(".playlist-card .media-card__open").last().click();
+    await targetCard.locator(".media-card__open").click();
     await expect(page.getByTestId("page-playlist-detail")).toBeVisible();
     await page.getByRole("button", { name: "返回歌单" }).click();
     await expect(playlistPage).toBeVisible();
-    await expect.poll(async () => Math.abs((await scroller.evaluate((element) => element.scrollTop)) - before)).toBeLessThanOrEqual(1);
+    await expect.poll(async () => {
+      const afterAnchorOffset = await targetCard.evaluate((element) => {
+        const container = element.closest<HTMLElement>(".content-scroll");
+        if (!container) throw new Error("playlist scroller missing");
+        return element.getBoundingClientRect().top - container.getBoundingClientRect().top;
+      });
+      return Math.abs(afterAnchorOffset - beforeAnchorOffset);
+    }).toBeLessThanOrEqual(1);
   });
 
   test("locates the current track in the visible sort and dismisses the notice", async ({ page }) => {
@@ -433,6 +481,7 @@ test.describe("desktop shell smoke", () => {
 
     const favoritesPage = page.getByTestId("page-playlist-detail");
     await expect(favoritesPage.getByRole("heading", { name: "我最喜欢的歌曲" })).toBeVisible();
+    await expect(favoritesPage.locator(".playlist-song-row__drag")).toHaveCount(0);
     const favoriteRow = favoritesPage.locator(`.song-row[data-track-id="${trackId}"]`);
     await expect(favoriteRow).toBeVisible();
     await favoriteRow.getByRole("button", { name: "取消收藏", exact: true }).click();

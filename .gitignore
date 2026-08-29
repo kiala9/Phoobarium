@@ -23,6 +23,12 @@ bridge/out
 *.sqlite-wal
 *.local
 
+# Local development state and credentials
+.codex-dev/
+.env
+.env.*
+!.env.example
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
