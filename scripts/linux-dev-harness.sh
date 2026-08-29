@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Start (or attach to) the Linux Phoobarium development harness.
 #
-# tmux sessions:
-#   phoobarium-vite   Vite frontend on :1420
-#   phoobarium-mock   mock-bridge (Unix socket client)
-#   phoobarium-tauri  `cargo tauri dev` / compiled app
+# tmux sessions (portal conf /exec-daemon/tmux.portal.conf):
+#   phoobarium-vite   Vite frontend on :1420 (skipped if already up)
+#   phoobarium-mock   mock-bridge Unix-socket client
+#   phoobarium-tauri  `tauri dev` desktop app
 #
 # Usage:
 #   scripts/linux-dev-harness.sh start
@@ -35,11 +35,21 @@ tmux_cmd() {
 
 ensure_session() {
   local name="$1"
-  shift
   if tmux_cmd has-session -t "=$name" 2>/dev/null; then
     return 0
   fi
-  tmux_cmd new-session -d -s "$name" -c "$ROOT" -- "$@"
+  tmux_cmd new-session -d -s "$name" -c "$ROOT" -- "${SHELL:-bash}" -l
+}
+
+send() {
+  local name="$1"
+  shift
+  tmux_cmd send-keys -t "$name:0.0" "$*" C-m
+}
+
+vite_up() {
+  curl -sf -o /dev/null --max-time 1 http://localhost:1420/ || \
+    curl -g -sf -o /dev/null --max-time 1 http://[::1]:1420/
 }
 
 start_all() {
@@ -54,20 +64,25 @@ start_all() {
     cargo build --manifest-path "$ROOT/src-tauri/Cargo.toml" --bin mock-bridge
   fi
 
-  ensure_session phoobarium-mock bash -lc "export PHOOBARIUM_DATA_ROOT='$DATA_ROOT' PHOOBARIUM_SESSION_FILE='$DATA_ROOT/run/session.json' PHOOBARIUM_MOCK_SPEED='${PHOOBARIUM_MOCK_SPEED}'; cd '$ROOT' && until [[ -f \"\$PHOOBARIUM_SESSION_FILE\" ]]; do sleep 0.2; done; exec '$ROOT/src-tauri/target/debug/mock-bridge'"
-  if curl -sf -o /dev/null --max-time 1 http://127.0.0.1:1420/; then
-    ensure_session phoobarium-tauri bash -lc "export DISPLAY='${DISPLAY}' GDK_BACKEND='${GDK_BACKEND}' WEBKIT_DISABLE_COMPOSITING_MODE='${WEBKIT_DISABLE_COMPOSITING_MODE}' PHOOBARIUM_DATA_ROOT='$DATA_ROOT' PHOOBARIUM_HARNESS=1 RUST_LOG='${RUST_LOG}'; cd '$ROOT' && exec pnpm exec tauri dev --no-dev-server-wait --config '{\"build\":{\"beforeDevCommand\":\"\"}}'"
+  ensure_session phoobarium-mock
+  send phoobarium-mock "export PHOOBARIUM_DATA_ROOT='$DATA_ROOT' PHOOBARIUM_SESSION_FILE='$DATA_ROOT/run/session.json' PHOOBARIUM_MOCK_SPEED='${PHOOBARIUM_MOCK_SPEED}'; until [[ -f \"\$PHOOBARIUM_SESSION_FILE\" ]]; do sleep 0.2; done; echo session-file-ready; exec '$ROOT/src-tauri/target/debug/mock-bridge'"
+
+  if vite_up; then
+    echo "vite already running on :1420"
   else
-    ensure_session phoobarium-vite bash -lc "cd '$ROOT' && pnpm dev"
-    ensure_session phoobarium-tauri bash -lc "export DISPLAY='${DISPLAY}' GDK_BACKEND='${GDK_BACKEND}' WEBKIT_DISABLE_COMPOSITING_MODE='${WEBKIT_DISABLE_COMPOSITING_MODE}' PHOOBARIUM_DATA_ROOT='$DATA_ROOT' PHOOBARIUM_HARNESS=1 RUST_LOG='${RUST_LOG}'; cd '$ROOT' && exec pnpm exec tauri dev --no-dev-server-wait --config '{\"build\":{\"beforeDevCommand\":\"\"}}'"
+    ensure_session phoobarium-vite
+    send phoobarium-vite "cd '$ROOT' && pnpm dev"
   fi
+
+  ensure_session phoobarium-tauri
+  send phoobarium-tauri "cd '$ROOT' && export DISPLAY='${DISPLAY}' GDK_BACKEND='${GDK_BACKEND}' WEBKIT_DISABLE_COMPOSITING_MODE='${WEBKIT_DISABLE_COMPOSITING_MODE}' PHOOBARIUM_DATA_ROOT='$DATA_ROOT' PHOOBARIUM_HARNESS=1 RUST_LOG='${RUST_LOG}' && pnpm exec tauri dev --no-dev-server-wait --config '{\"build\":{\"beforeDevCommand\":\"\"}}'"
 
   echo "started:"
   echo "  DISPLAY=$DISPLAY"
   echo "  PHOOBARIUM_DATA_ROOT=$DATA_ROOT"
   echo "  PHOOBARIUM_TEST_LIBRARY=$LIBRARY"
   echo "  PHOOBARIUM_MOCK_SPEED=$PHOOBARIUM_MOCK_SPEED"
-  echo "  tmux sessions: phoobarium-vite, phoobarium-mock, phoobarium-tauri"
+  echo "  tmux sessions: phoobarium-vite (optional), phoobarium-mock, phoobarium-tauri"
   echo "  harness socket: $DATA_ROOT/run/harness.sock"
   echo "  ledger: $DATA_ROOT/data/event-ledger.sqlite3"
 }
@@ -82,9 +97,9 @@ status_all() {
 
 logs_all() {
   echo "=== phoobarium-tauri ==="
-  tmux_cmd capture-pane -pt phoobarium-tauri -S -80 || true
+  tmux_cmd capture-pane -pt phoobarium-tauri:0.0 -S -80 || true
   echo "=== phoobarium-mock ==="
-  tmux_cmd capture-pane -pt phoobarium-mock -S -40 || true
+  tmux_cmd capture-pane -pt phoobarium-mock:0.0 -S -40 || true
 }
 
 case "${1:-start}" in

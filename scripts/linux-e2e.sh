@@ -84,6 +84,9 @@ echo "== queue after playContext =="
 
 echo "== force refresh (replaced_batch_id) =="
 "${RPC[@]}" queue.maybeExtend "{\"currentTrackId\":\"$START_ID\",\"force\":true}" --timeout 60 | tee "$EVIDENCE/queue_force_extend.json"
+CURRENT_ID=$("${RPC[@]}" player.getState --timeout 30 | python3 -c 'import json,sys; print((json.load(sys.stdin).get("track") or {}).get("id") or "")')
+echo "second force seed $CURRENT_ID"
+"${RPC[@]}" queue.maybeExtend "{\"currentTrackId\":\"${CURRENT_ID:-$START_ID}\",\"force\":true}" --timeout 60 | tee "$EVIDENCE/queue_force_extend_2.json"
 "${RPC[@]}" queue.page '{"offset":0,"limit":80}' --timeout 30 | tee "$EVIDENCE/queue_after_force.json"
 
 python3 - "$EVIDENCE/queue_after_force.json" <<'PY'
