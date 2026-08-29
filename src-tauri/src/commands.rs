@@ -2,7 +2,7 @@ use crate::{
     artwork, cache_admin, db, equalizer_presets,
     error::{ApiError, ApiResult},
     foobar::{self, BridgeInstallResult, NativeUiResult},
-    lyrics,
+    heartbeat, lyrics,
     models::{
         AlbumPage, ArtistPage, AudioNativePreferencesResult, AudioSettings,
         AudioSettingsApplyResult, AudioSpectrum, BackendDiagnostics, BackendInstallResult,
@@ -1455,8 +1455,13 @@ pub async fn queue_maybe_extend(
         recent.iter().cloned().collect::<Vec<_>>()
     };
     let excluded = heartbeat_excluded_track_ids(&track_ids, current_index, &recent, force);
-    let candidates =
-        db::similar_track_candidates(&state.database.lock(), &current_track_id, &excluded, 30)?;
+    let seeds = heartbeat_session_seed_ids(&recent, &current_track_id);
+    let candidates = db::similar_track_candidates(
+        &state.database.lock(),
+        &seeds,
+        &excluded,
+        heartbeat::HEARTBEAT_CANDIDATE_LIMIT,
+    )?;
     if candidates.is_empty() {
         return Err(ApiError::new("NOT_FOUND", "媒体库中没有找到新的相似歌曲"));
     }
@@ -1591,6 +1596,10 @@ fn heartbeat_excluded_track_ids(
     excluded
 }
 
+fn heartbeat_session_seed_ids(recent_track_ids: &[String], current_track_id: &str) -> Vec<String> {
+    heartbeat::session_seed_ids(recent_track_ids, current_track_id)
+}
+
 fn heartbeat_seed_queue(track_ids: &[String], current_track_id: &str) -> (Vec<String>, usize) {
     match track_ids.iter().position(|id| id == current_track_id) {
         Some(index) => (track_ids.to_vec(), index),
@@ -1651,8 +1660,13 @@ pub async fn player_play_context(
             }
             recent.iter().cloned().collect::<Vec<_>>()
         };
-        let candidates =
-            db::similar_track_candidates(&state.database.lock(), &seed_track_id, &recent, 30)?;
+        let seeds = heartbeat_session_seed_ids(&recent, &seed_track_id);
+        let candidates = db::similar_track_candidates(
+            &state.database.lock(),
+            &seeds,
+            &recent,
+            heartbeat::HEARTBEAT_CANDIDATE_LIMIT,
+        )?;
         (heartbeat_queue_from_seed(seed_track_id, candidates), 0_u64)
     } else {
         (source_track_ids, source_start_index as u64)
@@ -2561,6 +2575,20 @@ mod command_tests {
             heartbeat_excluded_track_ids(&queue, 1, &recent, false),
             ["past", "current", "future-a", "future-b", "recent"]
         );
+    }
+
+    #[test]
+    fn heartbeat_session_seeds_take_the_last_three_recent_tracks() {
+        let recent = ["older", "mid", "prev", "current"].map(str::to_owned);
+        assert_eq!(
+            heartbeat_session_seed_ids(&recent, "current"),
+            ["mid", "prev", "current"]
+        );
+        assert_eq!(
+            heartbeat_session_seed_ids(&["a".into(), "b".into()], "playing"),
+            ["a", "b", "playing"]
+        );
+        assert_eq!(heartbeat_session_seed_ids(&[], "solo"), ["solo"]);
     }
 
     #[test]
