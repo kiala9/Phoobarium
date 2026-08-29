@@ -1863,9 +1863,21 @@ pub async fn library_add_root(state: State<'_, AppState>) -> ApiResult<Option<Li
     else {
         return Ok(None);
     };
-    let root = db::add_library_root(&state.database.lock(), &path)?;
+    Ok(Some(add_library_root_at(&state, &path)?))
+}
+
+/// Adds a media root from an explicit filesystem path (Linux harness / automation).
+/// The folder-picker command remains the production UI entry; this does not
+/// change Windows picker behavior.
+#[tauri::command(rename_all = "camelCase")]
+pub fn library_add_root_path(path: String, state: State<'_, AppState>) -> ApiResult<LibraryRoot> {
+    add_library_root_at(&state, Path::new(&path))
+}
+
+fn add_library_root_at(state: &State<'_, AppState>, path: &Path) -> ApiResult<LibraryRoot> {
+    let root = db::add_library_root(&state.database.lock(), path)?;
     state.scanner.refresh_watchers()?;
-    Ok(Some(root))
+    Ok(root)
 }
 
 #[tauri::command(rename_all = "camelCase")]

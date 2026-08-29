@@ -260,6 +260,166 @@ where
     }
 }
 
+/// Frames the Bridge client writes. Used by the Linux mock-bridge harness.
+pub async fn write_client_frame<W>(writer: &mut W, frame: &ClientFrame) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    match frame {
+        ClientFrame::Hello {
+            protocol_version,
+            token,
+            client,
+            backend_instance_id,
+            bridge_version,
+            foobar_version,
+            architecture,
+            capabilities,
+        } => {
+            write_raw_frame(
+                writer,
+                kind::HELLO,
+                &HelloWriteEnvelope {
+                    v: *protocol_version,
+                    message_type: "hello",
+                    token,
+                    client,
+                    backend_instance_id,
+                    bridge_version,
+                    foobar_version,
+                    architecture,
+                    capabilities,
+                },
+            )
+            .await
+        }
+        ClientFrame::Response { id, result } => {
+            write_raw_frame(
+                writer,
+                kind::RESPONSE,
+                &ResponseWriteEnvelope {
+                    v: PROTOCOL_VERSION,
+                    message_type: "response",
+                    id,
+                    ok: true,
+                    result,
+                },
+            )
+            .await
+        }
+        ClientFrame::Event {
+            sequence,
+            event,
+            data,
+        } => {
+            write_raw_frame(
+                writer,
+                kind::EVENT,
+                &EventWriteEnvelope {
+                    v: PROTOCOL_VERSION,
+                    message_type: "event",
+                    sequence: *sequence,
+                    event,
+                    data,
+                },
+            )
+            .await
+        }
+        ClientFrame::Pong { sequence, id } => {
+            write_raw_frame(
+                writer,
+                kind::PONG,
+                &PongWriteEnvelope {
+                    v: PROTOCOL_VERSION,
+                    message_type: "pong",
+                    sequence: *sequence,
+                    id,
+                },
+            )
+            .await
+        }
+        ClientFrame::Binary { bytes } => {
+            if bytes.len() > MAX_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "serialized frame is too large",
+                ));
+            }
+            writer.write_u32_le(bytes.len() as u32).await?;
+            writer.write_u8(kind::BINARY).await?;
+            writer.write_all(bytes).await?;
+            writer.flush().await
+        }
+        ClientFrame::Error {
+            id,
+            code,
+            message,
+            details,
+        } => {
+            write_raw_frame(
+                writer,
+                kind::ERROR,
+                &ClientErrorWriteEnvelope {
+                    v: PROTOCOL_VERSION,
+                    message_type: "error",
+                    id,
+                    code,
+                    message,
+                    details,
+                },
+            )
+            .await
+        }
+    }
+}
+
+/// Frames the named-pipe/unix-socket server writes. Used by the Linux mock-bridge.
+pub async fn read_server_frame<R>(reader: &mut R) -> io::Result<ServerFrame>
+where
+    R: AsyncRead + Unpin,
+{
+    let (frame_kind, payload) = read_raw_frame(reader).await?;
+    match frame_kind {
+        kind::WELCOME => {
+            let body: WelcomeReadEnvelope = decode(&payload)?;
+            validate_envelope(body.v, &body.message_type, "welcome")?;
+            Ok(ServerFrame::Welcome {
+                session: body.session,
+                backend_instance_id: body.backend_instance_id,
+                capabilities: body.capabilities,
+            })
+        }
+        kind::REQUEST => {
+            let body: RequestReadEnvelope = decode(&payload)?;
+            validate_envelope(body.v, &body.message_type, "request")?;
+            Ok(ServerFrame::Request {
+                id: body.id,
+                method: body.method,
+                params: body.params,
+            })
+        }
+        kind::PING => {
+            let body: PingReadEnvelope = decode(&payload)?;
+            validate_envelope(body.v, &body.message_type, "ping")?;
+            Ok(ServerFrame::Ping { id: body.id })
+        }
+        kind::ERROR => {
+            let body: ErrorEnvelope = decode(&payload)?;
+            validate_envelope(body.v, &body.message_type, "error")?;
+            Ok(ServerFrame::Error {
+                id: body.id,
+                code: body.code,
+                message: body.message,
+                details: body.details,
+            })
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected server frame kind: {other:#04x}"),
+        )),
+    }
+}
+
 fn validate_envelope(version: u32, message_type: &str, expected: &str) -> io::Result<()> {
     if version != PROTOCOL_VERSION {
         return Err(io::Error::new(
@@ -391,6 +551,96 @@ struct ServerErrorEnvelope<'a> {
     code: &'a str,
     message: &'a str,
     details: &'a Value,
+}
+
+#[derive(Serialize)]
+struct HelloWriteEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    token: &'a str,
+    client: &'a str,
+    #[serde(rename = "backendInstanceId")]
+    backend_instance_id: &'a str,
+    #[serde(rename = "bridgeVersion")]
+    bridge_version: &'a str,
+    #[serde(rename = "foobarVersion")]
+    foobar_version: &'a str,
+    architecture: &'a str,
+    capabilities: &'a [String],
+}
+
+#[derive(Serialize)]
+struct ResponseWriteEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    id: &'a str,
+    ok: bool,
+    result: &'a Value,
+}
+
+#[derive(Serialize)]
+struct EventWriteEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    #[serde(rename = "seq")]
+    sequence: u64,
+    event: &'a str,
+    data: &'a Value,
+}
+
+#[derive(Serialize)]
+struct PongWriteEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    #[serde(rename = "seq")]
+    sequence: u64,
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+struct ClientErrorWriteEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    id: &'a Option<String>,
+    code: &'a str,
+    message: &'a str,
+    details: &'a Value,
+}
+
+#[derive(Deserialize)]
+struct WelcomeReadEnvelope {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: String,
+    session: String,
+    #[serde(default, rename = "backendInstanceId")]
+    backend_instance_id: String,
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RequestReadEnvelope {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: String,
+    id: String,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Deserialize)]
+struct PingReadEnvelope {
+    v: u32,
+    #[serde(rename = "type")]
+    message_type: String,
+    id: String,
 }
 
 #[cfg(test)]

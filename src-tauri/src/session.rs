@@ -27,12 +27,32 @@ pub struct AppPaths {
     pub backend_download_dir: PathBuf,
 }
 
-impl AppPaths {
-    pub fn resolve(_app: &tauri::AppHandle) -> ApiResult<Self> {
+pub fn product_root() -> ApiResult<PathBuf> {
+    #[cfg(windows)]
+    {
         let local_app_data = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .ok_or_else(|| ApiError::new("path_error", "LOCALAPPDATA is not available"))?;
-        let product_root = local_app_data.join("Foobaka");
+        Ok(local_app_data.join("Foobaka"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(root) = std::env::var_os("PHOOBARIUM_DATA_ROOT") {
+            return Ok(PathBuf::from(root));
+        }
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            return Ok(PathBuf::from(xdg).join("Foobaka"));
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+            ApiError::new("path_error", "HOME is not available")
+        })?;
+        Ok(home.join(".local/share/Foobaka"))
+    }
+}
+
+impl AppPaths {
+    pub fn resolve(_app: &tauri::AppHandle) -> ApiResult<Self> {
+        let product_root = product_root()?;
         let data_dir = product_root.join("data");
         let cache_dir = product_root.join("cache");
         let log_dir = product_root.join("logs");
@@ -97,7 +117,19 @@ impl SessionDescriptor {
         let created_at = chrono::Utc::now();
         Self {
             protocol_version: crate::protocol::PROTOCOL_VERSION,
-            pipe_name: format!(r"\\.\pipe\phoobarium-next-{pid}-{instance_id}"),
+            pipe_name: {
+                #[cfg(windows)]
+                {
+                    format!(r"\\.\pipe\phoobarium-next-{pid}-{instance_id}")
+                }
+                #[cfg(not(windows))]
+                {
+                    std::env::temp_dir()
+                        .join(format!("phoobarium-next-{pid}-{instance_id}.sock"))
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            },
             token: Uuid::new_v4().simple().to_string(),
             pid,
             app_version: app_version.into(),
@@ -179,7 +211,10 @@ fn protect_owner_only(path: &Path) -> ApiResult<()> {
 }
 
 #[cfg(not(windows))]
-fn protect_owner_only(_path: &Path) -> ApiResult<()> {
+fn protect_owner_only(path: &Path) -> ApiResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if path.is_dir() { 0o700 } else { 0o600 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
 
@@ -194,12 +229,12 @@ impl PipeRuntime {
         Self {
             shutdown: Arc::new(AtomicBool::new(false)),
             bridge: Arc::new(RwLock::new(BridgeStatus {
-                state: if cfg!(windows) {
+                state: if cfg!(any(windows, unix)) {
                     BridgeLifecycle::Starting
                 } else {
                     BridgeLifecycle::Disabled
                 },
-                pipe_name: if cfg!(windows) {
+                pipe_name: if cfg!(any(windows, unix)) {
                     Some(pipe_name.into())
                 } else {
                     None

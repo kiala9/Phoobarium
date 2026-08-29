@@ -6,13 +6,15 @@ mod db;
 mod equalizer_presets;
 mod error;
 mod foobar;
+#[cfg(unix)]
+mod harness;
 mod heartbeat;
 mod ledger;
 mod lyrics;
 mod migration;
 mod models;
 mod pipe;
-mod protocol;
+pub mod protocol;
 mod rpc;
 mod scanner;
 mod session;
@@ -187,12 +189,20 @@ pub fn run() {
                 .get_webview_window("main")
                 .and_then(|window| window.theme().ok())
                 .unwrap_or(tauri::Theme::Dark);
-            tray::setup(app, theme)?;
+            if let Err(error) = tray::setup(app, theme) {
+                tracing::warn!(%error, "system tray could not be initialized");
+                #[cfg(windows)]
+                {
+                    return Err(error.into());
+                }
+            }
             apply_icon_theme(app.handle(), theme)?;
             if let Some(window) = app.get_webview_window("main") {
                 window_chrome::install(&window)?;
             }
             spawn_memory_monitor(app.handle().clone());
+            #[cfg(unix)]
+            crate::harness::maybe_spawn(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -263,6 +273,7 @@ pub fn run() {
             commands::get_artwork,
             commands::library_list_roots,
             commands::library_add_root,
+            commands::library_add_root_path,
             commands::library_remove_root,
             commands::library_rescan,
             commands::migration_inspect_foobar,

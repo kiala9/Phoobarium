@@ -1182,7 +1182,14 @@ mod windows {
 #[cfg(windows)]
 pub use windows::{last_canonical_sync, spawn, spawn_migration_endpoint};
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+#[path = "pipe_unix.rs"]
+mod unix;
+
+#[cfg(unix)]
+pub use unix::{last_canonical_sync, spawn, spawn_migration_endpoint};
+
+#[cfg(not(any(windows, unix)))]
 pub fn spawn(
     _app: tauri::AppHandle,
     _descriptor: crate::session::SessionDescriptor,
@@ -1198,7 +1205,7 @@ pub fn spawn(
     tracing::info!("named-pipe bridge is disabled on this platform");
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub fn spawn_migration_endpoint(
     _descriptor: crate::session::SessionDescriptor,
     _rpc: crate::rpc::BridgeRpc,
@@ -1206,7 +1213,7 @@ pub fn spawn_migration_endpoint(
 ) {
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub fn last_canonical_sync() -> Option<String> {
     None
 }

@@ -265,12 +265,10 @@ impl AppState {
 /// that must remain observable even when a host process installs its own
 /// tracing subscriber before Tauri setup runs.
 pub fn append_operational_log(message: &str) {
-    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+    let Ok(product_root) = crate::session::product_root() else {
         return;
     };
-    let log_dir = std::path::PathBuf::from(local_app_data)
-        .join("Foobaka")
-        .join("logs");
+    let log_dir = product_root.join("logs");
     let lock = OPERATIONAL_LOG_LOCK.get_or_init(|| std::sync::Mutex::new(()));
     let Ok(_guard) = lock.lock() else {
         return;
@@ -567,10 +565,7 @@ pub fn initialize_process_logging() -> ApiResult<()> {
     if LOG_GUARD.get().is_some() {
         return Ok(());
     }
-    let local_app_data = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| ApiError::new("logging_error", "LOCALAPPDATA is not available"))?;
-    let log_dir = local_app_data.join("Foobaka").join("logs");
+    let log_dir = crate::session::product_root()?.join("logs");
     std::fs::create_dir_all(&log_dir)?;
     if let Err(error) = prune_expired_logs_at(&log_dir, chrono::Utc::now().date_naive()) {
         eprintln!("Phoobarium log retention cleanup failed: {error}");
