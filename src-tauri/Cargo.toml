@@ -63,3 +63,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[[bin]]
+name = "mock-bridge"
+path = "src/bin/mock_bridge.rs"
