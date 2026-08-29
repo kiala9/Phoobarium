@@ -1,0 +1,17 @@
+{
+  "name": "Phoobarium",
+  "install": "corepack enable && pnpm install --frozen-lockfile && pnpm exec playwright install --with-deps chromium",
+  "terminals": [
+    {
+      "name": "vite-dev",
+      "command": "pnpm dev",
+      "description": "Vite dev server for the Phoobarium browser build (seeded with deterministic demo fixtures) on http://localhost:1420"
+    }
+  ],
+  "ports": [
+    {
+      "name": "vite-dev",
+      "port": 1420
+    }
+  ]
+}
