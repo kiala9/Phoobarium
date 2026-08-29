@@ -2459,9 +2459,9 @@ pub(crate) fn retain_managed_queue_binding(snapshot: &mut PlayerState, current: 
 mod command_tests {
     use super::{
         heartbeat_excluded_track_ids, heartbeat_queue_from_seed, heartbeat_seed_queue,
-        is_queue_revision_conflict, normalize_player_snapshot, parse_player_snapshot,
-        remap_queue_occurrence, replace_heartbeat_tail, retain_managed_queue_binding,
-        should_seed_heartbeat_context, validate_queue_expectation,
+        heartbeat_session_seed_ids, is_queue_revision_conflict, normalize_player_snapshot,
+        parse_player_snapshot, remap_queue_occurrence, replace_heartbeat_tail,
+        retain_managed_queue_binding, should_seed_heartbeat_context, validate_queue_expectation,
     };
     use crate::error::ApiError;
     use crate::models::{PlayerState, Track};

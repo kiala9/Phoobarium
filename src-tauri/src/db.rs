@@ -6694,7 +6694,7 @@ mod tests {
         );
 
         let picked = greedy_candidates(&connection, &[seed], &[], 2, fixed_now());
-        assert_eq!(picked, vec![stale, recent]);
+        assert_eq!(picked, vec![stale, recent.clone()]);
         assert!(
             picked.contains(&recent),
             "recent listening_daily rows stay eligible after the freshness penalty"
