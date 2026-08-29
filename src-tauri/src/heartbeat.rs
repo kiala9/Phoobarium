@@ -602,7 +602,16 @@ mod tests {
         let pool: Vec<_> = (0..6)
             .map(|index| {
                 (
-                    track(&format!("t{index}"), "A", "X", "Rock", 2024, false, 0, None),
+                    track(
+                        &format!("t{index}"),
+                        &format!("Artist {index}"),
+                        &format!("Album {index}"),
+                        "Rock",
+                        2024,
+                        false,
+                        0,
+                        None,
+                    ),
                     5.0,
                 )
             })
