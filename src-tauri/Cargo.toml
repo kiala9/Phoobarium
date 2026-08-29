@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Phoobarium desktop shell for foobar2000"
 authors = ["Phoobarium contributors"]
 edition = "2021"
+default-run = "foobaka-next"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

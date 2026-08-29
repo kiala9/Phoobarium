@@ -55,7 +55,7 @@ start_all() {
   fi
 
   ensure_session phoobarium-mock bash -lc "export PHOOBARIUM_DATA_ROOT='$DATA_ROOT' PHOOBARIUM_SESSION_FILE='$DATA_ROOT/run/session.json' PHOOBARIUM_MOCK_SPEED='${PHOOBARIUM_MOCK_SPEED}'; cd '$ROOT' && until [[ -f \"\$PHOOBARIUM_SESSION_FILE\" ]]; do sleep 0.2; done; exec '$ROOT/src-tauri/target/debug/mock-bridge'"
-  if ss -ltn 2>/dev/null | grep -q ':1420 '; then
+  if curl -sf -o /dev/null --max-time 1 http://127.0.0.1:1420/; then
     ensure_session phoobarium-tauri bash -lc "export DISPLAY='${DISPLAY}' GDK_BACKEND='${GDK_BACKEND}' WEBKIT_DISABLE_COMPOSITING_MODE='${WEBKIT_DISABLE_COMPOSITING_MODE}' PHOOBARIUM_DATA_ROOT='$DATA_ROOT' PHOOBARIUM_HARNESS=1 RUST_LOG='${RUST_LOG}'; cd '$ROOT' && exec pnpm exec tauri dev --no-dev-server-wait --config '{\"build\":{\"beforeDevCommand\":\"\"}}'"
   else
     ensure_session phoobarium-vite bash -lc "cd '$ROOT' && pnpm dev"
