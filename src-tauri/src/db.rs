@@ -466,8 +466,12 @@ fn migrate_body(connection: &Connection) -> ApiResult<()> {
           favorited_at TEXT NOT NULL
         );
 
+        -- Deliberately has no foreign key. A managed-library rescan deletes
+        -- renamed or moved files from `tracks`; CASCADE used to wipe every
+        -- listening_daily row for that id. Queries join tracks, so orphans
+        -- are harmless and the playback-count history must survive.
         CREATE TABLE IF NOT EXISTS listening_daily (
-          track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+          track_id TEXT NOT NULL,
           local_day TEXT NOT NULL,
           listened_ms INTEGER NOT NULL DEFAULT 0,
           qualifying_plays INTEGER NOT NULL DEFAULT 0,
@@ -512,9 +516,17 @@ fn migrate_body(connection: &Connection) -> ApiResult<()> {
           ON favorite_activity(favorited_at DESC);
         CREATE INDEX IF NOT EXISTS idx_listening_daily_day
           ON listening_daily(local_day, last_played_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_listening_daily_track
+          ON listening_daily(track_id);
         "#,
     )?;
     let user_version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if user_version < 5 {
+        // Rebuild before `ensure_track_schema_v2` may DROP `tracks`. Existing
+        // libraries still have the CASCADE foreign key; removing it first
+        // keeps history intact if that rebuild runs.
+        rebuild_listening_daily_without_track_fk(connection)?;
+    }
     if user_version < 2 {
         connection.pragma_update(None, "user_version", 2)?;
     }
@@ -553,6 +565,9 @@ fn migrate_body(connection: &Connection) -> ApiResult<()> {
     }
     if user_version < 4 {
         connection.pragma_update(None, "user_version", 4)?;
+    }
+    if user_version < 5 {
+        connection.pragma_update(None, "user_version", 5)?;
     }
     connection.execute_batch(
         r#"
@@ -708,6 +723,33 @@ fn ensure_queue_schema_v2(connection: &Connection) -> ApiResult<()> {
             Err(error)
         }
     }
+}
+
+fn rebuild_listening_daily_without_track_fk(connection: &Connection) -> ApiResult<()> {
+    connection.execute_batch(
+        r#"
+        CREATE TABLE listening_daily_v5 (
+          track_id TEXT NOT NULL,
+          local_day TEXT NOT NULL,
+          listened_ms INTEGER NOT NULL DEFAULT 0,
+          qualifying_plays INTEGER NOT NULL DEFAULT 0,
+          last_played_at TEXT NOT NULL,
+          PRIMARY KEY(track_id, local_day)
+        );
+        INSERT INTO listening_daily_v5(
+          track_id, local_day, listened_ms, qualifying_plays, last_played_at
+        )
+        SELECT track_id, local_day, listened_ms, qualifying_plays, last_played_at
+        FROM listening_daily;
+        DROP TABLE listening_daily;
+        ALTER TABLE listening_daily_v5 RENAME TO listening_daily;
+        CREATE INDEX IF NOT EXISTS idx_listening_daily_day
+          ON listening_daily(local_day, last_played_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_listening_daily_track
+          ON listening_daily(track_id);
+        "#,
+    )?;
+    Ok(())
 }
 
 fn has_column(connection: &Connection, table: &str, column: &str) -> ApiResult<bool> {
@@ -2633,54 +2675,124 @@ pub fn queue_track_ids(connection: &Connection) -> ApiResult<Vec<String>> {
 
 pub fn similar_track_candidates(
     connection: &Connection,
-    current_track_id: &str,
+    seed_track_ids: &[String],
     excluded_track_ids: &[String],
     limit: usize,
 ) -> ApiResult<Vec<String>> {
-    let current = get_track(connection, current_track_id)?
-        .ok_or_else(|| ApiError::not_found(format!("unknown track: {current_track_id}")))?;
-    let excluded = excluded_track_ids.iter().collect::<HashSet<_>>();
-    let mut statement =
-        connection.prepare("SELECT id, artist, album, genre, year, random() FROM tracks")?;
-    let mut candidates = statement
-        .query_map([], |row| {
+    similar_track_candidates_at(
+        connection,
+        seed_track_ids,
+        excluded_track_ids,
+        limit,
+        chrono::Utc::now(),
+        &mut crate::heartbeat::random_unit,
+    )
+}
+
+#[cfg(test)]
+pub fn similar_track_candidates_with_sampler(
+    connection: &Connection,
+    seed_track_ids: &[String],
+    excluded_track_ids: &[String],
+    limit: usize,
+    now: chrono::DateTime<chrono::Utc>,
+    next_unit: &mut dyn FnMut() -> f64,
+) -> ApiResult<Vec<String>> {
+    similar_track_candidates_at(
+        connection,
+        seed_track_ids,
+        excluded_track_ids,
+        limit,
+        now,
+        next_unit,
+    )
+}
+
+fn similar_track_candidates_at(
+    connection: &Connection,
+    seed_track_ids: &[String],
+    excluded_track_ids: &[String],
+    limit: usize,
+    now: chrono::DateTime<chrono::Utc>,
+    next_unit: &mut dyn FnMut() -> f64,
+) -> ApiResult<Vec<String>> {
+    let mut seeds = Vec::new();
+    for seed_id in seed_track_ids {
+        if let Some(track) = get_track(connection, seed_id)? {
+            seeds.push(crate::heartbeat::SeedProfile {
+                id: track.id,
+                artist: track.artist,
+                album: track.album,
+                genre: track.genre,
+                year: track.year,
+            });
+        }
+    }
+    if seeds.is_empty() {
+        let label = seed_track_ids
+            .first()
+            .map(String::as_str)
+            .unwrap_or("missing seed");
+        return Err(ApiError::not_found(format!("unknown track: {label}")));
+    }
+
+    let mut history = HashMap::<String, (i64, Option<String>)>::new();
+    {
+        let mut statement = connection.prepare(
+            r#"
+            SELECT track_id, COALESCE(SUM(qualifying_plays), 0), MAX(last_played_at)
+            FROM listening_daily
+            GROUP BY track_id
+            "#,
+        )?;
+        let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i32>>(4)?,
-                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
             ))
+        })?;
+        for row in rows {
+            let (track_id, plays, last_played_at) = row?;
+            history.insert(track_id, (plays, last_played_at));
+        }
+    }
+
+    let mut statement =
+        connection.prepare("SELECT id, artist, album, genre, year, favorite FROM tracks")?;
+    let profiles = statement
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let (qualifying_plays, last_played_at) = history.get(&id).cloned().unwrap_or((0, None));
+            Ok(crate::heartbeat::TrackProfile {
+                id,
+                artist: row.get(1)?,
+                album: row.get(2)?,
+                genre: row.get(3)?,
+                year: row.get(4)?,
+                favorite: row.get(5)?,
+                qualifying_plays,
+                last_played_at,
+            })
         })?
-        .filter_map(Result::ok)
-        .filter(|(id, ..)| !excluded.contains(id))
-        .map(|(id, artist, album, genre, year, random_order)| {
-            let mut score = 0_u8;
-            if current.artist.eq_ignore_ascii_case(&artist) {
-                score += 6;
-            }
-            if current.album.eq_ignore_ascii_case(&album) {
-                score += 4;
-            }
-            if let (Some(current_genre), Some(candidate_genre)) = (&current.genre, &genre) {
-                if !current_genre.trim().is_empty()
-                    && current_genre.eq_ignore_ascii_case(candidate_genre)
-                {
-                    score += 8;
-                }
-            }
-            if let (Some(current_year), Some(candidate_year)) = (current.year, year) {
-                if (current_year - candidate_year).abs() <= 2 {
-                    score += 2;
-                }
-            }
-            (score, random_order, id)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let seed_ids = seeds
+        .iter()
+        .map(|seed| seed.id.clone())
+        .collect::<HashSet<_>>();
+    let scored = profiles
+        .into_iter()
+        .filter(|profile| !seed_ids.contains(&profile.id))
+        .map(|profile| {
+            let score = crate::heartbeat::score_track(&seeds, &profile, now);
+            (profile, score)
         })
         .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-    candidates.truncate(limit);
-    Ok(candidates.into_iter().map(|(_, _, id)| id).collect())
+    let excluded = excluded_track_ids.iter().cloned().collect::<HashSet<_>>();
+    Ok(crate::heartbeat::pick_heartbeat_batch(
+        scored, &excluded, &seed_ids, limit, next_unit,
+    ))
 }
 
 #[cfg(test)]
@@ -5020,7 +5132,7 @@ mod tests {
             connection
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
                 .unwrap(),
-            4
+            5
         );
     }
 
@@ -6133,6 +6245,221 @@ mod tests {
         }
     }
 
+    fn listening_daily_create_sql(connection: &Connection) -> String {
+        connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='listening_daily'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn insert_listening_daily_row(
+        connection: &Connection,
+        track_id: &str,
+        local_day: &str,
+        listened_ms: i64,
+        qualifying_plays: i64,
+        last_played_at: &str,
+    ) {
+        connection
+            .execute(
+                r#"
+                INSERT INTO listening_daily(
+                  track_id, local_day, listened_ms, qualifying_plays, last_played_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5)
+                "#,
+                params![
+                    track_id,
+                    local_day,
+                    listened_ms,
+                    qualifying_plays,
+                    last_played_at
+                ],
+            )
+            .unwrap();
+    }
+
+    fn listening_daily_row_count(connection: &Connection, track_id: &str) -> i64 {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM listening_daily WHERE track_id=?1",
+                params![track_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn listening_daily_survives_track_delete_after_rescan_style_removal() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        migrate(&connection).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+
+        let sql = listening_daily_create_sql(&connection);
+        assert!(
+            !sql.to_ascii_uppercase().contains("REFERENCES"),
+            "listening_daily must not keep a tracks foreign key: {sql}"
+        );
+
+        let path = r"D:\Rescan\moved-track.flac";
+        let track_id = stable_track_id(path);
+        connection
+            .execute(
+                r#"
+                INSERT INTO tracks(
+                  id, title, artist, album, duration_ms, path, subsong, added_at
+                ) VALUES (?1, 'Moved', 'Artist', 'Album', 1000, ?2, 0, ?3)
+                "#,
+                params![track_id, path, chrono::Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        insert_listening_daily_row(
+            &connection,
+            &track_id,
+            "2026-08-01",
+            90_000,
+            2,
+            "2026-08-01T12:00:00+00:00",
+        );
+        insert_listening_daily_row(
+            &connection,
+            &track_id,
+            "2026-08-02",
+            45_000,
+            1,
+            "2026-08-02T18:00:00+00:00",
+        );
+
+        // Managed rescan deletes tracks that vanished from the current
+        // generation (renames / moves change the stable id).
+        connection
+            .execute("DELETE FROM tracks WHERE id=?1", params![track_id])
+            .unwrap();
+
+        assert_eq!(listening_daily_row_count(&connection, &track_id), 2);
+        let listened_ms: i64 = connection
+            .query_row(
+                "SELECT SUM(listened_ms) FROM listening_daily WHERE track_id=?1",
+                params![track_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(listened_ms, 135_000);
+    }
+
+    #[test]
+    fn listening_daily_migration_drops_cascade_and_keeps_existing_rows() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE tracks (
+                  id TEXT PRIMARY KEY,
+                  title TEXT NOT NULL,
+                  artist TEXT NOT NULL,
+                  album TEXT NOT NULL,
+                  duration_ms INTEGER NOT NULL DEFAULT 0,
+                  path TEXT NOT NULL,
+                  subsong INTEGER NOT NULL DEFAULT 0,
+                  artwork_url TEXT,
+                  track_number INTEGER,
+                  disc_number INTEGER,
+                  year INTEGER,
+                  genre TEXT,
+                  favorite INTEGER NOT NULL DEFAULT 0,
+                  added_at TEXT NOT NULL
+                );
+                CREATE TABLE snapshot_tracks AS SELECT * FROM tracks WHERE 0;
+                CREATE TABLE listening_daily (
+                  track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                  local_day TEXT NOT NULL,
+                  listened_ms INTEGER NOT NULL DEFAULT 0,
+                  qualifying_plays INTEGER NOT NULL DEFAULT 0,
+                  last_played_at TEXT NOT NULL,
+                  PRIMARY KEY(track_id, local_day)
+                );
+                INSERT INTO tracks(
+                  id, title, artist, album, duration_ms, path, favorite, added_at
+                ) VALUES (
+                  'gone-track', 'Gone', 'Artist', 'Album', 1000,
+                  'C:\Music\gone.flac', 0, '2026-08-01T00:00:00Z'
+                );
+                INSERT INTO listening_daily(
+                  track_id, local_day, listened_ms, qualifying_plays, last_played_at
+                ) VALUES (
+                  'gone-track', '2026-08-01', 120000, 3, '2026-08-01T20:00:00Z'
+                );
+                PRAGMA user_version = 4;
+                "#,
+            )
+            .unwrap();
+
+        assert!(listening_daily_create_sql(&connection)
+            .to_ascii_uppercase()
+            .contains("REFERENCES"));
+        connection
+            .execute("DELETE FROM tracks WHERE id='gone-track'", [])
+            .unwrap();
+        assert_eq!(
+            listening_daily_row_count(&connection, "gone-track"),
+            0,
+            "pre-migration CASCADE must still wipe history so the fixture is honest"
+        );
+
+        connection
+            .execute(
+                r#"
+                INSERT INTO tracks(
+                  id, title, artist, album, duration_ms, path, favorite, added_at
+                ) VALUES (
+                  'gone-track', 'Gone', 'Artist', 'Album', 1000,
+                  'C:\Music\gone.flac', 0, '2026-08-01T00:00:00Z'
+                )
+                "#,
+                [],
+            )
+            .unwrap();
+        insert_listening_daily_row(
+            &connection,
+            "gone-track",
+            "2026-08-01",
+            120_000,
+            3,
+            "2026-08-01T20:00:00Z",
+        );
+        connection.pragma_update(None, "user_version", 4).unwrap();
+
+        migrate(&connection).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+
+        assert!(!listening_daily_create_sql(&connection)
+            .to_ascii_uppercase()
+            .contains("REFERENCES"));
+        assert_eq!(
+            connection
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+                .unwrap(),
+            5
+        );
+
+        connection
+            .execute("DELETE FROM tracks WHERE id='gone-track'", [])
+            .unwrap();
+        assert_eq!(listening_daily_row_count(&connection, "gone-track"), 1);
+    }
+
     #[test]
     fn similar_radio_excludes_the_queue_and_relaxes_to_the_library() {
         let connection = database();
@@ -6145,11 +6472,410 @@ mod tests {
             .take(3)
             .map(|track| track.id.clone())
             .collect::<Vec<_>>();
-        let candidates = similar_track_candidates(&connection, &current, &excluded, 30).unwrap();
+        let candidates =
+            similar_track_candidates(&connection, &[current.clone()], &excluded, 30).unwrap();
 
         assert!(!candidates.is_empty());
         assert!(candidates.iter().all(|id| !excluded.contains(id)));
         assert!(candidates.len() <= 30);
+    }
+
+    fn insert_scored_track(
+        connection: &Connection,
+        path: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+        year: i32,
+        genre: &str,
+        favorite: bool,
+    ) -> String {
+        let id = stable_track_id(path);
+        connection
+            .execute(
+                r#"
+                INSERT INTO tracks(
+                  id, title, artist, album, duration_ms, path, subsong,
+                  year, genre, favorite, added_at
+                ) VALUES (?1, ?2, ?3, ?4, 1000, ?5, 0, ?6, ?7, ?8, ?9)
+                "#,
+                params![
+                    id,
+                    title,
+                    artist,
+                    album,
+                    path,
+                    year,
+                    genre,
+                    favorite,
+                    chrono::Utc::now().to_rfc3339()
+                ],
+            )
+            .unwrap();
+        id
+    }
+
+    fn empty_library() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        migrate(&connection).unwrap();
+        connection
+    }
+
+    fn greedy_candidates(
+        connection: &Connection,
+        seeds: &[String],
+        excluded: &[String],
+        limit: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<String> {
+        let mut greedy = || 0.0;
+        similar_track_candidates_with_sampler(connection, seeds, excluded, limit, now, &mut greedy)
+            .unwrap()
+    }
+
+    fn fixed_now() -> chrono::DateTime<chrono::Utc> {
+        chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 8, 29, 12, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn similar_radio_caps_same_album_and_artist_inside_a_batch() {
+        let connection = empty_library();
+        let seed = insert_scored_track(
+            &connection,
+            "demo://quota/seed.flac",
+            "Seed",
+            "Same Artist",
+            "Same Album",
+            2024,
+            "Rock",
+            false,
+        );
+        for index in 0..6 {
+            insert_scored_track(
+                &connection,
+                &format!("demo://quota/same-{index}.flac"),
+                &format!("Same {index}"),
+                "Same Artist",
+                "Same Album",
+                2024,
+                "Rock",
+                false,
+            );
+        }
+        let mut others = Vec::new();
+        for index in 0..6 {
+            others.push(insert_scored_track(
+                &connection,
+                &format!("demo://quota/other-{index}.flac"),
+                &format!("Other {index}"),
+                &format!("Artist {index}"),
+                &format!("Album {index}"),
+                2024,
+                "Rock",
+                false,
+            ));
+        }
+
+        let picked = greedy_candidates(&connection, &[seed.clone()], &[], 8, fixed_now());
+        let same_album = picked
+            .iter()
+            .filter(|id| !others.contains(id) && *id != &seed)
+            .count();
+        assert_eq!(same_album, crate::heartbeat::HEARTBEAT_MAX_PER_ALBUM);
+        assert_eq!(picked.len(), 8);
+    }
+
+    #[test]
+    fn similar_radio_boosts_favorites_and_log_scaled_play_counts() {
+        let connection = empty_library();
+        let seed = insert_scored_track(
+            &connection,
+            "demo://behavior/seed.flac",
+            "Seed",
+            "Seed Artist",
+            "Seed Album",
+            2020,
+            "Jazz",
+            false,
+        );
+        let plain = insert_scored_track(
+            &connection,
+            "demo://behavior/plain.flac",
+            "Plain",
+            "Other",
+            "A",
+            2000,
+            "Folk",
+            false,
+        );
+        let liked = insert_scored_track(
+            &connection,
+            "demo://behavior/liked.flac",
+            "Liked",
+            "Other",
+            "B",
+            2000,
+            "Folk",
+            true,
+        );
+        let familiar = insert_scored_track(
+            &connection,
+            "demo://behavior/familiar.flac",
+            "Familiar",
+            "Other",
+            "C",
+            2000,
+            "Folk",
+            false,
+        );
+        insert_listening_daily_row(
+            &connection,
+            &familiar,
+            "2026-01-01",
+            90_000,
+            5,
+            "2026-01-01T12:00:00+00:00",
+        );
+
+        let picked = greedy_candidates(&connection, &[seed], &[], 3, fixed_now());
+        assert_eq!(picked[0], liked);
+        assert_eq!(picked[1], familiar);
+        assert_eq!(picked[2], plain);
+    }
+
+    #[test]
+    fn similar_radio_downweights_recent_listening_daily_instead_of_excluding() {
+        let connection = empty_library();
+        let seed = insert_scored_track(
+            &connection,
+            "demo://fresh/seed.flac",
+            "Seed",
+            "Seed Artist",
+            "Seed Album",
+            2020,
+            "Jazz",
+            false,
+        );
+        let stale = insert_scored_track(
+            &connection,
+            "demo://fresh/stale.flac",
+            "Stale",
+            "Other",
+            "A",
+            2000,
+            "Folk",
+            false,
+        );
+        let recent = insert_scored_track(
+            &connection,
+            "demo://fresh/recent.flac",
+            "Recent",
+            "Other",
+            "B",
+            2000,
+            "Folk",
+            false,
+        );
+        insert_listening_daily_row(
+            &connection,
+            &stale,
+            "2026-01-01",
+            90_000,
+            4,
+            "2026-01-01T12:00:00+00:00",
+        );
+        insert_listening_daily_row(
+            &connection,
+            &recent,
+            "2026-08-28",
+            90_000,
+            4,
+            "2026-08-28T12:00:00+00:00",
+        );
+
+        let picked = greedy_candidates(&connection, &[seed], &[], 2, fixed_now());
+        assert_eq!(picked, vec![stale, recent]);
+        assert!(
+            picked.contains(&recent),
+            "recent listening_daily rows stay eligible after the freshness penalty"
+        );
+    }
+
+    #[test]
+    fn similar_radio_matches_genre_tokens_and_decays_year() {
+        let connection = empty_library();
+        let seed = insert_scored_track(
+            &connection,
+            "demo://match/seed.flac",
+            "Seed",
+            "Seed Artist",
+            "Seed Album",
+            2024,
+            "Rock / Pop",
+            false,
+        );
+        let genre_hit = insert_scored_track(
+            &connection,
+            "demo://match/genre.flac",
+            "Genre Hit",
+            "Other",
+            "A",
+            2010,
+            "Pop; Electronic",
+            false,
+        );
+        let year_near = insert_scored_track(
+            &connection,
+            "demo://match/year-near.flac",
+            "Year Near",
+            "Other",
+            "B",
+            2019,
+            "Jazz",
+            false,
+        );
+        let year_far = insert_scored_track(
+            &connection,
+            "demo://match/year-far.flac",
+            "Year Far",
+            "Other",
+            "C",
+            2010,
+            "Jazz",
+            false,
+        );
+
+        let picked = greedy_candidates(&connection, &[seed], &[], 3, fixed_now());
+        assert_eq!(picked[0], genre_hit);
+        assert_eq!(picked[1], year_near);
+        assert_eq!(picked[2], year_far);
+    }
+
+    #[test]
+    fn similar_radio_weights_session_seeds_with_decay() {
+        let connection = empty_library();
+        let older = insert_scored_track(
+            &connection,
+            "demo://seeds/older.flac",
+            "Older",
+            "Older Artist",
+            "Older Album",
+            2010,
+            "Jazz",
+            false,
+        );
+        let current = insert_scored_track(
+            &connection,
+            "demo://seeds/current.flac",
+            "Current",
+            "Current Artist",
+            "Current Album",
+            2024,
+            "Rock",
+            false,
+        );
+        let matches_older = insert_scored_track(
+            &connection,
+            "demo://seeds/old-match.flac",
+            "Old Match",
+            "Older Artist",
+            "Older Album",
+            2010,
+            "Jazz",
+            false,
+        );
+        let matches_current = insert_scored_track(
+            &connection,
+            "demo://seeds/now-match.flac",
+            "Now Match",
+            "Current Artist",
+            "Current Album",
+            2024,
+            "Rock",
+            false,
+        );
+
+        let picked = greedy_candidates(&connection, &[older, current], &[], 2, fixed_now());
+        assert_eq!(picked[0], matches_current);
+        assert_eq!(picked[1], matches_older);
+    }
+
+    #[test]
+    fn similar_radio_relaxes_hard_excludes_when_the_library_would_be_empty() {
+        let connection = empty_library();
+        let seed = insert_scored_track(
+            &connection,
+            "demo://tiny/seed.flac",
+            "Seed",
+            "A",
+            "X",
+            2024,
+            "Rock",
+            false,
+        );
+        let only = insert_scored_track(
+            &connection,
+            "demo://tiny/only.flac",
+            "Only",
+            "B",
+            "Y",
+            2024,
+            "Rock",
+            false,
+        );
+        let excluded = vec![seed.clone(), only.clone()];
+        let picked = greedy_candidates(&connection, &[seed], &excluded, 2, fixed_now());
+        assert_eq!(picked, vec![only]);
+    }
+
+    #[test]
+    fn similar_radio_sampler_changes_equal_score_batches() {
+        let connection = empty_library();
+        let seed = insert_scored_track(
+            &connection,
+            "demo://sample/seed.flac",
+            "Seed",
+            "A",
+            "X",
+            2024,
+            "Rock",
+            false,
+        );
+        for index in 0..6 {
+            insert_scored_track(
+                &connection,
+                &format!("demo://sample/t{index}.flac"),
+                &format!("T{index}"),
+                &format!("Artist {index}"),
+                &format!("Album {index}"),
+                2000,
+                "Folk",
+                false,
+            );
+        }
+        let mut low = || 0.01;
+        let mut high = || 0.99;
+        let first = similar_track_candidates_with_sampler(
+            &connection,
+            &[seed.clone()],
+            &[],
+            6,
+            fixed_now(),
+            &mut low,
+        )
+        .unwrap();
+        let second = similar_track_candidates_with_sampler(
+            &connection,
+            &[seed],
+            &[],
+            6,
+            fixed_now(),
+            &mut high,
+        )
+        .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 6);
+        assert_eq!(second.len(), 6);
     }
 
     #[test]

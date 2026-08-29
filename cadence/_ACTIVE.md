@@ -22,8 +22,6 @@ _尚未解决、需要后续处理的开放问题。上限 10 条。_
 ## TODO
 _需要执行的明确任务（非决策）。上限 10 条。_
 
-- 修 `listening_daily` 对 `tracks` 的 `ON DELETE CASCADE`（`db.rs`）：托管重扫描删除改名/移动曲目时会静默删除其全部收听历史；独立于账本切片，尽快修复。
-
 ## 最近讨论（近 14 天）
 _最近 14 天的讨论记录摘要。超过 14 天自动移到 _INDEX-HISTORY.md。上限 5 行。_
 
@@ -31,5 +29,6 @@ _最近 14 天的讨论记录摘要。超过 14 天自动移到 _INDEX-HISTORY.m
 | --- | --- | --- | --- |
 | 2026-08-02 | 内存治理 | 方案 A 完整回路 + 真休眠 + 视口窗口 purge；生产构建峰值 445-517MB、驻留 90-100MB；以生产构建为度量基准 | `discussions/2026-08-02-memory-governor.md` |
 | 2026-08-12 | “懂你”实施规划 | 四切片顺序、双层心动、RAG 分型检索、provider 抽象、解码/许可/硬件三决策、账本 schema 全案定案 | `streaming/2026-08-12-recommendation-implementation.md` |
+| 2026-08-29 | 心动 Default 层短改进 | 多样性配额/行为重排/持久降权/加权抽样/匹配健壮化/会话种子 + CASCADE 去外键保历史 | `streaming/2026-08-12-recommendation-implementation.md` |
 
 <!-- 硬上限 60 行 / ~1800 tokens。超出时触发补救流程（详见 _CONVENTIONS.md 的记录协议节）。 -->

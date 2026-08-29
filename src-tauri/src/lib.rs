@@ -6,6 +6,7 @@ mod db;
 mod equalizer_presets;
 mod error;
 mod foobar;
+mod heartbeat;
 mod ledger;
 mod lyrics;
 mod migration;
