@@ -466,8 +466,12 @@ fn migrate_body(connection: &Connection) -> ApiResult<()> {
           favorited_at TEXT NOT NULL
         );
 
+        -- Deliberately has no foreign key. A managed-library rescan deletes
+        -- renamed or moved files from `tracks`; CASCADE used to wipe every
+        -- listening_daily row for that id. Queries join tracks, so orphans
+        -- are harmless and the playback-count history must survive.
         CREATE TABLE IF NOT EXISTS listening_daily (
-          track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+          track_id TEXT NOT NULL,
           local_day TEXT NOT NULL,
           listened_ms INTEGER NOT NULL DEFAULT 0,
           qualifying_plays INTEGER NOT NULL DEFAULT 0,
@@ -512,9 +516,17 @@ fn migrate_body(connection: &Connection) -> ApiResult<()> {
           ON favorite_activity(favorited_at DESC);
         CREATE INDEX IF NOT EXISTS idx_listening_daily_day
           ON listening_daily(local_day, last_played_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_listening_daily_track
+          ON listening_daily(track_id);
         "#,
     )?;
     let user_version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if user_version < 5 {
+        // Rebuild before `ensure_track_schema_v2` may DROP `tracks`. Existing
+        // libraries still have the CASCADE foreign key; removing it first
+        // keeps history intact if that rebuild runs.
+        rebuild_listening_daily_without_track_fk(connection)?;
+    }
     if user_version < 2 {
         connection.pragma_update(None, "user_version", 2)?;
     }
@@ -553,6 +565,9 @@ fn migrate_body(connection: &Connection) -> ApiResult<()> {
     }
     if user_version < 4 {
         connection.pragma_update(None, "user_version", 4)?;
+    }
+    if user_version < 5 {
+        connection.pragma_update(None, "user_version", 5)?;
     }
     connection.execute_batch(
         r#"
@@ -708,6 +723,33 @@ fn ensure_queue_schema_v2(connection: &Connection) -> ApiResult<()> {
             Err(error)
         }
     }
+}
+
+fn rebuild_listening_daily_without_track_fk(connection: &Connection) -> ApiResult<()> {
+    connection.execute_batch(
+        r#"
+        CREATE TABLE listening_daily_v5 (
+          track_id TEXT NOT NULL,
+          local_day TEXT NOT NULL,
+          listened_ms INTEGER NOT NULL DEFAULT 0,
+          qualifying_plays INTEGER NOT NULL DEFAULT 0,
+          last_played_at TEXT NOT NULL,
+          PRIMARY KEY(track_id, local_day)
+        );
+        INSERT INTO listening_daily_v5(
+          track_id, local_day, listened_ms, qualifying_plays, last_played_at
+        )
+        SELECT track_id, local_day, listened_ms, qualifying_plays, last_played_at
+        FROM listening_daily;
+        DROP TABLE listening_daily;
+        ALTER TABLE listening_daily_v5 RENAME TO listening_daily;
+        CREATE INDEX IF NOT EXISTS idx_listening_daily_day
+          ON listening_daily(local_day, last_played_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_listening_daily_track
+          ON listening_daily(track_id);
+        "#,
+    )?;
+    Ok(())
 }
 
 fn has_column(connection: &Connection, table: &str, column: &str) -> ApiResult<bool> {
@@ -5009,7 +5051,7 @@ mod tests {
             connection
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
                 .unwrap(),
-            4
+            5
         );
     }
 
@@ -6120,6 +6162,221 @@ mod tests {
                 visible
             );
         }
+    }
+
+    fn listening_daily_create_sql(connection: &Connection) -> String {
+        connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='listening_daily'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn insert_listening_daily_row(
+        connection: &Connection,
+        track_id: &str,
+        local_day: &str,
+        listened_ms: i64,
+        qualifying_plays: i64,
+        last_played_at: &str,
+    ) {
+        connection
+            .execute(
+                r#"
+                INSERT INTO listening_daily(
+                  track_id, local_day, listened_ms, qualifying_plays, last_played_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5)
+                "#,
+                params![
+                    track_id,
+                    local_day,
+                    listened_ms,
+                    qualifying_plays,
+                    last_played_at
+                ],
+            )
+            .unwrap();
+    }
+
+    fn listening_daily_row_count(connection: &Connection, track_id: &str) -> i64 {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM listening_daily WHERE track_id=?1",
+                params![track_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn listening_daily_survives_track_delete_after_rescan_style_removal() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        migrate(&connection).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+
+        let sql = listening_daily_create_sql(&connection);
+        assert!(
+            !sql.to_ascii_uppercase().contains("REFERENCES"),
+            "listening_daily must not keep a tracks foreign key: {sql}"
+        );
+
+        let path = r"D:\Rescan\moved-track.flac";
+        let track_id = stable_track_id(path);
+        connection
+            .execute(
+                r#"
+                INSERT INTO tracks(
+                  id, title, artist, album, duration_ms, path, subsong, added_at
+                ) VALUES (?1, 'Moved', 'Artist', 'Album', 1000, ?2, 0, ?3)
+                "#,
+                params![track_id, path, chrono::Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        insert_listening_daily_row(
+            &connection,
+            &track_id,
+            "2026-08-01",
+            90_000,
+            2,
+            "2026-08-01T12:00:00+00:00",
+        );
+        insert_listening_daily_row(
+            &connection,
+            &track_id,
+            "2026-08-02",
+            45_000,
+            1,
+            "2026-08-02T18:00:00+00:00",
+        );
+
+        // Managed rescan deletes tracks that vanished from the current
+        // generation (renames / moves change the stable id).
+        connection
+            .execute("DELETE FROM tracks WHERE id=?1", params![track_id])
+            .unwrap();
+
+        assert_eq!(listening_daily_row_count(&connection, &track_id), 2);
+        let listened_ms: i64 = connection
+            .query_row(
+                "SELECT SUM(listened_ms) FROM listening_daily WHERE track_id=?1",
+                params![track_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(listened_ms, 135_000);
+    }
+
+    #[test]
+    fn listening_daily_migration_drops_cascade_and_keeps_existing_rows() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE tracks (
+                  id TEXT PRIMARY KEY,
+                  title TEXT NOT NULL,
+                  artist TEXT NOT NULL,
+                  album TEXT NOT NULL,
+                  duration_ms INTEGER NOT NULL DEFAULT 0,
+                  path TEXT NOT NULL,
+                  subsong INTEGER NOT NULL DEFAULT 0,
+                  artwork_url TEXT,
+                  track_number INTEGER,
+                  disc_number INTEGER,
+                  year INTEGER,
+                  genre TEXT,
+                  favorite INTEGER NOT NULL DEFAULT 0,
+                  added_at TEXT NOT NULL
+                );
+                CREATE TABLE snapshot_tracks AS SELECT * FROM tracks WHERE 0;
+                CREATE TABLE listening_daily (
+                  track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                  local_day TEXT NOT NULL,
+                  listened_ms INTEGER NOT NULL DEFAULT 0,
+                  qualifying_plays INTEGER NOT NULL DEFAULT 0,
+                  last_played_at TEXT NOT NULL,
+                  PRIMARY KEY(track_id, local_day)
+                );
+                INSERT INTO tracks(
+                  id, title, artist, album, duration_ms, path, favorite, added_at
+                ) VALUES (
+                  'gone-track', 'Gone', 'Artist', 'Album', 1000,
+                  'C:\Music\gone.flac', 0, '2026-08-01T00:00:00Z'
+                );
+                INSERT INTO listening_daily(
+                  track_id, local_day, listened_ms, qualifying_plays, last_played_at
+                ) VALUES (
+                  'gone-track', '2026-08-01', 120000, 3, '2026-08-01T20:00:00Z'
+                );
+                PRAGMA user_version = 4;
+                "#,
+            )
+            .unwrap();
+
+        assert!(listening_daily_create_sql(&connection)
+            .to_ascii_uppercase()
+            .contains("REFERENCES"));
+        connection
+            .execute("DELETE FROM tracks WHERE id='gone-track'", [])
+            .unwrap();
+        assert_eq!(
+            listening_daily_row_count(&connection, "gone-track"),
+            0,
+            "pre-migration CASCADE must still wipe history so the fixture is honest"
+        );
+
+        connection
+            .execute(
+                r#"
+                INSERT INTO tracks(
+                  id, title, artist, album, duration_ms, path, favorite, added_at
+                ) VALUES (
+                  'gone-track', 'Gone', 'Artist', 'Album', 1000,
+                  'C:\Music\gone.flac', 0, '2026-08-01T00:00:00Z'
+                )
+                "#,
+                [],
+            )
+            .unwrap();
+        insert_listening_daily_row(
+            &connection,
+            "gone-track",
+            "2026-08-01",
+            120_000,
+            3,
+            "2026-08-01T20:00:00Z",
+        );
+        connection.pragma_update(None, "user_version", 4).unwrap();
+
+        migrate(&connection).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+
+        assert!(!listening_daily_create_sql(&connection)
+            .to_ascii_uppercase()
+            .contains("REFERENCES"));
+        assert_eq!(
+            connection
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+                .unwrap(),
+            5
+        );
+
+        connection
+            .execute("DELETE FROM tracks WHERE id='gone-track'", [])
+            .unwrap();
+        assert_eq!(listening_daily_row_count(&connection, "gone-track"), 1);
     }
 
     #[test]
