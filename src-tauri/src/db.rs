@@ -3724,6 +3724,17 @@ fn unique_playlist_name(requested: &str, used_names: &[String]) -> String {
     unreachable!()
 }
 
+pub fn track_file_size(connection: &Connection, id: &str) -> ApiResult<Option<u64>> {
+    let size = connection
+        .query_row(
+            "SELECT file_size FROM tracks WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?;
+    Ok(size.flatten().and_then(|value| u64::try_from(value).ok()))
+}
+
 pub fn track_location(connection: &Connection, track_id: &str) -> ApiResult<Option<(String, u32)>> {
     connection
         .query_row(

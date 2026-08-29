@@ -6,6 +6,7 @@ mod db;
 mod equalizer_presets;
 mod error;
 mod foobar;
+mod ledger;
 mod lyrics;
 mod migration;
 mod models;
@@ -159,11 +160,13 @@ pub fn run() {
                 state.pipe.bridge.clone(),
                 state.player.clone(),
                 state.database.clone(),
+                state.ledger.clone(),
                 state.queue_mutation.clone(),
                 state.rpc.clone(),
                 state.backend.clone(),
                 state.pipe.shutdown.clone(),
             );
+            spawn_ledger_ticker(state.ledger.clone());
             if let Err(error) = state.backend.start(app.handle(), &state.session) {
                 tracing::info!(%error, "managed backend is not ready; setup UI will remain available");
             }
@@ -226,6 +229,7 @@ pub fn run() {
             commands::library_list_artists,
             commands::library_locate_track,
             commands::library_set_favorite,
+            commands::ledger_annotate,
             commands::playback_record_progress,
             commands::playback_list_resume,
             commands::playback_get_last_session,
@@ -380,6 +384,17 @@ pub(crate) fn reveal_main_window(app: &tauri::AppHandle) {
 /// While visible, it emits the usage breakdown every pass and reclaims once
 /// usage crosses the governor's critical line, because active scrolling
 /// decodes covers faster than the caches drain.
+fn spawn_ledger_ticker(ledger: std::sync::Arc<crate::ledger::EventLedger>) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            ledger.tick();
+        }
+    });
+}
+
 fn spawn_memory_monitor(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut system = sysinfo::System::new();

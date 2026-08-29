@@ -21,6 +21,7 @@ pub struct AppPaths {
     pub log_dir: PathBuf,
     pub settings_file: PathBuf,
     pub database_file: PathBuf,
+    pub ledger_file: PathBuf,
     pub session_file: PathBuf,
     pub backend_foobar_dir: PathBuf,
     pub backend_download_dir: PathBuf,
@@ -55,6 +56,7 @@ impl AppPaths {
         Ok(Self {
             settings_file: data_dir.join("settings.json"),
             database_file: cache_dir.join("library-cache.sqlite3"),
+            ledger_file: data_dir.join(crate::ledger::LEDGER_FILE_NAME),
             session_file: session_dir.join("session.json"),
             data_dir,
             cache_dir,

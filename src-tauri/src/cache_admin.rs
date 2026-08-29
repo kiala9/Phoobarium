@@ -214,6 +214,7 @@ mod tests {
             log_dir: root.join("logs"),
             settings_file: root.join("data/settings.json"),
             database_file: root.join("library.sqlite3"),
+            ledger_file: root.join("data/event-ledger.sqlite3"),
             session_file: root.join("run/session.json"),
             backend_foobar_dir: root.join("backend/foobar2000"),
             backend_download_dir: root.join("backend/downloads"),

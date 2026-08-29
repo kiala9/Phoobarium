@@ -148,6 +148,7 @@ mod windows {
         bridge: Arc<RwLock<BridgeStatus>>,
         player: Arc<Mutex<PlayerState>>,
         database: Arc<Mutex<Connection>>,
+        ledger: Arc<crate::ledger::EventLedger>,
         queue_mutation: Arc<tokio::sync::Mutex<()>>,
         rpc: BridgeRpc,
         backend: Arc<BackendManager>,
@@ -160,6 +161,7 @@ mod windows {
                 bridge.clone(),
                 player,
                 database,
+                ledger,
                 queue_mutation,
                 rpc,
                 backend,
@@ -185,6 +187,7 @@ mod windows {
         bridge: Arc<RwLock<BridgeStatus>>,
         player: Arc<Mutex<PlayerState>>,
         database: Arc<Mutex<Connection>>,
+        ledger: Arc<crate::ledger::EventLedger>,
         queue_mutation: Arc<tokio::sync::Mutex<()>>,
         rpc: BridgeRpc,
         backend: Arc<BackendManager>,
@@ -206,6 +209,7 @@ mod windows {
                         &bridge,
                         &player,
                         &database,
+                        &ledger,
                         &queue_mutation,
                         &rpc,
                         &backend,
@@ -316,6 +320,7 @@ mod windows {
         bridge: &Arc<RwLock<BridgeStatus>>,
         player: &Arc<Mutex<PlayerState>>,
         database: &Arc<Mutex<Connection>>,
+        ledger: &Arc<crate::ledger::EventLedger>,
         queue_mutation: &Arc<tokio::sync::Mutex<()>>,
         rpc: &BridgeRpc,
         backend: &Arc<BackendManager>,
@@ -494,7 +499,7 @@ mod windows {
         });
         let result = loop {
             match read_client_frame(&mut reader).await {
-                Ok(frame) => handle_client_frame(app, player, rpc, frame),
+                Ok(frame) => handle_client_frame(app, player, rpc, ledger, database, frame),
                 Err(error) => {
                     append_operational_log(&format!("bridge read ended: {error}"));
                     break Err(error);
@@ -510,6 +515,8 @@ mod windows {
         app: &AppHandle,
         player: &Arc<Mutex<PlayerState>>,
         rpc: &BridgeRpc,
+        ledger: &Arc<crate::ledger::EventLedger>,
+        database: &Arc<Mutex<Connection>>,
         frame: ClientFrame,
     ) {
         match frame {
@@ -553,7 +560,7 @@ mod windows {
                 sequence,
                 event,
                 data,
-            } => handle_event(app, player, rpc, sequence, &event, data),
+            } => handle_event(app, player, rpc, ledger, database, sequence, &event, data),
             ClientFrame::Pong { sequence, id } => {
                 tracing::trace!(sequence, ping_id = %id, "bridge pong");
             }
@@ -570,13 +577,19 @@ mod windows {
         app: &AppHandle,
         player: &Arc<Mutex<PlayerState>>,
         rpc: &BridgeRpc,
+        ledger: &Arc<crate::ledger::EventLedger>,
+        database: &Arc<Mutex<Connection>>,
         sequence: u64,
         event: &str,
         data: Value,
     ) {
         match event {
             "playback.changed" | "track.changed" | "player.changed" => {
-                let _ = data;
+                ledger.ingest_bridge_json(event, &data, |track_id| {
+                    crate::db::track_file_size(&database.lock(), track_id)
+                        .ok()
+                        .flatten()
+                });
                 tracing::trace!(sequence, event, "refreshing canonical player state");
                 request_player_refresh(
                     app.clone(),
@@ -1176,6 +1189,7 @@ pub fn spawn(
     _bridge: std::sync::Arc<parking_lot::RwLock<crate::models::BridgeStatus>>,
     _player: std::sync::Arc<parking_lot::Mutex<crate::models::PlayerState>>,
     _database: std::sync::Arc<parking_lot::Mutex<rusqlite::Connection>>,
+    _ledger: std::sync::Arc<crate::ledger::EventLedger>,
     _queue_mutation: std::sync::Arc<tokio::sync::Mutex<()>>,
     _rpc: crate::rpc::BridgeRpc,
     _backend: std::sync::Arc<crate::backend::BackendManager>,

@@ -1009,6 +1009,7 @@ mod tests {
             log_dir: root.join("logs"),
             settings_file: root.join("settings.json"),
             database_file: root.join("library.sqlite3"),
+            ledger_file: root.join("data/event-ledger.sqlite3"),
             session_file: root.join("session.json"),
             backend_foobar_dir: root.join("backend"),
             backend_download_dir: root.join("downloads"),

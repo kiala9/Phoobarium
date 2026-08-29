@@ -893,8 +893,23 @@ pub fn library_set_favorite(
     state: State<'_, AppState>,
 ) -> ApiResult<Track> {
     let track = db::set_favorite(&state.database.lock(), &track_id, favorite)?;
+    if let Err(error) = state
+        .ledger
+        .record_favorite_changed(&track_id, favorite, None)
+    {
+        tracing::warn!(%error, track_id = %track_id, "could not record favorite_changed");
+    }
     let _ = app.emit("library-changed", db::summary(&state.database.lock())?);
     Ok(track)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn ledger_annotate(
+    annotation: crate::ledger::IntentAnnotation,
+    state: State<'_, AppState>,
+) -> ApiResult<()> {
+    state.ledger.annotate(annotation);
+    Ok(())
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1381,6 +1396,12 @@ pub fn queue_set_autoplay(
         settings.autoplay_similar = autoplay_similar;
         settings.save(&state.paths.settings_file)?;
     }
+    if let Err(error) = state
+        .ledger
+        .record_recommendation_mode_changed(autoplay_similar)
+    {
+        tracing::warn!(%error, autoplay_similar, "could not record recommendation_mode_changed");
+    }
     let result = QueueSettings { autoplay_similar };
     let _ = app.emit(
         "queue-changed",
@@ -1459,6 +1480,13 @@ pub async fn queue_maybe_extend(
         db::similar_track_candidates(&state.database.lock(), &current_track_id, &excluded, 30)?;
     if candidates.is_empty() {
         return Err(ApiError::new("NOT_FOUND", "媒体库中没有找到新的相似歌曲"));
+    }
+    if let Err(error) =
+        state
+            .ledger
+            .record_recommendation_batch(&current_track_id, &candidates, force)
+    {
+        tracing::warn!(%error, "could not record recommendation_batch");
     }
 
     if force {

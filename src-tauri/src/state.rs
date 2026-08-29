@@ -86,6 +86,7 @@ impl<W: Write> Drop for RedactingWriter<W> {
 
 pub struct AppState {
     pub database: Arc<Mutex<Connection>>,
+    pub ledger: Arc<crate::ledger::EventLedger>,
     pub database_health: db::DatabaseHealth,
     pub database_writable: bool,
     /// Serializes every mutation of Phoobarium's managed playback queue. The
@@ -157,6 +158,13 @@ impl AppState {
         let pipe = PipeRuntime::new(&session.pipe_name);
         let backend = BackendManager::new(paths.clone());
         let database = Arc::new(Mutex::new(database));
+        let ledger = Arc::new(crate::ledger::EventLedger::open(
+            &paths.ledger_file,
+            uuid::Uuid::new_v4().to_string(),
+        )?);
+        if let Err(error) = ledger.record_lifecycle("started") {
+            tracing::warn!(%error, "could not record app_lifecycle started");
+        }
         let rpc = BridgeRpc::new();
         let scanner = LibraryScanner::new(database.clone(), rpc.clone());
 
@@ -172,6 +180,7 @@ impl AppState {
 
         Ok(Self {
             database,
+            ledger,
             database_health,
             database_writable,
             queue_mutation: Arc::new(tokio::sync::Mutex::new(())),
@@ -207,6 +216,7 @@ impl AppState {
     }
 
     pub fn cleanup(&self) {
+        self.ledger.shutdown();
         let player = self.player.lock().clone();
         if self.database_writable {
             if let Some(track) = player.track.as_ref() {

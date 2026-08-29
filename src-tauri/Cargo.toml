@@ -43,10 +43,10 @@ encoding_rs = "0.8"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 sysinfo = "0.30"
-webview2-com = "0.38"
-windows = "0.61"
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.38"
+windows = "0.61"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
