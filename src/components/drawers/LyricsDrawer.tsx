@@ -181,7 +181,7 @@ export function LyricsDrawer() {
               key={item.key}
               onClick={() => {
                 if (item.timeMs >= 0) {
-                  playerActions.setProgress(item.timeMs / Math.max(1, track.seconds * 1_000));
+                  playerActions.setProgress(item.timeMs / Math.max(1, track.seconds * 1_000), "lyrics");
                 }
               }}
               ref={(element) => {

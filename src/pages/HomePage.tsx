@@ -296,7 +296,7 @@ export function HomePage() {
                     className="range"
                     max="1"
                     min="0"
-                    onChange={(event) => playerActions.setProgress(Number(event.target.value))}
+                    onChange={(event) => playerActions.setProgress(Number(event.target.value), "home_hero")}
                     step="0.001"
                     style={{ "--range-progress": `${progress * 100}%` } as React.CSSProperties}
                     type="range"

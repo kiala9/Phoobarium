@@ -329,7 +329,12 @@ describe("player store selectors", () => {
         startTrackId: sampleTrack.id,
         resumeContextId: contextId,
       });
-      expect(command).toHaveBeenCalledWith({ type: "seek", position: 42_000 });
+      expect(command).toHaveBeenCalledWith({
+        type: "seek",
+        position: 42_000,
+        intent: "resume_restore",
+        surface: "resume",
+      });
       expect(queuePage).toHaveBeenCalled();
       // Resume confirmation waits until the rebuilt queue is hydrated locally.
       expect(playerStore.getState().queue.map((track) => track.id)).toEqual([sampleTrack.id]);
@@ -384,7 +389,12 @@ describe("player store selectors", () => {
         startTrackId: sampleTrack.id,
         resumeContextId: undefined,
       });
-      expect(command).toHaveBeenCalledWith({ type: "seek", position: 42_000 });
+      expect(command).toHaveBeenCalledWith({
+        type: "seek",
+        position: 42_000,
+        intent: "resume_restore",
+        surface: "resume",
+      });
     } finally {
       playContext.mockRestore();
       command.mockRestore();

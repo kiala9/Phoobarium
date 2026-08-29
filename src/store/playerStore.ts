@@ -174,7 +174,12 @@ const seekAfterPlaybackStart = async (positionMs: number) => {
   for (const delayMs of [0, 120, 240, 480]) {
     if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
     try {
-      await backend.playerCommand({ type: "seek", position: positionMs });
+      await backend.playerCommand({
+        type: "seek",
+        position: positionMs,
+        intent: "resume_restore",
+        surface: "resume",
+      });
       return;
     } catch (error) {
       firstError ??= error;
@@ -631,13 +636,18 @@ export const playerActions = {
       reportCommandError(error);
     });
   },
-  setProgress(progress: number) {
+  setProgress(progress: number, surface = "player") {
     if (playerStore.getState().currentTrack.id === EMPTY_TRACK_ID) return;
     const previous = playerStore.getState().progress;
     const generation = ++seekRequestGeneration;
     setState({ progress });
     const position = Math.round(playerStore.getState().currentTrack.seconds * progress * 1_000);
-    void backend.playerCommand({ type: "seek", position }).catch((error) => {
+    void backend.playerCommand({
+      type: "seek",
+      position,
+      intent: "user_scrub",
+      surface,
+    }).catch((error) => {
       if (generation === seekRequestGeneration) setState({ progress: previous });
       reportCommandError(error);
     });

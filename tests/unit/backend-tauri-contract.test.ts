@@ -84,4 +84,44 @@ describe("Tauri playback persistence contract", () => {
       },
     ]);
   });
+
+  it("reports seek intent annotations before the player command", async () => {
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { crypto: globalThis.crypto },
+      writable: true,
+    });
+    const calls: Array<{ command: string; args: unknown }> = [];
+    mockIPC((command, args) => {
+      calls.push({ command, args });
+      return undefined;
+    });
+
+    await backend.playerCommand({
+      type: "seek",
+      position: 12_000,
+      intent: "user_scrub",
+      surface: "home_hero",
+    });
+
+    expect(calls).toEqual([
+      {
+        command: "ledger_annotate",
+        args: {
+          annotation: {
+            kind: "seek",
+            intent: "user_scrub",
+            surface: "home_hero",
+            positionMs: 12_000,
+          },
+        },
+      },
+      {
+        command: "player_command",
+        args: {
+          command: { type: "seek", value: { positionMs: 12_000 } },
+        },
+      },
+    ]);
+  });
 });

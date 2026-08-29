@@ -596,12 +596,21 @@ export function isStateConflictError(error: unknown): boolean {
   return getBackendErrorCode(error)?.toUpperCase() === STATE_CONFLICT;
 }
 
+export type SeekIntent = "user_scrub" | "resume_restore";
+
+export type LedgerAnnotation = {
+  kind: "seek";
+  intent?: SeekIntent;
+  surface?: string;
+  positionMs?: number;
+};
+
 export type PlayerCommand =
   | { type: "play" }
   | { type: "pause" }
   | { type: "next" }
   | { type: "previous" }
-  | { type: "seek"; position: number }
+  | { type: "seek"; position: number; intent?: SeekIntent; surface?: string }
   | { type: "volume"; value: number }
   | { type: "playTrack"; trackId: string; queueTrackIds?: string[] };
 
@@ -2369,7 +2378,24 @@ export const backend = {
       }),
     ),
 
-  playerCommand: (command: PlayerCommand) => {
+  ledgerAnnotate: (annotation: LedgerAnnotation) =>
+    call<void>("ledger_annotate", { annotation }, () => undefined),
+
+  playerCommand: async (command: PlayerCommand) => {
+    if (command.type === "seek" && (command.intent || command.surface)) {
+      await call<void>(
+        "ledger_annotate",
+        {
+          annotation: {
+            kind: "seek",
+            intent: command.intent,
+            surface: command.surface,
+            positionMs: command.position,
+          },
+        },
+        () => undefined,
+      );
+    }
     const wireCommand =
       command.type === "playTrack"
         ? {
